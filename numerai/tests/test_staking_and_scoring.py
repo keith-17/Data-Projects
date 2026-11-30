@@ -431,13 +431,13 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertEqual(utils.R1393_START_ERA, config.R1393_START_ERA)
 
     def test_random_shuffle_estimator_modes_and_sklearn_params(self) -> None:
-        from baseline_utils import RandomNoiseFloor
+        from baseline_utils import RandomShuffle
 
         X = pd.DataFrame({"era": [1] * 25 + [2] * 25, "f1": np.linspace(-1.0, 1.0, 50)})
         y = pd.Series(np.tile([0.0, 0.25, 0.5, 0.75, 1.0], 10))
         for mode in ("uniform", "permute_target"):
-            est_a = RandomNoiseFloor(shuffle_mode=mode, random_state=42)
-            est_b = RandomNoiseFloor(shuffle_mode=mode, random_state=42)
+            est_a = RandomShuffle(shuffle_mode=mode, random_state=42)
+            est_b = RandomShuffle(shuffle_mode=mode, random_state=42)
             est_a.set_params(prediction_transform="era_rank")
             est_b.set_params(prediction_transform="era_rank")
             preds_a = est_a.fit(X, y).predict(X)

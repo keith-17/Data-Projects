@@ -834,7 +834,7 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         self.assertEqual(normalize_baseline_mode("global_ticker_target"), ("global_ticker_target",))
         self.assertEqual(normalize_baseline_mode("single_best_feature"), ("single_best_feature",))
         self.assertEqual(normalize_baseline_mode("ridge"), ("ridge",))
-        self.assertEqual(normalize_baseline_mode("random_noise_floor"), ("random_noise_floor",))
+        self.assertEqual(normalize_baseline_mode("random_shuffle"), ("random_shuffle",))
         self.assertEqual(
             normalize_baseline_mode("best_bin_lookup, autocorr_flip"),
             ("best_bin_lookup", "autocorr_flip"),

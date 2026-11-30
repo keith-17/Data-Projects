@@ -2428,7 +2428,7 @@ CANONICAL_BASELINES: Tuple[str, ...] = (
     "global_ticker_target",
     "single_best_feature",
     "ridge",
-    "random_noise_floor",
+    "random_shuffle",
 )
 BASELINE_DISPLAY_NAMES: Dict[str, str] = {
     "best_bin_lookup": "BestBinLookup",
@@ -2437,7 +2437,7 @@ BASELINE_DISPLAY_NAMES: Dict[str, str] = {
     "global_ticker_target": "GlobalTickerTarget",
     "single_best_feature": "SingleBestFeature",
     "ridge": "RidgeBaseline",
-    "random_noise_floor": "RandomNoiseFloor",
+    "random_shuffle": "RandomShuffle",
 }
 _BASELINE_ALIASES: Dict[str, Tuple[str, ...]] = {
     "best_bin_lookup": ("best_bin_lookup",),
@@ -2458,9 +2458,9 @@ _BASELINE_ALIASES: Dict[str, Tuple[str, ...]] = {
     "ridge": ("ridge",),
     "ridge_baseline": ("ridge",),
     "ridgebaseline": ("ridge",),
-    "random_noise_floor": ("random_noise_floor",),
-    "random-noise-floor": ("random_noise_floor",),
-    "randomnoisefloor": ("random_noise_floor",),
+    "random_shuffle": ("random_shuffle",),
+    "random-shuffle": ("random_shuffle",),
+    "randomshuffle": ("random_shuffle",),
     "all": CANONICAL_BASELINES,
 }
 

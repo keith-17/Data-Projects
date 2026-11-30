@@ -1460,7 +1460,7 @@ class LocalTickerTarget(BaseNumeraiEstimator):
         return self._apply_prediction_transform(raw_pred, era_values)
 
 
-class RandomNoiseFloor(BaseNumeraiEstimator):
+class RandomShuffle(BaseNumeraiEstimator):
     """Child Class — Zero-Skill Baseline: random uniform or target-permuted rankings for noise-floor sanity checks."""
 
     VALID_SHUFFLE_MODES = ("uniform", "permute_target")
@@ -1515,7 +1515,7 @@ class RandomNoiseFloor(BaseNumeraiEstimator):
         replace = n_samples > len(pool)
         return rng.choice(pool, size=n_samples, replace=replace).astype(np.float64)
 
-    def fit(self, X: Any, y: Any, **fit_params: Any) -> "RandomNoiseFloor":
+    def fit(self, X: Any, y: Any, **fit_params: Any) -> "RandomShuffle":
         """Record target distribution (for `permute_target` mode) and fit optional bias correction."""
         mode = str(self.shuffle_mode or "uniform").strip().lower()
         if mode not in self.VALID_SHUFFLE_MODES:
@@ -1542,7 +1542,7 @@ class RandomNoiseFloor(BaseNumeraiEstimator):
         if aborted is not None:
             return aborted
         if not hasattr(self, "global_mean_"):
-            raise ValueError("RandomNoiseFloor must be fitted before calling predict.")
+            raise ValueError("RandomShuffle must be fitted before calling predict.")
         X_df = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
         era_values = (
             pd.to_numeric(X_df[self.era_col], errors="coerce").fillna(1).to_numpy(dtype=np.int32)
@@ -1868,6 +1868,51 @@ def evaluate_oracle_sanity_bounds(
             estimator_params={"sanity_bound": True},
         )
     return bounds
+
+
+def evaluate_random_shuffle_sanity_bound(
+    y_validation: pd.Series,
+    validation_eras: pd.Series,
+    *,
+    val_era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    score_version: str = "v1_skepta",
+    random_state: int = 42,
+    label: str = "RandomShuffle [Noise Floor]",
+    verbose: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Evaluate a zero-skill `RandomShuffle` baseline on validation for comparison in model notebooks."""
+    from utils import compute_deflated_sharpe_ratio, evaluate_numerai_predictions, simulate_stake_pnl
+
+    y_arr = np.asarray(y_validation, dtype=np.float64).ravel()
+    era_arr = np.asarray(validation_eras, dtype=np.int32).ravel()
+    dummy_df = pd.DataFrame({"era": era_arr})
+    est = RandomShuffle(shuffle_mode="uniform", random_state=random_state).fit(dummy_df, y_arr)
+    preds = est.predict(dummy_df)
+    eval_res = evaluate_numerai_predictions(
+        y_validation,
+        preds,
+        eras=validation_eras,
+        label=label,
+        verbose=verbose,
+    )
+    pnl_res = simulate_stake_pnl(eval_res["numerai_era_corrs"], era_dates=val_era_dates)
+    dsr_info = compute_deflated_sharpe_ratio(
+        eval_res["numerai_era_corrs"],
+        np.array([eval_res["numerai_sharpe"]], dtype=np.float64),
+        random_state=random_state,
+    )
+    return {
+        label: _build_baseline_result_entry(
+            variant_name=label,
+            train_eval=eval_res,
+            val_eval=eval_res,
+            val_preds=preds,
+            val_pnl=pnl_res,
+            val_dsr_info=dsr_info,
+            score_version=str(score_version),
+            estimator_params={"sanity_bound": True, "shuffle_mode": "uniform"},
+        )
+    }
 
 
 def _build_baseline_result_entry(
