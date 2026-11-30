@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from _fixtures import make_synthetic_numerai_panel
+from baseline_utils import BaseNumeraiEstimator
 import utils
 from utils import (
     CORR_SANITY_HIGH_THRESHOLD,
@@ -83,6 +86,38 @@ class _DummyMeanEstimator(RegressorMixin, BaseEstimator):
         if isinstance(X, pd.DataFrame) and "feature_alpha_0" in X.columns:
             return self.mean_y_ + self.offset + 0.05 * (X["feature_alpha_0"].to_numpy(dtype=np.float64) - 2.0)
         return np.full(n, self.mean_y_ + self.offset, dtype=np.float64)
+
+
+class _SlowCVDummyEstimator(BaseNumeraiEstimator):
+    """Module-level dummy estimator for CV fold timeout and validation bypass tests."""
+
+    fit_calls = 0
+
+    def __init__(self, sleep_s: float = 0.0, era_col: str = "era", target_col: str = "target"):
+        super().__init__(era_col=era_col, target_col=target_col)
+        self.sleep_s = float(sleep_s)
+
+    def fit(self, X, y, sample_weight=None, eras=None):
+        return self._fit_with_fail_safe(self._fit_impl, X, y, sample_weight=sample_weight, eras=eras)
+
+    def _fit_impl(self, X, y, sample_weight=None, eras=None):
+        type(self).fit_calls += 1
+        if self.sleep_s > 0.0:
+            time.sleep(self.sleep_s)
+            utils.check_time_budget(None, context="_SlowCVDummyEstimator._fit_impl")
+        self.mean_ = float(np.mean(y))
+        return self
+
+    def predict(self, X):
+        aborted = self._aborted_predict(X)
+        if aborted is not None:
+            return aborted
+        return np.linspace(0.4, 0.6, len(X), dtype=np.float64)
+
+
+def _load_validation_eras_subset(val_df: pd.DataFrame, eras_sub: list) -> pd.DataFrame:
+    """Filter validation DataFrame to the requested eras without using a lambda."""
+    return val_df.loc[val_df["era"].isin(eras_sub)].reset_index(drop=True)
 
 
 class TestEncodingAndParsingHelpers(unittest.TestCase):
@@ -1239,35 +1274,10 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
 
     def test_cv_fold_time_budget_aborts_candidate_and_skips_validation(self) -> None:
         """Fold timeout chucks remaining folds of that candidate, and validation never times out."""
-        import time
         from sklearn.model_selection import GridSearchCV
         from sklearn.pipeline import Pipeline
-        from baseline_utils import BaseNumeraiEstimator
 
-        class _SlowCVDummyEstimator(BaseNumeraiEstimator):
-            fit_calls = 0
-
-            def __init__(self, sleep_s: float = 0.0, era_col: str = "era", target_col: str = "target"):
-                super().__init__(era_col=era_col, target_col=target_col)
-                self.sleep_s = float(sleep_s)
-
-            def fit(self, X, y, sample_weight=None, eras=None):
-                return self._fit_with_fail_safe(self._fit_impl, X, y, sample_weight=sample_weight, eras=eras)
-
-            def _fit_impl(self, X, y, sample_weight=None, eras=None):
-                type(self).fit_calls += 1
-                if self.sleep_s > 0.0:
-                    time.sleep(self.sleep_s)
-                    utils.check_time_budget(None, context="_SlowCVDummyEstimator._fit_impl")
-                self.mean_ = float(np.mean(y))
-                return self
-
-            def predict(self, X):
-                aborted = self._aborted_predict(X)
-                if aborted is not None:
-                    return aborted
-                vals = np.linspace(0.4, 0.6, len(X), dtype=np.float64)
-                return vals
+        _SlowCVDummyEstimator.fit_calls = 0
 
         rng = np.random.default_rng(7)
         eras = np.repeat(np.arange(1, 21, dtype=np.int32), 20)
@@ -1288,15 +1298,15 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
             utils.configure_time_guard(enabled=True, max_candidate_seconds=1e-4)
             utils._TIME_GUARD_CONFIG["cv_active"] = False
             val_est = _SlowCVDummyEstimator(sleep_s=0.02)
-            val_est.fit(X.iloc[:200], y.iloc[:200])
+            val_est.fit(X.loc[:199], y.loc[:199])
             self.assertIsNone(val_est._aborted_reason_)
             wf_preds = walk_forward_predict(
                 Pipeline([("estimator", _SlowCVDummyEstimator(sleep_s=0.02))]),
-                X.iloc[:200],
-                y.iloc[:200],
+                X.loc[:199],
+                y.loc[:199],
                 pd.Series(eras[:200]),
-                X.iloc[200:],
-                y.iloc[200:],
+                X.loc[200:],
+                y.loc[200:],
                 pd.Series(eras[200:]),
                 step_eras=5,
                 target_horizon_eras=1,
@@ -1373,7 +1383,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
             step_eras=4,
             target_horizon_eras=1,
             n_jobs=2,
-            val_loader=lambda eras_sub: X_va.loc[X_va["era"].isin(eras_sub)].reset_index(drop=True),
+            val_loader=functools.partial(_load_validation_eras_subset, X_va),
         )
         self.assertTrue(np.allclose(seq_preds, par_chunk_preds, atol=1e-12))
 

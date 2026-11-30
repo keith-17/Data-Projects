@@ -12,11 +12,13 @@ import sys
 import threading
 import time
 import warnings
+from collections.abc import Mapping as MappingABC
+from dataclasses import dataclass, fields as dataclass_fields
 from datetime import datetime
 from functools import partial
 from operator import itemgetter
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -1009,6 +1011,29 @@ def _safe_numerai_corr_frame(features_df: pd.DataFrame, target_series: pd.Series
     return out
 
 
+def _compute_corr_chunk_series(
+    clean_df: pd.DataFrame,
+    y_arr_f64: np.ndarray,
+    era_series: pd.Series,
+    cols_sub: Sequence[str],
+) -> Optional[pd.Series]:
+    """Compute per-era Pearson correlation series for a column subset."""
+    vec_corrs = _pandas_mean_corr_vectorized(clean_df[list(cols_sub)], y_arr_f64, era_series)
+    if vec_corrs is None:
+        return None
+    return pd.Series(vec_corrs, index=cols_sub, dtype=np.float64)
+
+
+def _compute_era_group_numerai_corr(group_pair: Tuple[pd.DataFrame, pd.Series]) -> pd.Series:
+    """Compute official Numerai correlation for one `(era_features, era_target)` pair."""
+    return _safe_numerai_corr_frame(group_pair[0], group_pair[1])
+
+
+def _format_gbp_tick(value: float, _pos: Any = None) -> str:
+    """Format matplotlib axis tick values as GBP currency."""
+    return f"£{value:,.0f}"
+
+
 def compute_feature_target_correlations(
     features_df: pd.DataFrame,
     target_series: pd.Series,
@@ -1039,11 +1064,7 @@ def compute_feature_target_correlations(
                 with ThreadPoolExecutor(max_workers=len(col_chunks)) as pool:
                     chunk_res = list(
                         pool.map(
-                            lambda cols_sub: pd.Series(
-                                _pandas_mean_corr_vectorized(clean_df[cols_sub], y_arr_f64, era_series),
-                                index=cols_sub,
-                                dtype=np.float64,
-                            ),
+                            partial(_compute_corr_chunk_series, clean_df, y_arr_f64, era_series),
                             col_chunks,
                         )
                     )
@@ -1069,7 +1090,7 @@ def compute_feature_target_correlations(
                     from concurrent.futures import ThreadPoolExecutor
 
                     with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                        per_era_num_corrs = list(pool.map(lambda grp: _safe_numerai_corr_frame(grp[0], grp[1]), era_groups))
+                        per_era_num_corrs = list(pool.map(_compute_era_group_numerai_corr, era_groups))
                 else:
                     per_era_num_corrs = [_safe_numerai_corr_frame(ef, et) for ef, et in era_groups]
                 return pd.concat(per_era_num_corrs, axis=1).mean(axis=1).reindex(feature_cols).fillna(0.0)
@@ -1359,9 +1380,261 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
                 self._is_fitting_ = False
         return self
 
-    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+    def _resolve_feature_groups_map(self) -> Dict[str, List[str]]:
+        selected_set = set(self.selected_feature_names_)
+        decoded_groups = _decode_structured(self.feature_groups)
+        if isinstance(decoded_groups, (list, tuple)):
+            try:
+                decoded_groups = {str(k): list(v) for k, v in decoded_groups}
+            except (TypeError, ValueError):
+                decoded_groups = None
+        groups_map: Dict[str, List[str]] = {}
+        if isinstance(decoded_groups, Mapping):
+            groups_map = {
+                str(grp): [str(c) for c in cols if str(c) in selected_set]
+                for grp, cols in decoded_groups.items()
+                if isinstance(cols, (list, tuple, set))
+            }
+            groups_map = {grp: cols for grp, cols in groups_map.items() if len(cols) >= 2}
+        if not groups_map:
+            prefix_groups: Dict[str, List[str]] = {}
+            for col in self.selected_feature_names_:
+                parts = col.split("_")
+                grp_key = parts[1] if len(parts) > 2 and parts[0] == "feature" else parts[0]
+                grp_key = "".join(ch for ch in grp_key if not ch.isdigit()) or "group"
+                prefix_groups.setdefault(grp_key, []).append(col)
+            groups_map = {grp: cols for grp, cols in prefix_groups.items() if len(cols) >= 2}
+        return groups_map
+
+    def _add_group_stat_columns(
+        self,
+        base_features: pd.DataFrame,
+        era_vals: Optional[pd.Series],
+        extra_cols: Dict[str, Any],
+    ) -> None:
+        group_stat_tokens = _parse_pipe_tokens(self.basic_group_stats, ("mean", "std", "skew"))
+        if not group_stat_tokens:
+            return
+        for grp, grp_cols in self._resolve_feature_groups_map().items():
+            if is_cv_time_guard_active():
+                check_time_budget(None, context="NumeraiExtractions.transform")
+            sub_mat = base_features[grp_cols]
+            if "mean" in group_stat_tokens:
+                extra_cols[f"feature_{grp}_mean"] = np.clip(np.rint(sub_mat.mean(axis=1)), 0, 4).astype(np.int8)
+            if "std" in group_stat_tokens:
+                extra_cols[f"feature_{grp}_std"] = self._quantize_signal(
+                    sub_mat.std(axis=1).to_numpy(), era_vals, f"feature_{grp}_std"
+                )
+            if "skew" in group_stat_tokens:
+                extra_cols[f"feature_{grp}_skew"] = self._quantize_signal(
+                    sub_mat.skew(axis=1).fillna(0.0).to_numpy(), era_vals, f"feature_{grp}_skew"
+                )
+
+    def _add_dispersion_columns(
+        self,
+        base_features: pd.DataFrame,
+        era_vals: Optional[pd.Series],
+        extra_cols: Dict[str, Any],
+    ) -> None:
+        dispersion_tokens = _parse_pipe_tokens(self.era_dispersion_features, ("mean", "std", "extreme_frac"))
+        if not dispersion_tokens:
+            return
+        n_rows_disp = len(base_features)
+        disp_batch = 65_536
+        row_mean_out = np.empty(n_rows_disp, dtype=np.float32) if "mean" in dispersion_tokens else None
+        row_std_out = np.empty(n_rows_disp, dtype=np.float32) if "std" in dispersion_tokens else None
+        row_ext_out = np.empty(n_rows_disp, dtype=np.float32) if "extreme_frac" in dispersion_tokens else None
+        for start_r in range(0, n_rows_disp, disp_batch):
+            end_r = min(n_rows_disp, start_r + disp_batch)
+            chunk_mat = base_features[start_r:end_r].to_numpy(dtype=np.float32, copy=False)
+            if row_mean_out is not None:
+                row_mean_out[start_r:end_r] = chunk_mat.mean(axis=1)
+            if row_std_out is not None:
+                row_std_out[start_r:end_r] = chunk_mat.std(axis=1)
+            if row_ext_out is not None:
+                row_ext_out[start_r:end_r] = ((chunk_mat == 0) | (chunk_mat == 4)).mean(axis=1)
+            del chunk_mat
+        if row_mean_out is not None:
+            extra_cols["row_feat_mean_bin"] = np.clip(np.rint(row_mean_out), 0, 4).astype(np.int8)
+        if row_std_out is not None:
+            extra_cols["row_feat_std_bin"] = self._quantize_signal(row_std_out, era_vals, "row_feat_std_bin")
+        if row_ext_out is not None:
+            extra_cols["row_extreme_frac_bin"] = np.clip(np.rint(row_ext_out * 4.0), 0, 4).astype(np.int8)
+        del row_mean_out, row_std_out, row_ext_out
+
+    def _add_ticker_sequence_columns(
+        self,
+        X_df: pd.DataFrame,
+        base_features: pd.DataFrame,
+        era_vals: Optional[pd.Series],
+        seq_top_n: int,
+        scope: str,
+        extra_cols: Dict[str, Any],
+    ) -> None:
         from data_utils import compute_per_ticker_timeseries_features
 
+        if (
+            self.ticker_features in (None, False, "None", "none", "null", "")
+            or era_vals is None
+            or self.ticker_col not in X_df.columns
+        ):
+            return
+        raw_tw = _decode_structured(self.ticker_windows)
+        t_windows = [int(w) for w in raw_tw] if isinstance(raw_tw, (list, tuple)) else [4, 12]
+        raw_tlags = _decode_structured(self.ticker_lag_steps)
+        t_lags = [int(k) for k in raw_tlags] if isinstance(raw_tlags, (list, tuple)) else None
+        top_ticker_cols = [c for c in self.selected_feature_names_ if "_ticker_" not in c][:seq_top_n]
+        if not top_ticker_cols:
+            return
+        already_precomputed = all(
+            any(f"{col}_ticker_" in existing for existing in self.selected_feature_names_)
+            for col in top_ticker_cols[:1]
+        )
+        if already_precomputed:
+            return
+        temp_ticker_in = base_features[top_ticker_cols].copy()
+        temp_ticker_in[self.era_col] = era_vals
+        temp_ticker_in[self.ticker_col] = X_df[self.ticker_col].astype(str)
+        is_fit_call = bool(getattr(self, "_is_fitting_", False))
+        max_t_lookback = max(t_windows + (t_lags if t_lags else []) + [12])
+
+        if is_fit_call:
+            uniq_fit_eras = sorted(era_vals.unique())
+            keep_tail_eras = set(uniq_fit_eras[-max_t_lookback:])
+            self.ticker_tail_df_ = temp_ticker_in.loc[era_vals.isin(keep_tail_eras)].copy()
+            ticker_work_in = temp_ticker_in
+            used_tail = False
+        else:
+            saved_tail = getattr(self, "ticker_tail_df_", None)
+            if saved_tail is not None and len(saved_tail) > 0 and len(era_vals) > 0:
+                min_cur_era = int(era_vals.min())
+                causal_tail = saved_tail.loc[saved_tail[self.era_col] < min_cur_era]
+                if len(causal_tail) > 0:
+                    tail_part = causal_tail.copy()
+                    tail_part["_is_query_row_"] = False
+                    query_part = temp_ticker_in.copy()
+                    query_part["_is_query_row_"] = True
+                    ticker_work_in = pd.concat([tail_part, query_part], axis=0, ignore_index=True)
+                    used_tail = True
+                else:
+                    ticker_work_in = temp_ticker_in
+                    used_tail = False
+            else:
+                ticker_work_in = temp_ticker_in
+                used_tail = False
+
+        eff_ticker_qscope = "global" if scope == "global" else "era"
+        temp_ticker_out, added_ticker_cols = compute_per_ticker_timeseries_features(
+            ticker_work_in,
+            top_ticker_cols,
+            ticker_col=self.ticker_col,
+            era_col=self.era_col,
+            ticker_features=self.ticker_features,
+            ticker_windows=t_windows,
+            ticker_lag_steps=t_lags,
+            top_n_cols=len(top_ticker_cols),
+            quantize_scope=eff_ticker_qscope,
+        )
+        if used_tail:
+            temp_ticker_out = temp_ticker_out.loc[temp_ticker_out["_is_query_row_"]]
+        for col_name in added_ticker_cols:
+            extra_cols[col_name] = temp_ticker_out[col_name].to_numpy(dtype=np.int8)
+
+    def _add_era_sequence_columns(
+        self,
+        base_features: pd.DataFrame,
+        era_vals: pd.Series,
+        seq_top_n: int,
+        scope: str,
+        extra_cols: Dict[str, Any],
+    ) -> None:
+        extra_cols[self.era_col] = era_vals
+        if self.fourier_order not in (None, "none", "None", "", 0, False) and int(self.fourier_order) > 0:
+            period = max(2.0, float(self.fourier_period_eras or 52.0))
+            era_float = era_vals.to_numpy(dtype=np.float64)
+            for harmonic in range(1, int(self.fourier_order) + 1):
+                angle = 2.0 * np.pi * float(harmonic) * era_float / period
+                extra_cols[f"fourier_sin_k{harmonic}"] = np.round(np.sin(angle) * 2.0 + 2.0).clip(0, 4).astype(np.int8)
+                extra_cols[f"fourier_cos_k{harmonic}"] = np.round(np.cos(angle) * 2.0 + 2.0).clip(0, 4).astype(np.int8)
+
+        raw_windows = _decode_structured(self.rolling_era_windows)
+        rolling_active = bool(self.include_rolling_era) and (raw_windows not in (None, "none", "None", "", False))
+        raw_lags = _decode_structured(self.era_lag_scales)
+        lag_active = bool(self.include_lag_diff) and (raw_lags not in (None, "none", "None", "", False))
+        top_cols = self.selected_feature_names_[: min(seq_top_n, len(self.selected_feature_names_))]
+        need_era_means = rolling_active or lag_active
+        era_means = base_features[top_cols].groupby(era_vals, sort=True).mean() if (need_era_means and top_cols) else None
+        if not need_era_means or era_means is None:
+            return
+
+        windows = [int(w) for w in raw_windows] if isinstance(raw_windows, (list, tuple)) else [4, 12]
+        lags = [int(l_val) for l_val in raw_lags] if isinstance(raw_lags, (list, tuple)) else [1, 2, 4]
+        max_era_hist = max(windows + lags + [1])
+        if bool(getattr(self, "_is_fitting_", False)):
+            self.era_means_tail_ = era_means.tail(max_era_hist).copy()
+            combined_era_means = era_means
+        else:
+            saved_em = getattr(self, "era_means_tail_", None)
+            if saved_em is not None and len(saved_em) > 0 and len(era_means) > 0:
+                min_cur_e = era_means.index.min()
+                causal_em = saved_em.loc[saved_em.index < min_cur_e]
+                combined_era_means = pd.concat([causal_em, era_means], axis=0).sort_index() if len(causal_em) > 0 else era_means
+            else:
+                combined_era_means = era_means
+
+        if rolling_active:
+            for window in windows:
+                if window <= 1:
+                    continue
+                rolling_means = combined_era_means.rolling(window=window, min_periods=1).mean()
+                for col in top_cols:
+                    mapped = era_vals.map(rolling_means[col]).to_numpy(dtype=np.float64)
+                    extra_cols[f"{col}_era_roll{window}"] = (
+                        quantize_to_5bins(mapped, quantize_scope="global")
+                        if scope == "global"
+                        else self._quantize_signal_frozen(mapped, f"{col}_era_roll{window}")
+                    )
+
+        if lag_active:
+            for lag_step in lags:
+                if lag_step <= 0:
+                    continue
+                diff_means = combined_era_means.diff(periods=lag_step).fillna(0.0)
+                for col in top_cols:
+                    mapped = era_vals.map(diff_means[col]).to_numpy(dtype=np.float64)
+                    extra_cols[f"{col}_era_diff{lag_step}"] = (
+                        quantize_to_5bins(mapped, quantize_scope="global")
+                        if scope == "global"
+                        else self._quantize_signal_frozen(mapped, f"{col}_era_diff{lag_step}")
+                    )
+
+    def _apply_pca_projection(
+        self,
+        base_features: pd.DataFrame,
+        era_vals: Optional[pd.Series],
+    ) -> pd.DataFrame:
+        n_rows_pca = len(base_features)
+        n_comp_out = int(getattr(self.pca_, "n_components_", self.pca_.components_.shape[0]))
+        pca_scores = np.empty((n_rows_pca, n_comp_out), dtype=np.float32)
+        pca_batch = 65_536
+        pca_scaler = getattr(self, "pca_scaler_", None)
+        for start_r in range(0, n_rows_pca, pca_batch):
+            end_r = min(n_rows_pca, start_r + pca_batch)
+            pca_chunk = base_features[start_r:end_r].to_numpy(dtype=np.float32, copy=False)
+            if pca_scaler is not None:
+                pca_chunk = pca_scaler.transform(pca_chunk)
+            pca_scores[start_r:end_r] = self.pca_.transform(pca_chunk)
+            del pca_chunk
+        pca_cols = {
+            f"pca_comp_{comp_idx}": self._quantize_signal(
+                pca_scores[:, comp_idx], era_vals, f"pca_comp_{comp_idx}"
+            )
+            for comp_idx in range(pca_scores.shape[1])
+        }
+        del pca_scores
+        return pd.DataFrame(pca_cols, index=base_features.index)
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
         X_df = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X, columns=list(self.feature_names_in_))
         era_vals = (
             pd.to_numeric(X_df[self.era_col], errors="coerce").fillna(1).astype(np.int32)
@@ -1376,238 +1649,17 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
         )
         extra_cols: Dict[str, Any] = {}
         scope = str(self.quantize_scope or "era").strip().lower()
-
-        group_stat_tokens = _parse_pipe_tokens(self.basic_group_stats, ("mean", "std", "skew"))
-        if group_stat_tokens:
-            selected_set = set(self.selected_feature_names_)
-            decoded_groups = _decode_structured(self.feature_groups)
-            if isinstance(decoded_groups, (list, tuple)):
-                try:
-                    decoded_groups = {str(k): list(v) for k, v in decoded_groups}
-                except (TypeError, ValueError):
-                    decoded_groups = None
-            groups_map: Dict[str, List[str]] = {}
-            if isinstance(decoded_groups, Mapping):
-                groups_map = {
-                    str(grp): [str(c) for c in cols if str(c) in selected_set]
-                    for grp, cols in decoded_groups.items()
-                    if isinstance(cols, (list, tuple, set))
-                }
-                groups_map = {grp: cols for grp, cols in groups_map.items() if len(cols) >= 2}
-            if not groups_map:
-                prefix_groups: Dict[str, List[str]] = {}
-                for col in self.selected_feature_names_:
-                    parts = col.split("_")
-                    grp_key = parts[1] if len(parts) > 2 and parts[0] == "feature" else parts[0]
-                    grp_key = "".join(ch for ch in grp_key if not ch.isdigit()) or "group"
-                    prefix_groups.setdefault(grp_key, []).append(col)
-                groups_map = {grp: cols for grp, cols in prefix_groups.items() if len(cols) >= 2}
-            for grp, grp_cols in groups_map.items():
-                if is_cv_time_guard_active():
-                    check_time_budget(None, context="NumeraiExtractions.transform")
-                sub_mat = base_features[grp_cols]
-                if "mean" in group_stat_tokens:
-                    extra_cols[f"feature_{grp}_mean"] = np.clip(np.rint(sub_mat.mean(axis=1)), 0, 4).astype(np.int8)
-                if "std" in group_stat_tokens:
-                    extra_cols[f"feature_{grp}_std"] = self._quantize_signal(
-                        sub_mat.std(axis=1).to_numpy(), era_vals, f"feature_{grp}_std"
-                    )
-                if "skew" in group_stat_tokens:
-                    extra_cols[f"feature_{grp}_skew"] = self._quantize_signal(
-                        sub_mat.skew(axis=1).fillna(0.0).to_numpy(), era_vals, f"feature_{grp}_skew"
-                    )
-
-        dispersion_tokens = _parse_pipe_tokens(self.era_dispersion_features, ("mean", "std", "extreme_frac"))
-        if dispersion_tokens:
-            n_rows_disp = len(base_features)
-            disp_batch = 65_536
-            row_mean_out = np.empty(n_rows_disp, dtype=np.float32) if "mean" in dispersion_tokens else None
-            row_std_out = np.empty(n_rows_disp, dtype=np.float32) if "std" in dispersion_tokens else None
-            row_ext_out = np.empty(n_rows_disp, dtype=np.float32) if "extreme_frac" in dispersion_tokens else None
-            for start_r in range(0, n_rows_disp, disp_batch):
-                end_r = min(n_rows_disp, start_r + disp_batch)
-                chunk_mat = base_features[start_r:end_r].to_numpy(dtype=np.float32, copy=False)
-                if row_mean_out is not None:
-                    row_mean_out[start_r:end_r] = chunk_mat.mean(axis=1)
-                if row_std_out is not None:
-                    row_std_out[start_r:end_r] = chunk_mat.std(axis=1)
-                if row_ext_out is not None:
-                    row_ext_out[start_r:end_r] = ((chunk_mat == 0) | (chunk_mat == 4)).mean(axis=1)
-                del chunk_mat
-            if row_mean_out is not None:
-                extra_cols["row_feat_mean_bin"] = np.clip(np.rint(row_mean_out), 0, 4).astype(np.int8)
-            if row_std_out is not None:
-                extra_cols["row_feat_std_bin"] = self._quantize_signal(
-                    row_std_out, era_vals, "row_feat_std_bin"
-                )
-            if row_ext_out is not None:
-                extra_cols["row_extreme_frac_bin"] = np.clip(
-                    np.rint(row_ext_out * 4.0), 0, 4
-                ).astype(np.int8)
-            del row_mean_out, row_std_out, row_ext_out
-
         seq_top_n = max(1, int(self.sequence_top_n or 4))
 
-        # Causal per-ticker time-series features (`rolling_mean`, `momentum_diff`, `weeks_since_high`, `rolling_rank`, `weeks_since_change`, `expanding_stats`, `raw_lags`)
+        self._add_group_stat_columns(base_features, era_vals, extra_cols)
+        self._add_dispersion_columns(base_features, era_vals, extra_cols)
         if is_cv_time_guard_active():
             check_time_budget(None, context="NumeraiExtractions.transform")
-        if (
-            self.ticker_features not in (None, False, "None", "none", "null", "")
-            and era_vals is not None
-            and self.ticker_col in X_df.columns
-        ):
-            raw_tw = _decode_structured(self.ticker_windows)
-            t_windows = [int(w) for w in raw_tw] if isinstance(raw_tw, (list, tuple)) else [4, 12]
-            raw_tlags = _decode_structured(self.ticker_lag_steps)
-            t_lags = [int(k) for k in raw_tlags] if isinstance(raw_tlags, (list, tuple)) else None
-            top_ticker_cols = [c for c in self.selected_feature_names_ if "_ticker_" not in c][:seq_top_n]
-            if top_ticker_cols:
-                already_precomputed = all(
-                    any(f"{col}_ticker_" in existing for existing in self.selected_feature_names_)
-                    for col in top_ticker_cols[:1]
-                )
-                if not already_precomputed:
-                    temp_ticker_in = base_features[top_ticker_cols].copy()
-                    temp_ticker_in[self.era_col] = era_vals
-                    temp_ticker_in[self.ticker_col] = X_df[self.ticker_col].astype(str)
-                    is_fit_call = bool(getattr(self, "_is_fitting_", False))
-                    max_t_lookback = max(t_windows + (t_lags if t_lags else []) + [12])
-
-                    if is_fit_call:
-                        # Save strictly training trailing eras as causal warm-up tail buffer for unseen validation/test eras
-                        uniq_fit_eras = sorted(era_vals.unique())
-                        keep_tail_eras = set(uniq_fit_eras[-max_t_lookback:])
-                        self.ticker_tail_df_ = temp_ticker_in.loc[era_vals.isin(keep_tail_eras)].copy()
-                        ticker_work_in = temp_ticker_in
-                        used_tail = False
-                    else:
-                        saved_tail = getattr(self, "ticker_tail_df_", None)
-                        if saved_tail is not None and len(saved_tail) > 0 and len(era_vals) > 0:
-                            min_cur_era = int(era_vals.min())
-                            causal_tail = saved_tail.loc[saved_tail[self.era_col] < min_cur_era]
-                            if len(causal_tail) > 0:
-                                tail_part = causal_tail.copy()
-                                tail_part["_is_query_row_"] = False
-                                query_part = temp_ticker_in.copy()
-                                query_part["_is_query_row_"] = True
-                                ticker_work_in = pd.concat([tail_part, query_part], axis=0, ignore_index=True)
-                                used_tail = True
-                            else:
-                                ticker_work_in = temp_ticker_in
-                                used_tail = False
-                        else:
-                            ticker_work_in = temp_ticker_in
-                            used_tail = False
-
-                    # Never silently fall back to look-ahead 'global' when scope == 'train_fit'
-                    eff_ticker_qscope = "global" if scope == "global" else "era"
-                    temp_ticker_out, added_ticker_cols = compute_per_ticker_timeseries_features(
-                        ticker_work_in,
-                        top_ticker_cols,
-                        ticker_col=self.ticker_col,
-                        era_col=self.era_col,
-                        ticker_features=self.ticker_features,
-                        ticker_windows=t_windows,
-                        ticker_lag_steps=t_lags,
-                        top_n_cols=len(top_ticker_cols),
-                        quantize_scope=eff_ticker_qscope,
-                    )
-                    if used_tail:
-                        temp_ticker_out = temp_ticker_out.loc[temp_ticker_out["_is_query_row_"]]
-                    for col_name in added_ticker_cols:
-                        extra_cols[col_name] = temp_ticker_out[col_name].to_numpy(dtype=np.int8)
-
+        self._add_ticker_sequence_columns(X_df, base_features, era_vals, seq_top_n, scope, extra_cols)
         if era_vals is not None:
-            extra_cols[self.era_col] = era_vals
-
-            if self.fourier_order not in (None, "none", "None", "", 0, False) and int(self.fourier_order) > 0:
-                period = max(2.0, float(self.fourier_period_eras or 52.0))
-                era_float = era_vals.to_numpy(dtype=np.float64)
-                for harmonic in range(1, int(self.fourier_order) + 1):
-                    angle = 2.0 * np.pi * float(harmonic) * era_float / period
-                    extra_cols[f"fourier_sin_k{harmonic}"] = np.round(np.sin(angle) * 2.0 + 2.0).clip(0, 4).astype(np.int8)
-                    extra_cols[f"fourier_cos_k{harmonic}"] = np.round(np.cos(angle) * 2.0 + 2.0).clip(0, 4).astype(np.int8)
-
-            raw_windows = _decode_structured(self.rolling_era_windows)
-            rolling_active = bool(self.include_rolling_era) and (raw_windows not in (None, "none", "None", "", False))
-            raw_lags = _decode_structured(self.era_lag_scales)
-            lag_active = bool(self.include_lag_diff) and (raw_lags not in (None, "none", "None", "", False))
-
-            top_cols = self.selected_feature_names_[: min(seq_top_n, len(self.selected_feature_names_))]
-            need_era_means = rolling_active or lag_active
-            era_means = base_features[top_cols].groupby(era_vals, sort=True).mean() if (need_era_means and top_cols) else None
-
-            if need_era_means and era_means is not None:
-                windows = [int(w) for w in raw_windows] if isinstance(raw_windows, (list, tuple)) else [4, 12]
-                lags = [int(l_val) for l_val in raw_lags] if isinstance(raw_lags, (list, tuple)) else [1, 2, 4]
-                max_era_hist = max(windows + lags + [1])
-                is_fit_call = bool(getattr(self, "_is_fitting_", False))
-                if is_fit_call:
-                    self.era_means_tail_ = era_means.tail(max_era_hist).copy()
-                    combined_era_means = era_means
-                else:
-                    saved_em = getattr(self, "era_means_tail_", None)
-                    if saved_em is not None and len(saved_em) > 0 and len(era_means) > 0:
-                        min_cur_e = era_means.index.min()
-                        causal_em = saved_em.loc[saved_em.index < min_cur_e]
-                        combined_era_means = (
-                            pd.concat([causal_em, era_means], axis=0).sort_index()
-                            if len(causal_em) > 0
-                            else era_means
-                        )
-                    else:
-                        combined_era_means = era_means
-
-                if rolling_active:
-                    for window in windows:
-                        if window <= 1:
-                            continue
-                        rolling_means = combined_era_means.rolling(window=window, min_periods=1).mean()
-                        for col in top_cols:
-                            mapped = era_vals.map(rolling_means[col]).to_numpy(dtype=np.float64)
-                            # Era-level scalar series is constant within an era: ALWAYS use frozen train-fit scaler
-                            # (unless scope=='global' was explicitly requested), eliminating val/test look-ahead bias!
-                            extra_cols[f"{col}_era_roll{window}"] = (
-                                quantize_to_5bins(mapped, quantize_scope="global")
-                                if scope == "global"
-                                else self._quantize_signal_frozen(mapped, f"{col}_era_roll{window}")
-                            )
-
-                if lag_active:
-                    for lag_step in lags:
-                        if lag_step <= 0:
-                            continue
-                        diff_means = combined_era_means.diff(periods=lag_step).fillna(0.0)
-                        for col in top_cols:
-                            mapped = era_vals.map(diff_means[col]).to_numpy(dtype=np.float64)
-                            extra_cols[f"{col}_era_diff{lag_step}"] = (
-                                quantize_to_5bins(mapped, quantize_scope="global")
-                                if scope == "global"
-                                else self._quantize_signal_frozen(mapped, f"{col}_era_diff{lag_step}")
-                            )
-
+            self._add_era_sequence_columns(base_features, era_vals, seq_top_n, scope, extra_cols)
         if getattr(self, "pca_", None) is not None:
-            n_rows_pca = len(base_features)
-            n_comp_out = int(getattr(self.pca_, "n_components_", self.pca_.components_.shape[0]))
-            pca_scores = np.empty((n_rows_pca, n_comp_out), dtype=np.float32)
-            pca_batch = 65_536
-            pca_scaler = getattr(self, "pca_scaler_", None)
-            for start_r in range(0, n_rows_pca, pca_batch):
-                end_r = min(n_rows_pca, start_r + pca_batch)
-                pca_chunk = base_features[start_r:end_r].to_numpy(dtype=np.float32, copy=False)
-                if pca_scaler is not None:
-                    pca_chunk = pca_scaler.transform(pca_chunk)
-                pca_scores[start_r:end_r] = self.pca_.transform(pca_chunk)
-                del pca_chunk
-            pca_cols = {
-                f"pca_comp_{comp_idx}": self._quantize_signal(
-                    pca_scores[:, comp_idx], era_vals, f"pca_comp_{comp_idx}"
-                )
-                for comp_idx in range(pca_scores.shape[1])
-            }
-            base_features = pd.DataFrame(pca_cols, index=base_features.index)
-            del pca_scores
-
+            base_features = self._apply_pca_projection(base_features, era_vals)
         if extra_cols:
             return pd.concat([base_features, pd.DataFrame(extra_cols, index=base_features.index)], axis=1)
         return base_features
@@ -1731,6 +1783,144 @@ def compute_feature_exposure(
     return (pooled_fe, pd.Series([pooled_fe], dtype=np.float64)) if return_per_era else pooled_fe
 
 
+def _compute_era_corr_ts_diagnostics(numerai_era_corrs: pd.Series) -> Dict[str, float]:
+    """Compute white-noise, regime, and tail-risk diagnostics on per-era Numerai CORR series."""
+    corrs_arr = numerai_era_corrs.to_numpy(dtype=np.float64)
+    corrs_std = float(np.std(corrs_arr)) if len(corrs_arr) else 0.0
+    lb_lag = min(10, max(1, int(np.log(max(2, len(corrs_arr))))))
+    ljung_box_pvalue = 1.0
+    if len(corrs_arr) > lb_lag + 1 and corrs_std > 1e-12:
+        try:
+            lb_df = acorr_ljungbox(corrs_arr, lags=[lb_lag], return_df=True)
+            raw_lb_p = float(lb_df["lb_pvalue"].to_numpy()[0])
+            if np.isfinite(raw_lb_p):
+                ljung_box_pvalue = float(np.round(raw_lb_p, 4))
+        except Exception:
+            ljung_box_pvalue = 1.0
+
+    arch_lm_pvalue = 1.0
+    if len(corrs_arr) >= 6 and corrs_std > 1e-12:
+        try:
+            nlags_arch = min(4, max(1, (len(corrs_arr) - 2) // 3))
+            raw_arch_p = _run_arch_lm_pvalue(corrs_arr, nlags=nlags_arch)
+            if np.isfinite(raw_arch_p):
+                arch_lm_pvalue = float(np.round(raw_arch_p, 4))
+        except Exception:
+            arch_lm_pvalue = 1.0
+
+    adf_pvalue = 1.0
+    if len(corrs_arr) >= 6 and corrs_std > 1e-12:
+        try:
+            _, raw_adf_p = _run_adfuller(corrs_arr, maxlag=min(4, max(0, len(corrs_arr) // 4 - 1)))
+            if np.isfinite(raw_adf_p):
+                adf_pvalue = float(np.round(raw_adf_p, 4))
+        except Exception:
+            adf_pvalue = 1.0
+
+    era_corr_skew = 0.0
+    if len(corrs_arr) >= 3 and corrs_std > 1e-12:
+        raw_skew = float(stats.skew(corrs_arr, bias=False))
+        if np.isfinite(raw_skew):
+            era_corr_skew = float(np.round(raw_skew, 4))
+
+    era_corr_kurtosis = 0.0
+    jarque_bera_pvalue = 1.0
+    if len(corrs_arr) >= 4 and corrs_std > 1e-12:
+        raw_kurt = float(stats.kurtosis(corrs_arr, fisher=True, bias=False))
+        if np.isfinite(raw_kurt):
+            era_corr_kurtosis = float(np.round(raw_kurt, 4))
+        raw_jb_p = float(stats.jarque_bera(corrs_arr).pvalue)
+        if np.isfinite(raw_jb_p):
+            jarque_bera_pvalue = float(np.round(raw_jb_p, 4))
+
+    return {
+        "ljung_box_pvalue": ljung_box_pvalue,
+        "arch_lm_pvalue": arch_lm_pvalue,
+        "adf_pvalue": adf_pvalue,
+        "era_corr_skew": era_corr_skew,
+        "era_corr_kurtosis": era_corr_kurtosis,
+        "jarque_bera_pvalue": jarque_bera_pvalue,
+    }
+
+
+def _compute_directional_hit_rate(targets: np.ndarray, preds: np.ndarray) -> float:
+    """Compute sign agreement of predictions vs. targets around 0.5 (or median if unscaled)."""
+    if len(targets) == 0:
+        return 0.0
+    in_unit_scale = (float(np.nanmin(preds)) >= -0.05) and (float(np.nanmax(preds)) <= 1.05) and (0.15 <= float(np.mean(preds)) <= 0.85)
+    pred_center = 0.5 if in_unit_scale else float(np.nanmedian(preds))
+    non_neutral_mask = np.abs(targets - 0.5) > 1e-9
+    if not np.any(non_neutral_mask):
+        return 0.5
+    return float(np.round(np.mean(np.sign(targets[non_neutral_mask] - 0.5) == np.sign(preds[non_neutral_mask] - pred_center)), 4))
+
+
+def _format_eval_sanity_status(numerai_corr_mean: float) -> Tuple[str, str]:
+    """Classify mean Numerai CORR against the [0.005, 0.04] sanity thresholds."""
+    if numerai_corr_mean > CORR_SANITY_HIGH_THRESHOLD:
+        return (
+            "LEAKAGE_WARNING",
+            f"[SANITY WARNING — LIKELY LEAKAGE] numerai_corr={numerai_corr_mean:.4f} > {CORR_SANITY_HIGH_THRESHOLD:.3f} ceiling "
+            "(check for future era/target leakage or in-sample overfitting).",
+        )
+    if numerai_corr_mean < CORR_SANITY_LOW_THRESHOLD:
+        return (
+            "LOW_SIGNAL_WARNING",
+            f"[SANITY WARNING — WEAK/BROKEN SIGNAL] numerai_corr={numerai_corr_mean:.4f} < {CORR_SANITY_LOW_THRESHOLD:.3f} floor "
+            "(check alignment, target, or over-regularization).",
+        )
+    return (
+        "OK",
+        f"[SANITY CHECK PASSED] numerai_corr={numerai_corr_mean:.4f} is within healthy "
+        f"[{CORR_SANITY_LOW_THRESHOLD:.3f}, {CORR_SANITY_HIGH_THRESHOLD:.3f}] Numerai range.",
+    )
+
+
+def _print_evaluation_report(
+    res: Mapping[str, Any],
+    *,
+    label: Optional[str],
+    tuw_info: Mapping[str, Any],
+    sanity_msg: str,
+) -> None:
+    """Print formatted Numerai evaluation metrics and sanity check summary."""
+    if label:
+        print(f"--- {label} ---")
+    print(
+        f"Percentage Summary | Numerai CORR: {res['numerai_corr_pct']:+.2f}% | "
+        f"Positive Eras: {res['positive_era_pct']:.1f}% | Era Consistency (>0.002): {res['era_consistency_pct']:.1f}% | "
+        f"Directional Accuracy: {res['directional_accuracy_pct']:.1f}%"
+    )
+    print(f"Numerai CORR: {res['numerai_corr']:.4f}")
+    print(f"Spearman Correlation: {res['spearman']:.4f}")
+    print(f"Average Payout (Legacy Spearman Proxy): {res['payout']:.4f}")
+    print(
+        f"Sharpe Ratio (Numerai / Lo-Adj / Spearman): {res['numerai_sharpe']:.4f} / {res['lo_sharpe']:.4f} / {res['spearman_sharpe']:.4f} | "
+        f"PSR (SR > 0): {res['validation_psr']:.4f} | MinTRL: {res['min_trl']} eras"
+    )
+    print(
+        f"Cumulative CORR Drawdown: {res['corr_drawdown']:.4f} pts | Max TuW: {tuw_info['tuw_max_eras']} eras "
+        f"({tuw_info['tuw_max_years']:.2f} yr) | HHI (+ / -): {res['hhi_pos']:.4f} / {res['hhi_neg']:.4f}"
+    )
+    print(f"Mean Absolute Error (MAE): {res['mae']:.4f}")
+    print(f"Forecast Bias (mean(y - y_hat)): {res['forecast_bias']:.4f}")
+    print(f"Directional Hit Rate: {res['directional_hit_rate']:.4f} ({res['directional_accuracy_pct']:.1f}%)")
+    print(
+        f"Era CORR White-Noise & Regime Tests | Lag-1 ACF: {res['era_corr_lag1_acf']:.4f} | "
+        f"Ljung-Box p: {res['ljung_box_pvalue']:.4f} | ARCH-LM p: {res['arch_lm_pvalue']:.4f} | ADF p: {res['adf_pvalue']:.4f}"
+    )
+    print(
+        f"Era CORR Tail Risk | Skew: {res['era_corr_skew']:.4f} | Excess Kurtosis: {res['era_corr_kurtosis']:.4f} | "
+        f"Jarque-Bera p: {res['jarque_bera_pvalue']:.4f}"
+    )
+    if np.isfinite(res["feature_exposure"]):
+        fe_max_str = f" (max era: {res['max_feature_exposure']:.4f})" if np.isfinite(res["max_feature_exposure"]) else ""
+        print(f"Feature Exposure (Per-Era Mean): {res['feature_exposure']:.4f}{fe_max_str}")
+    if np.isfinite(res["feature_neutral_corr"]):
+        print(f"Feature Neutral Correlation (FNC): {res['feature_neutral_corr']:.4f} (FNC Sharpe: {res['fnc_sharpe']:.4f})")
+    print(sanity_msg)
+
+
 def evaluate_numerai_predictions(
     y_true: Any,
     y_pred: Any,
@@ -1748,8 +1938,6 @@ def evaluate_numerai_predictions(
 
     spearman_era_corrs = compute_per_era_spearman_corr(targets, preds, eras=eras)
     numerai_era_corrs = compute_per_era_numerai_corr(targets, preds, eras=eras)
-
-    # Legacy tutorial Spearman payout proxy (not official v6.0 NCORR/NMMC staking payout; see simulate_stake_pnl)
     payout_raw = (spearman_era_corrs / 0.2).clip(-1.0, 1.0)
     spearman_mean = float(np.round(spearman_era_corrs.mean(), 4)) if len(spearman_era_corrs) else 0.0
     numerai_corr_mean = float(np.round(numerai_era_corrs.mean(), 4)) if len(numerai_era_corrs) else 0.0
@@ -1757,8 +1945,7 @@ def evaluate_numerai_predictions(
     spearman_sharpe = float(np.round(sharpe_ratio(spearman_era_corrs), 4))
     numerai_sharpe = float(np.round(sharpe_ratio(numerai_era_corrs), 4))
     validation_psr = float(np.round(compute_probabilistic_sharpe_ratio(numerai_era_corrs, benchmark_sr=0.0), 4))
-    lo_info = compute_lo_adjusted_sharpe(numerai_era_corrs)
-    lo_sharpe = float(np.round(lo_info["sr_lo"], 4))
+    lo_sharpe = float(np.round(compute_lo_adjusted_sharpe(numerai_era_corrs)["sr_lo"], 4))
     min_trl = compute_min_track_record_length(numerai_era_corrs, benchmark_sr=0.0, confidence=0.95)
     min_trl_out = float(np.round(min_trl, 1)) if np.isfinite(min_trl) else float(np.inf)
     hhi_info = compute_hhi_concentration(numerai_era_corrs)
@@ -1768,172 +1955,42 @@ def evaluate_numerai_predictions(
     raw_lag1_acf = _safe_autocorr(numerai_era_corrs.to_numpy(dtype=np.float64), lag=1) if len(numerai_era_corrs) >= 3 else 0.0
     era_corr_lag1_acf = float(np.round(raw_lag1_acf, 4)) if np.isfinite(raw_lag1_acf) else 0.0
 
-    # Expanded Financial Time-Series Diagnostics (Ljung-Box, ARCH-LM, ADF Stationarity, Skew, Kurtosis, Jarque-Bera, Directional Hit Rate)
+    ts_diag = _compute_era_corr_ts_diagnostics(numerai_era_corrs)
+    directional_hit_rate = _compute_directional_hit_rate(targets, preds)
     corrs_arr = numerai_era_corrs.to_numpy(dtype=np.float64)
-    corrs_std = float(np.std(corrs_arr)) if len(corrs_arr) else 0.0
-    lb_lag = min(10, max(1, int(np.log(max(2, len(corrs_arr))))))
-    if len(corrs_arr) > lb_lag + 1 and corrs_std > 1e-12:
-        try:
-            lb_df = acorr_ljungbox(corrs_arr, lags=[lb_lag], return_df=True)
-            raw_lb_p = float(lb_df["lb_pvalue"].to_numpy()[0])
-            ljung_box_pvalue = float(np.round(raw_lb_p, 4)) if np.isfinite(raw_lb_p) else 1.0
-        except Exception:
-            ljung_box_pvalue = 1.0
-    else:
-        ljung_box_pvalue = 1.0
-
-    if len(corrs_arr) >= 6 and corrs_std > 1e-12:
-        try:
-            nlags_arch = min(4, max(1, (len(corrs_arr) - 2) // 3))
-            raw_arch_p = _run_arch_lm_pvalue(corrs_arr, nlags=nlags_arch)
-            arch_lm_pvalue = float(np.round(raw_arch_p, 4)) if np.isfinite(raw_arch_p) else 1.0
-        except Exception:
-            arch_lm_pvalue = 1.0
-    else:
-        arch_lm_pvalue = 1.0
-
-    if len(corrs_arr) >= 6 and corrs_std > 1e-12:
-        try:
-            _, raw_adf_p = _run_adfuller(corrs_arr, maxlag=min(4, max(0, len(corrs_arr) // 4 - 1)))
-            adf_pvalue = float(np.round(raw_adf_p, 4)) if np.isfinite(raw_adf_p) else 1.0
-        except Exception:
-            adf_pvalue = 1.0
-    else:
-        adf_pvalue = 1.0
-
-    if len(corrs_arr) >= 3 and corrs_std > 1e-12:
-        raw_skew = float(stats.skew(corrs_arr, bias=False))
-        era_corr_skew = float(np.round(raw_skew, 4)) if np.isfinite(raw_skew) else 0.0
-    else:
-        era_corr_skew = 0.0
-
-    if len(corrs_arr) >= 4 and corrs_std > 1e-12:
-        raw_kurt = float(stats.kurtosis(corrs_arr, fisher=True, bias=False))
-        era_corr_kurtosis = float(np.round(raw_kurt, 4)) if np.isfinite(raw_kurt) else 0.0
-        raw_jb_p = float(stats.jarque_bera(corrs_arr).pvalue)
-        jarque_bera_pvalue = float(np.round(raw_jb_p, 4)) if np.isfinite(raw_jb_p) else 1.0
-    else:
-        era_corr_kurtosis = 0.0
-        jarque_bera_pvalue = 1.0
-
-    if len(targets):
-        in_unit_scale = (float(np.nanmin(preds)) >= -0.05) and (float(np.nanmax(preds)) <= 1.05) and (0.15 <= float(np.mean(preds)) <= 0.85)
-        pred_center = 0.5 if in_unit_scale else float(np.nanmedian(preds))
-        non_neutral_mask = np.abs(targets - 0.5) > 1e-9
-        if np.any(non_neutral_mask):
-            directional_hit_rate = float(
-                np.round(np.mean(np.sign(targets[non_neutral_mask] - 0.5) == np.sign(preds[non_neutral_mask] - pred_center)), 4)
-            )
-        else:
-            directional_hit_rate = 0.5
-    else:
-        directional_hit_rate = 0.0
-
     numerai_corr_pct = float(np.round(numerai_corr_mean * 100.0, 2))
     positive_era_pct = float(np.round(float(np.mean(corrs_arr > 0.0)) * 100.0, 2)) if len(corrs_arr) else 0.0
-    # Numerai Forum #1454 (Posts #5-#6): Era Consistency (% of eras with CORR > 0.002)
     era_consistency_pct = float(np.round(float(np.mean(corrs_arr > 0.002)) * 100.0, 2)) if len(corrs_arr) else 0.0
     directional_accuracy_pct = float(np.round(directional_hit_rate * 100.0, 2))
 
     cumulative_corr = numerai_era_corrs.cumsum()
     if len(cumulative_corr):
-        running_peak = pd.Series(
-            np.maximum.accumulate(np.insert(cumulative_corr.to_numpy(), 0, 0.0))[1:],
-            index=cumulative_corr.index,
-        )
+        running_peak = pd.Series(np.maximum.accumulate(np.insert(cumulative_corr.to_numpy(), 0, 0.0))[1:], index=cumulative_corr.index)
         corr_drawdown = float(np.round((running_peak - cumulative_corr).max(), 4))
     else:
         corr_drawdown = 0.0
 
+    feature_exposure = float(np.nan)
     max_feature_exposure = float(np.nan)
-    if features_df is not None and (feature_columns is None or len(feature_columns) > 0):
-        fe_mean, fe_per_era = compute_feature_exposure(
-            features_df, preds, feature_columns=feature_columns, eras=eras, return_per_era=True
-        )
-        feature_exposure = float(fe_mean)
-        if len(fe_per_era) > 0:
-            max_feature_exposure = float(np.round(float(fe_per_era.max()), 4))
-    else:
-        feature_exposure = float(np.nan)
-
-    # Feature Neutral Correlation (FNC): automatic on small/medium feature slices or whenever compute_fnc=True
     fnc_mean = float(np.nan)
     fnc_sharpe = float(np.nan)
     fnc_era_corrs = pd.Series(dtype=np.float64)
     if features_df is not None and (feature_columns is None or len(feature_columns) > 0):
+        fe_mean, fe_per_era = compute_feature_exposure(features_df, preds, feature_columns=feature_columns, eras=eras, return_per_era=True)
+        feature_exposure = float(fe_mean)
+        if len(fe_per_era) > 0:
+            max_feature_exposure = float(np.round(float(fe_per_era.max()), 4))
         n_cand_cols = len(feature_columns) if feature_columns is not None else len(features_df.columns)
-        auto_run_fnc = (compute_fnc is True) or (compute_fnc is None and len(preds) <= 250_000 and n_cand_cols <= 100)
-        if auto_run_fnc:
+        if (compute_fnc is True) or (compute_fnc is None and len(preds) <= 250_000 and n_cand_cols <= 100):
             fnc_res = compute_per_era_fnc(
-                targets,
-                preds,
-                features_df,
-                eras=eras,
-                feature_columns=feature_columns,
-                proportion=1.0,
-                max_neutralize_features=100,
+                targets, preds, features_df, eras=eras, feature_columns=feature_columns, proportion=1.0, max_neutralize_features=100
             )
             fnc_mean = float(fnc_res["fnc_mean"])
             fnc_sharpe = float(fnc_res["fnc_sharpe"])
             fnc_era_corrs = fnc_res["fnc_era_corrs"]
 
-    if numerai_corr_mean > CORR_SANITY_HIGH_THRESHOLD:
-        sanity_status = "LEAKAGE_WARNING"
-        sanity_msg = (
-            f"[SANITY WARNING — LIKELY LEAKAGE] numerai_corr={numerai_corr_mean:.4f} > {CORR_SANITY_HIGH_THRESHOLD:.3f} ceiling "
-            "(check for future era/target leakage or in-sample overfitting)."
-        )
-    elif numerai_corr_mean < CORR_SANITY_LOW_THRESHOLD:
-        sanity_status = "LOW_SIGNAL_WARNING"
-        sanity_msg = (
-            f"[SANITY WARNING — WEAK/BROKEN SIGNAL] numerai_corr={numerai_corr_mean:.4f} < {CORR_SANITY_LOW_THRESHOLD:.3f} floor "
-            "(check alignment, target, or over-regularization)."
-        )
-    else:
-        sanity_status = "OK"
-        sanity_msg = (
-            f"[SANITY CHECK PASSED] numerai_corr={numerai_corr_mean:.4f} is within healthy "
-            f"[{CORR_SANITY_LOW_THRESHOLD:.3f}, {CORR_SANITY_HIGH_THRESHOLD:.3f}] Numerai range."
-        )
-
-    if verbose:
-        if label:
-            print(f"--- {label} ---")
-        print(
-            f"Percentage Summary | Numerai CORR: {numerai_corr_pct:+.2f}% | "
-            f"Positive Eras: {positive_era_pct:.1f}% | Era Consistency (>0.002): {era_consistency_pct:.1f}% | "
-            f"Directional Accuracy: {directional_accuracy_pct:.1f}%"
-        )
-        print(f"Numerai CORR: {numerai_corr_mean:.4f}")
-        print(f"Spearman Correlation: {spearman_mean:.4f}")
-        print(f"Average Payout (Legacy Spearman Proxy): {payout_mean:.4f}")
-        print(
-            f"Sharpe Ratio (Numerai / Lo-Adj / Spearman): {numerai_sharpe:.4f} / {lo_sharpe:.4f} / {spearman_sharpe:.4f} | "
-            f"PSR (SR > 0): {validation_psr:.4f} | MinTRL: {min_trl_out} eras"
-        )
-        print(
-            f"Cumulative CORR Drawdown: {corr_drawdown:.4f} pts | Max TuW: {tuw_info['tuw_max_eras']} eras "
-            f"({tuw_info['tuw_max_years']:.2f} yr) | HHI (+ / -): {hhi_info['hhi_pos']:.4f} / {hhi_info['hhi_neg']:.4f}"
-        )
-        print(f"Mean Absolute Error (MAE): {mae_val:.4f}")
-        print(f"Forecast Bias (mean(y - y_hat)): {forecast_bias:.4f}")
-        print(f"Directional Hit Rate: {directional_hit_rate:.4f} ({directional_accuracy_pct:.1f}%)")
-        print(
-            f"Era CORR White-Noise & Regime Tests | Lag-1 ACF: {era_corr_lag1_acf:.4f} | "
-            f"Ljung-Box p: {ljung_box_pvalue:.4f} | ARCH-LM p: {arch_lm_pvalue:.4f} | ADF p: {adf_pvalue:.4f}"
-        )
-        print(
-            f"Era CORR Tail Risk | Skew: {era_corr_skew:.4f} | Excess Kurtosis: {era_corr_kurtosis:.4f} | "
-            f"Jarque-Bera p: {jarque_bera_pvalue:.4f}"
-        )
-        if np.isfinite(feature_exposure):
-            fe_max_str = f" (max era: {max_feature_exposure:.4f})" if np.isfinite(max_feature_exposure) else ""
-            print(f"Feature Exposure (Per-Era Mean): {feature_exposure:.4f}{fe_max_str}")
-        if np.isfinite(fnc_mean):
-            print(f"Feature Neutral Correlation (FNC): {fnc_mean:.4f} (FNC Sharpe: {fnc_sharpe:.4f})")
-        print(sanity_msg)
-
-    return {
+    sanity_status, sanity_msg = _format_eval_sanity_status(numerai_corr_mean)
+    result = {
         "numerai_corr": numerai_corr_mean,
         "numerai_corr_pct": numerai_corr_pct,
         "positive_era_pct": positive_era_pct,
@@ -1954,12 +2011,7 @@ def evaluate_numerai_predictions(
         "forecast_bias": forecast_bias,
         "directional_hit_rate": directional_hit_rate,
         "era_corr_lag1_acf": era_corr_lag1_acf,
-        "ljung_box_pvalue": ljung_box_pvalue,
-        "arch_lm_pvalue": arch_lm_pvalue,
-        "adf_pvalue": adf_pvalue,
-        "era_corr_skew": era_corr_skew,
-        "era_corr_kurtosis": era_corr_kurtosis,
-        "jarque_bera_pvalue": jarque_bera_pvalue,
+        **ts_diag,
         "corr_drawdown": corr_drawdown,
         "feature_exposure": feature_exposure,
         "max_feature_exposure": max_feature_exposure,
@@ -1970,6 +2022,9 @@ def evaluate_numerai_predictions(
         "numerai_era_corrs": numerai_era_corrs,
         "spearman_era_corrs": spearman_era_corrs,
     }
+    if verbose:
+        _print_evaluation_report(result, label=label, tuw_info=tuw_info, sanity_msg=sanity_msg)
+    return result
 
 
 def compute_eda_era_stationarity(
@@ -2003,6 +2058,142 @@ def compute_eda_era_stationarity(
             "stationary_at_5pct": bool(pval < 0.05),
         })
     return pd.DataFrame(rows)
+
+
+def _run_walk_forward_step(
+    start_idx: int,
+    *,
+    estimator: Any,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    y_train_s: pd.Series,
+    train_era_arr: np.ndarray,
+    X_validation: Optional[pd.DataFrame],
+    y_val_s: Optional[pd.Series],
+    val_era_arr: np.ndarray,
+    unique_val_eras: np.ndarray,
+    step: int,
+    horizon: int,
+    buf: int,
+    stride: int,
+    mode: str,
+    train_era_span: int,
+    balance_era_density: bool,
+    median_train_era_rows: int,
+    rng: np.random.Generator,
+    rng_lock: threading.Lock,
+    enforce_time_budget: bool,
+    wf_start_t: float,
+    inner_threads: Optional[int],
+    val_loader: Optional[Any],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Execute one chronological walk-forward refit and chunk prediction step."""
+    if enforce_time_budget and is_cv_time_guard_active():
+        check_time_budget(wf_start_t, context="walk_forward_predict")
+    chunk_eras = unique_val_eras[start_idx : start_idx + step]
+    forecast_origin_era = int(chunk_eras[0])
+    settled_cutoff_era = forecast_origin_era - horizon - buf
+    min_sliding_era = (settled_cutoff_era - max(1, train_era_span)) if mode == "sliding" else None
+
+    train_mask = train_era_arr <= settled_cutoff_era
+    if min_sliding_era is not None:
+        train_mask = train_mask & (train_era_arr >= min_sliding_era)
+
+    settled_val_eras = unique_val_eras[unique_val_eras <= settled_cutoff_era]
+    if min_sliding_era is not None:
+        settled_val_eras = settled_val_eras[settled_val_eras >= min_sliding_era]
+    if stride > 1 and len(settled_val_eras) > 0:
+        settled_val_eras = settled_val_eras[::stride]
+
+    has_train = bool(np.any(train_mask))
+    has_val_settled = len(settled_val_eras) > 0
+    val_chunk_mask = np.isin(val_era_arr, chunk_eras)
+    if not has_train and not has_val_settled:
+        return val_chunk_mask, np.full(int(np.sum(val_chunk_mask)), float(np.mean(y_train_s)) if len(y_train_s) else 0.5, dtype=np.float64)
+
+    gap_eras = unique_val_eras[(unique_val_eras > settled_cutoff_era) & (unique_val_eras < forecast_origin_era)]
+    if val_loader is not None and X_validation is None:
+        needed_eras = sorted({int(e) for e in np.concatenate([settled_val_eras, gap_eras, chunk_eras])})
+        sub_val_df = val_loader(needed_eras)
+        sub_eras = pd.to_numeric(sub_val_df["era"], errors="coerce").to_numpy(dtype=np.int32)
+        target_name = getattr(y_train, "name", None) or "target"
+        sub_y = pd.Series(pd.to_numeric(sub_val_df[target_name], errors="coerce").to_numpy(dtype=np.float32), index=sub_val_df.index)
+        X_val_src = sub_val_df[[c for c in X_train.columns if c in sub_val_df.columns]]
+        y_val_src = sub_y
+        src_era_arr = sub_eras
+    else:
+        sub_val_df, sub_y = None, None
+        X_val_src, y_val_src, src_era_arr = X_validation, y_val_s, val_era_arr
+
+    val_fit_mask = np.isin(src_era_arr, settled_val_eras) if has_val_settled else np.zeros(len(src_era_arr), dtype=bool)
+    if balance_era_density and has_train and has_val_settled and median_train_era_rows > 0:
+        val_fit_indices = np.flatnonzero(val_fit_mask)
+        _, vf_counts = np.unique(src_era_arr[val_fit_indices], return_counts=True)
+        if len(vf_counts) > 0 and float(np.median(vf_counts)) > 1.5 * float(median_train_era_rows):
+            balanced_mask = np.zeros(len(src_era_arr), dtype=bool)
+            for e_id in settled_val_eras:
+                e_pos = np.flatnonzero(src_era_arr == e_id)
+                if len(e_pos) > median_train_era_rows:
+                    with rng_lock:
+                        pick = rng.choice(e_pos, size=median_train_era_rows, replace=False)
+                    balanced_mask[pick] = True
+                else:
+                    balanced_mask[e_pos] = True
+            val_fit_mask = balanced_mask
+
+    if has_train and not has_val_settled:
+        X_fit = X_train if bool(np.all(train_mask)) else X_train.loc[train_mask]
+        y_fit = y_train_s if bool(np.all(train_mask)) else y_train_s.loc[train_mask]
+    elif not has_train and has_val_settled:
+        X_fit, y_fit = X_val_src.loc[val_fit_mask], y_val_src.loc[val_fit_mask]
+    else:
+        X_tr_part = X_train if bool(np.all(train_mask)) else X_train.loc[train_mask]
+        y_tr_part = y_train_s if bool(np.all(train_mask)) else y_train_s.loc[train_mask]
+        X_fit = pd.concat([X_tr_part, X_val_src.loc[val_fit_mask]], axis=0, ignore_index=True)
+        y_fit = pd.concat([y_tr_part.reset_index(drop=True), y_val_src.loc[val_fit_mask].reset_index(drop=True)], axis=0, ignore_index=True)
+        del X_tr_part, y_tr_part
+
+    if isinstance(X_fit, pd.DataFrame) and "era" in X_fit.columns and len(X_fit) > 0:
+        max_fit_era = int(pd.to_numeric(X_fit["era"], errors="coerce").max())
+        if max_fit_era > settled_cutoff_era:
+            raise ValueError(f"Walk-forward leakage detected: max fit era ({max_fit_era}) > settled_cutoff_era ({settled_cutoff_era}).")
+
+    step_model = clone(estimator)
+    chunk_params = step_model.get_params(deep=True)
+    set_overrides: Dict[str, Any] = {}
+    if "estimator__walk_forward_step_eras" in chunk_params:
+        set_overrides["estimator__walk_forward_step_eras"] = None
+    elif "walk_forward_step_eras" in chunk_params:
+        set_overrides["walk_forward_step_eras"] = None
+    if stride > 1:
+        if "estimator__era_stride" in chunk_params:
+            set_overrides["estimator__era_stride"] = 1
+        elif "era_stride" in chunk_params:
+            set_overrides["era_stride"] = 1
+    if inner_threads is not None:
+        for k in ("estimator__lgbm_n_jobs", "lgbm_n_jobs", "estimator__n_jobs", "n_jobs"):
+            if k in chunk_params:
+                set_overrides[k] = inner_threads
+    if set_overrides:
+        step_model.set_params(**set_overrides)
+    step_model.fit(X_fit, y_fit)
+
+    src_chunk_mask = np.isin(src_era_arr, chunk_eras)
+    gap_mask = (src_era_arr > settled_cutoff_era) & (src_era_arr < forecast_origin_era)
+    if bool(np.any(gap_mask)) and isinstance(X_val_src, pd.DataFrame):
+        non_target_cols = [c for c in X_val_src.columns if not str(c).startswith("target")]
+        X_gap = X_val_src.loc[gap_mask, non_target_cols]
+        X_chunk = X_val_src.loc[src_chunk_mask, non_target_cols]
+        X_pred_in = pd.concat([X_gap, X_chunk], axis=0, ignore_index=True)
+        chunk_preds_full = np.asarray(step_model.predict(X_pred_in), dtype=np.float64).ravel()
+        out_preds = chunk_preds_full[len(X_gap) :]
+        del X_gap, X_chunk, X_pred_in, chunk_preds_full
+    else:
+        out_preds = np.asarray(step_model.predict(X_val_src.loc[src_chunk_mask]), dtype=np.float64).ravel()
+
+    del X_fit, y_fit, step_model, sub_val_df, sub_y, X_val_src
+    gc.collect()
+    return val_chunk_mask, out_preds
 
 
 def walk_forward_predict(
@@ -2042,12 +2233,7 @@ def walk_forward_predict(
     train_era_span = int(np.max(train_era_arr) - np.min(train_era_arr)) if len(train_era_arr) else 52
     rng = np.random.default_rng(int(random_state))
     rng_lock = threading.Lock()
-
-    if len(train_era_arr) > 0:
-        _, tr_counts = np.unique(train_era_arr, return_counts=True)
-        median_train_era_rows = int(np.median(tr_counts))
-    else:
-        median_train_era_rows = 0
+    median_train_era_rows = int(np.median(np.unique(train_era_arr, return_counts=True)[1])) if len(train_era_arr) > 0 else 0
 
     y_train_s = pd.Series(np.asarray(y_train, dtype=np.float32).ravel(), index=X_train.index)
     y_val_s = (
@@ -2055,8 +2241,6 @@ def walk_forward_predict(
         if (X_validation is not None and y_validation is not None)
         else None
     )
-
-    import sys
 
     _bu_mod = sys.modules.get("baseline_utils")
     _lgb_mod = sys.modules.get("lgbm_utils")
@@ -2076,144 +2260,43 @@ def walk_forward_predict(
     req_jobs = cpu_cnt if int(n_jobs) < 0 else max(1, int(n_jobs))
     base_params = estimator.get_params(deep=True)
     has_inner_threads = ("estimator__lgbm_n_jobs" in base_params) or ("lgbm_n_jobs" in base_params) or ("estimator__n_jobs" in base_params) or ("n_jobs" in base_params)
-    if req_jobs > 1 and len(start_indices) > 1:
-        eff_wf_jobs = min(2, req_jobs, len(start_indices)) if has_inner_threads else min(req_jobs, len(start_indices))
-    else:
-        eff_wf_jobs = 1
+    eff_wf_jobs = (min(2, req_jobs, len(start_indices)) if has_inner_threads else min(req_jobs, len(start_indices))) if (req_jobs > 1 and len(start_indices) > 1) else 1
     inner_threads = max(1, cpu_cnt // eff_wf_jobs) if (has_inner_threads and eff_wf_jobs > 1) else None
 
-    def _run_wf_step(start_idx: int) -> Tuple[np.ndarray, np.ndarray]:
-        if enforce_time_budget and is_cv_time_guard_active():
-            check_time_budget(wf_start_t, context="walk_forward_predict")
-        chunk_eras = unique_val_eras[start_idx : start_idx + step]
-        forecast_origin_era = int(chunk_eras[0])
-        settled_cutoff_era = forecast_origin_era - horizon - buf
-        min_sliding_era = (settled_cutoff_era - max(1, train_era_span)) if mode == "sliding" else None
-
-        train_mask = train_era_arr <= settled_cutoff_era
-        if min_sliding_era is not None:
-            train_mask = train_mask & (train_era_arr >= min_sliding_era)
-
-        settled_val_eras = unique_val_eras[unique_val_eras <= settled_cutoff_era]
-        if min_sliding_era is not None:
-            settled_val_eras = settled_val_eras[settled_val_eras >= min_sliding_era]
-        if stride > 1 and len(settled_val_eras) > 0:
-            settled_val_eras = settled_val_eras[::stride]
-
-        has_train = bool(np.any(train_mask))
-        has_val_settled = len(settled_val_eras) > 0
-        val_chunk_mask = np.isin(val_era_arr, chunk_eras)
-
-        if not has_train and not has_val_settled:
-            return val_chunk_mask, np.full(int(np.sum(val_chunk_mask)), float(np.mean(y_train_s)) if len(y_train_s) else 0.5, dtype=np.float64)
-
-        gap_eras = unique_val_eras[(unique_val_eras > settled_cutoff_era) & (unique_val_eras < forecast_origin_era)]
-
-        if val_loader is not None and X_validation is None:
-            needed_eras = sorted({int(e) for e in np.concatenate([settled_val_eras, gap_eras, chunk_eras])})
-            sub_val_df = val_loader(needed_eras)
-            sub_eras = pd.to_numeric(sub_val_df["era"], errors="coerce").to_numpy(dtype=np.int32)
-            target_name = getattr(y_train, "name", None) or "target"
-            sub_y = pd.Series(
-                pd.to_numeric(sub_val_df[target_name], errors="coerce").to_numpy(dtype=np.float32),
-                index=sub_val_df.index,
-            )
-            X_val_src = sub_val_df[[c for c in X_train.columns if c in sub_val_df.columns]]
-            y_val_src = sub_y
-            src_era_arr = sub_eras
-        else:
-            X_val_src = X_validation
-            y_val_src = y_val_s
-            src_era_arr = val_era_arr
-
-        val_fit_mask = np.isin(src_era_arr, settled_val_eras) if has_val_settled else np.zeros(len(src_era_arr), dtype=bool)
-        if balance_era_density and has_train and has_val_settled and median_train_era_rows > 0:
-            val_fit_indices = np.flatnonzero(val_fit_mask)
-            val_fit_eras_sub = src_era_arr[val_fit_indices]
-            _, vf_counts = np.unique(val_fit_eras_sub, return_counts=True)
-            if len(vf_counts) > 0 and float(np.median(vf_counts)) > 1.5 * float(median_train_era_rows):
-                balanced_mask = np.zeros(len(src_era_arr), dtype=bool)
-                for e_id in settled_val_eras:
-                    e_pos = np.flatnonzero(src_era_arr == e_id)
-                    if len(e_pos) > median_train_era_rows:
-                        with rng_lock:
-                            pick = rng.choice(e_pos, size=median_train_era_rows, replace=False)
-                        balanced_mask[pick] = True
-                    else:
-                        balanced_mask[e_pos] = True
-                val_fit_mask = balanced_mask
-
-        if has_train and not has_val_settled:
-            if bool(np.all(train_mask)):
-                X_fit = X_train
-                y_fit = y_train_s
-            else:
-                X_fit = X_train.loc[train_mask]
-                y_fit = y_train_s.loc[train_mask]
-        elif not has_train and has_val_settled:
-            X_fit = X_val_src.loc[val_fit_mask]
-            y_fit = y_val_src.loc[val_fit_mask]
-        else:
-            X_tr_part = X_train if bool(np.all(train_mask)) else X_train.loc[train_mask]
-            y_tr_part = y_train_s if bool(np.all(train_mask)) else y_train_s.loc[train_mask]
-            X_fit = pd.concat([X_tr_part, X_val_src.loc[val_fit_mask]], axis=0, ignore_index=True)
-            y_fit = pd.concat([y_tr_part.reset_index(drop=True), y_val_src.loc[val_fit_mask].reset_index(drop=True)], axis=0, ignore_index=True)
-            del X_tr_part, y_tr_part
-
-        if isinstance(X_fit, pd.DataFrame) and "era" in X_fit.columns and len(X_fit) > 0:
-            max_fit_era = int(pd.to_numeric(X_fit["era"], errors="coerce").max())
-            if max_fit_era > settled_cutoff_era:
-                raise ValueError(
-                    f"Walk-forward leakage detected: max fit era ({max_fit_era}) > settled_cutoff_era ({settled_cutoff_era})."
-                )
-
-        step_model = clone(estimator)
-        chunk_params = step_model.get_params(deep=True)
-        set_overrides: Dict[str, Any] = {}
-        if "estimator__walk_forward_step_eras" in chunk_params:
-            set_overrides["estimator__walk_forward_step_eras"] = None
-        elif "walk_forward_step_eras" in chunk_params:
-            set_overrides["walk_forward_step_eras"] = None
-        if stride > 1:
-            if "estimator__era_stride" in chunk_params:
-                set_overrides["estimator__era_stride"] = 1
-            elif "era_stride" in chunk_params:
-                set_overrides["era_stride"] = 1
-        if inner_threads is not None:
-            for k in ("estimator__lgbm_n_jobs", "lgbm_n_jobs", "estimator__n_jobs", "n_jobs"):
-                if k in chunk_params:
-                    set_overrides[k] = inner_threads
-        if set_overrides:
-            step_model.set_params(**set_overrides)
-        step_model.fit(X_fit, y_fit)
-
-        src_chunk_mask = np.isin(src_era_arr, chunk_eras)
-        gap_mask = (src_era_arr > settled_cutoff_era) & (src_era_arr < forecast_origin_era)
-        if bool(np.any(gap_mask)) and isinstance(X_val_src, pd.DataFrame):
-            non_target_cols = [c for c in X_val_src.columns if not str(c).startswith("target")]
-            X_gap = X_val_src.loc[gap_mask, non_target_cols]
-            X_chunk = X_val_src.loc[src_chunk_mask, non_target_cols]
-            X_pred_in = pd.concat([X_gap, X_chunk], axis=0, ignore_index=True)
-            chunk_preds_full = np.asarray(step_model.predict(X_pred_in), dtype=np.float64).ravel()
-            out_preds = chunk_preds_full[len(X_gap) :]
-            del X_gap, X_chunk, X_pred_in, chunk_preds_full
-        else:
-            out_preds = np.asarray(step_model.predict(X_val_src.loc[src_chunk_mask]), dtype=np.float64).ravel()
-
-        del X_fit, y_fit, step_model
-        if val_loader is not None and X_validation is None:
-            del sub_val_df, sub_y, X_val_src
-        gc.collect()
-        return val_chunk_mask, out_preds
-
+    step_fn = partial(
+        _run_walk_forward_step,
+        estimator=estimator,
+        X_train=X_train,
+        y_train=y_train,
+        y_train_s=y_train_s,
+        train_era_arr=train_era_arr,
+        X_validation=X_validation,
+        y_val_s=y_val_s,
+        val_era_arr=val_era_arr,
+        unique_val_eras=unique_val_eras,
+        step=step,
+        horizon=horizon,
+        buf=buf,
+        stride=stride,
+        mode=mode,
+        train_era_span=train_era_span,
+        balance_era_density=balance_era_density,
+        median_train_era_rows=median_train_era_rows,
+        rng=rng,
+        rng_lock=rng_lock,
+        enforce_time_budget=enforce_time_budget,
+        wf_start_t=wf_start_t,
+        inner_threads=inner_threads,
+        val_loader=val_loader,
+    )
     try:
         if eff_wf_jobs > 1:
             with ThreadPoolExecutor(max_workers=eff_wf_jobs) as pool:
-                for val_chunk_mask, out_preds in pool.map(_run_wf_step, start_indices):
+                for val_chunk_mask, out_preds in pool.map(step_fn, start_indices):
                     wf_preds[val_chunk_mask] = out_preds
         else:
             for start_idx in start_indices:
-                val_chunk_mask, out_preds = _run_wf_step(start_idx)
+                val_chunk_mask, out_preds = step_fn(start_idx)
                 wf_preds[val_chunk_mask] = out_preds
     finally:
         if _bu_mod is not None and hasattr(_bu_mod, "set_extraction_cache_suspended"):
@@ -2355,6 +2438,113 @@ def normalize_baseline_mode(baseline_mode: Any) -> Optional[Tuple[str, ...]]:
     return tuple(resolved)
 
 
+def _validate_experiment_knobs(
+    *,
+    search_mode: str,
+    score_version: str,
+    cv_strategy: str,
+    eval_mode: str,
+    walk_forward_window: str,
+    era_weighting: Optional[str],
+    baseline_mode: Optional[Any],
+    downsample_mode: Optional[str],
+    downsample_frac: float,
+    val_downsample_mode: Optional[str],
+    val_downsample_frac: Optional[float],
+    cv_split: float,
+) -> Dict[str, Any]:
+    """Validate and normalize categorical/numeric experiment configuration knobs."""
+    clean_search = str(search_mode).strip().lower()
+    clean_score_version = str(score_version or "v0_default").strip().lower()
+    clean_cv = str(cv_strategy).strip().lower()
+    clean_eval = str(eval_mode).strip().lower()
+    clean_wf_win = str(walk_forward_window).strip().lower()
+    clean_weight = str(era_weighting).strip().lower() if era_weighting is not None else None
+    resolved_baselines = normalize_baseline_mode(baseline_mode)
+    if resolved_baselines is None:
+        clean_baseline: Any = None
+    elif resolved_baselines == CANONICAL_BASELINES and isinstance(baseline_mode, str) and baseline_mode.strip().lower() == "all":
+        clean_baseline = "all"
+    elif len(resolved_baselines) == 1 and isinstance(baseline_mode, str):
+        clean_baseline = resolved_baselines[0]
+    else:
+        clean_baseline = list(resolved_baselines)
+    clean_downsample_mode = None if downsample_mode in (None, False, "None", "none", "null", "") else str(downsample_mode).strip().lower()
+    clean_val_downsample_mode = None if val_downsample_mode in (None, False, "None", "none", "null", "") else str(val_downsample_mode).strip().lower()
+    cv_split_val = float(cv_split)
+    downsample_frac_val = float(downsample_frac)
+    val_downsample_frac_raw = None if val_downsample_frac is None else float(val_downsample_frac)
+
+    if clean_search not in ("grid", "bayes"):
+        raise ValueError("search_mode must be 'grid' or 'bayes'")
+    if clean_score_version not in VALID_SCORE_VERSIONS:
+        raise ValueError(f"score_version must be one of {VALID_SCORE_VERSIONS}, got {score_version!r}")
+    if clean_cv not in ("timeseries", "purged_kfold", "cpcv"):
+        raise ValueError("cv_strategy must be 'timeseries', 'purged_kfold', or 'cpcv' (unpurged/non-temporal CV strategies rejected to prevent leakage)")
+    if not (0.0 < cv_split_val < 1.0):
+        raise ValueError(f"cv_split must be strictly in (0.0, 1.0), got {cv_split!r}")
+    if clean_downsample_mode not in VALID_DOWNSAMPLE_MODES:
+        raise ValueError(f"downsample_mode must be a whole-era mode in {VALID_DOWNSAMPLE_MODES}, got {downsample_mode!r}")
+    if not (0.0 < downsample_frac_val <= 1.0):
+        raise ValueError(f"downsample_frac must be in (0.0, 1.0], got {downsample_frac!r}")
+    if clean_val_downsample_mode not in VALID_VAL_DOWNSAMPLE_MODES:
+        raise ValueError(f"val_downsample_mode must be a whole-era mode in {VALID_VAL_DOWNSAMPLE_MODES}, got {val_downsample_mode!r}")
+    if val_downsample_frac_raw is not None and not (0.0 < val_downsample_frac_raw <= 1.0):
+        raise ValueError(f"val_downsample_frac must be in (0.0, 1.0], got {val_downsample_frac!r}")
+    if clean_val_downsample_mode is None:
+        resolved_val_downsample_mode = None
+        resolved_val_downsample_frac = 1.0 if val_downsample_frac_raw is None else val_downsample_frac_raw
+    else:
+        resolved_val_downsample_mode = clean_downsample_mode if clean_val_downsample_mode == "same" else clean_val_downsample_mode
+        resolved_val_downsample_frac = downsample_frac_val if val_downsample_frac_raw is None else val_downsample_frac_raw
+    if clean_eval not in ("static", "walk_forward", "both"):
+        raise ValueError("eval_mode must be 'static', 'walk_forward', or 'both'")
+    if clean_wf_win not in ("expanding", "sliding"):
+        raise ValueError("walk_forward_window must be 'expanding' or 'sliding'")
+    if clean_weight not in (None, "equal_era", "recency_linear", "recency_exp", "uniqueness", "uniqueness_decay"):
+        raise ValueError("era_weighting must be None, 'equal_era', 'recency_linear', 'recency_exp', 'uniqueness', or 'uniqueness_decay'")
+
+    return {
+        "clean_search": clean_search,
+        "clean_score_version": clean_score_version,
+        "clean_cv": clean_cv,
+        "clean_eval": clean_eval,
+        "clean_wf_win": clean_wf_win,
+        "clean_weight": clean_weight,
+        "resolved_baselines": resolved_baselines,
+        "clean_baseline": clean_baseline,
+        "clean_downsample_mode": clean_downsample_mode,
+        "downsample_frac_val": downsample_frac_val,
+        "resolved_val_downsample_mode": resolved_val_downsample_mode,
+        "resolved_val_downsample_frac": resolved_val_downsample_frac,
+        "cv_split_val": cv_split_val,
+    }
+
+
+def _resolve_era_stride_and_horizon(
+    target_col: str,
+    target_horizon_eras: Optional[int],
+    era_stride: Union[str, int, None],
+) -> Tuple[int, int, bool, int]:
+    """Infer target horizon, era stride, auto-stride flag, and embargo length."""
+    horizon = int(target_horizon_eras) if target_horizon_eras is not None else infer_target_horizon_eras(target_col)
+    if era_stride is None or (isinstance(era_stride, str) and era_stride.strip().lower() in ("auto", "none", "")):
+        resolved_era_stride = max(1, int(horizon))
+        era_stride_auto = True
+    else:
+        if isinstance(era_stride, bool):
+            raise ValueError(f"era_stride must be 'auto' or an integer >= 1, got {era_stride!r}")
+        try:
+            resolved_era_stride = int(era_stride)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"era_stride must be 'auto' or an integer >= 1, got {era_stride!r}") from exc
+        if resolved_era_stride < 1:
+            raise ValueError(f"era_stride must be >= 1, got {era_stride!r}")
+        era_stride_auto = False
+    embargo = max(1, int(np.ceil(horizon / resolved_era_stride)))
+    return horizon, resolved_era_stride, era_stride_auto, embargo
+
+
 def build_experiment_setup(
     *,
     target_col: str = "target",
@@ -2412,145 +2602,62 @@ def build_experiment_setup(
     lgbm_verbosity: int = -1,
 ) -> Dict[str, Any]:
     """Validate experiment knobs, auto-infer horizon/embargo, configure binning & caches, and return full Setup namespace."""
-    clean_search = str(search_mode).strip().lower()
-    clean_score_version = str(score_version or "v0_default").strip().lower()
-    clean_cv = str(cv_strategy).strip().lower()
-    clean_eval = str(eval_mode).strip().lower()
-    clean_wf_win = str(walk_forward_window).strip().lower()
-    clean_weight = str(era_weighting).strip().lower() if era_weighting is not None else None
-    resolved_baselines = normalize_baseline_mode(baseline_mode)
-    if resolved_baselines is None:
-        clean_baseline: Any = None
-    elif resolved_baselines == CANONICAL_BASELINES and isinstance(baseline_mode, str) and baseline_mode.strip().lower() == "all":
-        clean_baseline = "all"
-    elif len(resolved_baselines) == 1 and isinstance(baseline_mode, str):
-        clean_baseline = resolved_baselines[0]
-    else:
-        clean_baseline = list(resolved_baselines)
-    clean_downsample_mode = (
-        None
-        if downsample_mode in (None, False, "None", "none", "null", "")
-        else str(downsample_mode).strip().lower()
+    knobs = _validate_experiment_knobs(
+        search_mode=search_mode,
+        score_version=score_version,
+        cv_strategy=cv_strategy,
+        eval_mode=eval_mode,
+        walk_forward_window=walk_forward_window,
+        era_weighting=era_weighting,
+        baseline_mode=baseline_mode,
+        downsample_mode=downsample_mode,
+        downsample_frac=downsample_frac,
+        val_downsample_mode=val_downsample_mode,
+        val_downsample_frac=val_downsample_frac,
+        cv_split=cv_split,
     )
-    clean_val_downsample_mode = (
-        None
-        if val_downsample_mode in (None, False, "None", "none", "null", "")
-        else str(val_downsample_mode).strip().lower()
+    horizon, resolved_era_stride, era_stride_auto, embargo = _resolve_era_stride_and_horizon(
+        target_col, target_horizon_eras, era_stride
     )
-    cv_split_val = float(cv_split)
-    downsample_frac_val = float(downsample_frac)
-    val_downsample_frac_raw = None if val_downsample_frac is None else float(val_downsample_frac)
-
-    if clean_search not in ("grid", "bayes"):
-        raise ValueError("search_mode must be 'grid' or 'bayes'")
-    if clean_score_version not in VALID_SCORE_VERSIONS:
-        raise ValueError(f"score_version must be one of {VALID_SCORE_VERSIONS}, got {score_version!r}")
-    if clean_cv not in ("timeseries", "purged_kfold", "cpcv"):
-        raise ValueError(
-            "cv_strategy must be 'timeseries', 'purged_kfold', or 'cpcv' "
-            "(unpurged/non-temporal CV strategies rejected to prevent leakage)"
-        )
-    if not (0.0 < cv_split_val < 1.0):
-        raise ValueError(f"cv_split must be strictly in (0.0, 1.0), got {cv_split!r}")
-    if clean_downsample_mode not in VALID_DOWNSAMPLE_MODES:
-        raise ValueError(
-            f"downsample_mode must be a whole-era mode in {VALID_DOWNSAMPLE_MODES} "
-            f"(row-level/random modes like 'within_era' and 'random_eras' are unsupported so cross-sectional "
-            f"numerai_corr, per-era FNC, and ticker/time-series continuity remain valid), got {downsample_mode!r}"
-        )
-    if not (0.0 < downsample_frac_val <= 1.0):
-        raise ValueError(f"downsample_frac must be in (0.0, 1.0], got {downsample_frac!r}")
-    if clean_val_downsample_mode not in VALID_VAL_DOWNSAMPLE_MODES:
-        raise ValueError(
-            f"val_downsample_mode must be a whole-era mode in {VALID_VAL_DOWNSAMPLE_MODES} "
-            f"(row-level/random modes like 'within_era' and 'random_eras' are unsupported so cross-sectional "
-            f"numerai_corr, per-era FNC, and ticker/time-series continuity remain valid), got {val_downsample_mode!r}"
-        )
-    if val_downsample_frac_raw is not None and not (0.0 < val_downsample_frac_raw <= 1.0):
-        raise ValueError(f"val_downsample_frac must be in (0.0, 1.0], got {val_downsample_frac!r}")
-    if clean_val_downsample_mode is None:
-        resolved_val_downsample_mode = None
-        resolved_val_downsample_frac = 1.0 if val_downsample_frac_raw is None else val_downsample_frac_raw
-    else:
-        resolved_val_downsample_mode = (
-            clean_downsample_mode if clean_val_downsample_mode == "same" else clean_val_downsample_mode
-        )
-        resolved_val_downsample_frac = (
-            downsample_frac_val if val_downsample_frac_raw is None else val_downsample_frac_raw
-        )
-    if clean_eval not in ("static", "walk_forward", "both"):
-        raise ValueError("eval_mode must be 'static', 'walk_forward', or 'both'")
-    if clean_wf_win not in ("expanding", "sliding"):
-        raise ValueError("walk_forward_window must be 'expanding' or 'sliding'")
-    if clean_weight not in (None, "equal_era", "recency_linear", "recency_exp", "uniqueness", "uniqueness_decay"):
-        raise ValueError(
-            "era_weighting must be None, 'equal_era', 'recency_linear', 'recency_exp', 'uniqueness', or 'uniqueness_decay'"
-        )
-
-    horizon = int(target_horizon_eras) if target_horizon_eras is not None else infer_target_horizon_eras(target_col)
-    if era_stride is None or (isinstance(era_stride, str) and era_stride.strip().lower() in ("auto", "none", "")):
-        resolved_era_stride = max(1, int(horizon))
-        era_stride_auto = True
-    else:
-        if isinstance(era_stride, bool):
-            raise ValueError(f"era_stride must be 'auto' or an integer >= 1, got {era_stride!r}")
-        try:
-            resolved_era_stride = int(era_stride)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"era_stride must be 'auto' or an integer >= 1, got {era_stride!r}") from exc
-        if resolved_era_stride < 1:
-            raise ValueError(f"era_stride must be >= 1, got {era_stride!r}")
-        era_stride_auto = False
-
-    embargo = max(1, int(np.ceil(horizon / resolved_era_stride)))
     resolved_era_tag = era_tag if era_tag is not None else f"all_eras_stride{resolved_era_stride}"
     experiment_name = f"numerai_{data_version}_{resolved_era_tag}_{model_tag}"
-    results_dir = Path(workspace_root) / f"results_{experiment_name}_{target_col}_{clean_search}"
+    results_dir = Path(workspace_root) / f"results_{experiment_name}_{target_col}_{knobs['clean_search']}"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    configure_error_binning(
-        mode=error_bin_mode,
-        pct_bins=error_pct_bins,
-        zero_tols=error_zero_tols,
-        abs_bins=error_abs_bins,
-    )
+    configure_error_binning(mode=error_bin_mode, pct_bins=error_pct_bins, zero_tols=error_zero_tols, abs_bins=error_abs_bins)
     try:
         from baseline_utils import configure_extraction_cache
-
         configure_extraction_cache(enabled=extraction_cache_enabled, max_entries=extraction_cache_max_entries)
     except ImportError:
         pass
+    configure_memory_guard(enabled=bool(memory_guard_enabled), min_free_gb=float(memory_guard_min_free_gb))
+    configure_time_guard(enabled=bool(time_guard_enabled), max_candidate_seconds=float(max_candidate_seconds))
 
     validation_param_space = {
-        "validation_mode": [clean_cv],
-        "eval_mode": [clean_eval],
+        "validation_mode": [knobs["clean_cv"]],
+        "eval_mode": [knobs["clean_eval"]],
         "group_column": [era_col],
         "target_column": [target_col],
         "target_horizon_eras": [horizon],
         "era_stride": [resolved_era_stride],
         "embargo_eras": [embargo],
-        "cv_split": [cv_split_val],
-        "downsample_mode": [clean_downsample_mode],
-        "downsample_frac": [downsample_frac_val],
-        "val_downsample_mode": [resolved_val_downsample_mode],
-        "val_downsample_frac": [resolved_val_downsample_frac],
+        "cv_split": [knobs["cv_split_val"]],
+        "downsample_mode": [knobs["clean_downsample_mode"]],
+        "downsample_frac": [knobs["downsample_frac_val"]],
+        "val_downsample_mode": [knobs["resolved_val_downsample_mode"]],
+        "val_downsample_frac": [knobs["resolved_val_downsample_frac"]],
     }
-
-    mode_str = f"baseline_mode={clean_baseline}" if clean_baseline is not None else f"model={model_tag}"
+    mode_str = f"baseline_mode={knobs['clean_baseline']}" if knobs["clean_baseline"] is not None else f"model={model_tag}"
     ds_parts = []
-    if clean_downsample_mode is not None and downsample_frac_val < 1.0:
-        ds_parts.append(f"train={clean_downsample_mode}@{downsample_frac_val:.2f}")
-    if resolved_val_downsample_mode is not None and resolved_val_downsample_frac < 1.0:
-        ds_parts.append(f"val={resolved_val_downsample_mode}@{resolved_val_downsample_frac:.2f}")
+    if knobs["clean_downsample_mode"] is not None and knobs["downsample_frac_val"] < 1.0:
+        ds_parts.append(f"train={knobs['clean_downsample_mode']}@{knobs['downsample_frac_val']:.2f}")
+    if knobs["resolved_val_downsample_mode"] is not None and knobs["resolved_val_downsample_frac"] < 1.0:
+        ds_parts.append(f"val={knobs['resolved_val_downsample_mode']}@{knobs['resolved_val_downsample_frac']:.2f}")
     ds_str = f" | downsample({', '.join(ds_parts)})" if ds_parts else ""
-    stride_str = (
-        f"era_stride={resolved_era_stride} (auto-matched to horizon={horizon})"
-        if era_stride_auto
-        else f"era_stride={resolved_era_stride}"
-    )
+    stride_str = f"era_stride={resolved_era_stride} (auto-matched to horizon={horizon})" if era_stride_auto else f"era_stride={resolved_era_stride}"
     print(
-        f"Experiment: {experiment_name} | {mode_str} | search_mode={clean_search} | "
-        f"cv_strategy={clean_cv} (cv_split={cv_split_val}) | ERA_COL={era_col} | TARGET_COL={target_col} | "
+        f"Experiment: {experiment_name} | {mode_str} | search_mode={knobs['clean_search']} | "
+        f"cv_strategy={knobs['clean_cv']} (cv_split={knobs['cv_split_val']}) | ERA_COL={era_col} | TARGET_COL={target_col} | "
         f"{stride_str} | horizon={horizon} | embargo={embargo}{ds_str}"
     )
     if resolved_era_stride < horizon:
@@ -2559,15 +2666,6 @@ def build_experiment_setup(
             f"era_stride={resolved_era_stride} (~{horizon / resolved_era_stride:.1f}x label overlap). "
             f"Consider era_stride={horizon} or era_weighting='uniqueness'."
         )
-
-    configure_memory_guard(
-        enabled=bool(memory_guard_enabled),
-        min_free_gb=float(memory_guard_min_free_gb),
-    )
-    configure_time_guard(
-        enabled=bool(time_guard_enabled),
-        max_candidate_seconds=float(max_candidate_seconds),
-    )
 
     cfg: Dict[str, Any] = {
         "data_version": data_version,
@@ -2584,21 +2682,21 @@ def build_experiment_setup(
         "ticker_lag_steps": ticker_lag_steps,
         "data_folder": data_folder,
         "kaggle_dataset": kaggle_dataset,
-        "search_mode": clean_search,
-        "score_version": clean_score_version,
-        "cv_strategy": clean_cv,
+        "search_mode": knobs["clean_search"],
+        "score_version": knobs["clean_score_version"],
+        "cv_strategy": knobs["clean_cv"],
         "n_splits": int(n_splits),
-        "cv_split": cv_split_val,
-        "downsample_mode": clean_downsample_mode,
-        "downsample_frac": downsample_frac_val,
-        "val_downsample_mode": resolved_val_downsample_mode,
-        "val_downsample_frac": resolved_val_downsample_frac,
+        "cv_split": knobs["cv_split_val"],
+        "downsample_mode": knobs["clean_downsample_mode"],
+        "downsample_frac": knobs["downsample_frac_val"],
+        "val_downsample_mode": knobs["resolved_val_downsample_mode"],
+        "val_downsample_frac": knobs["resolved_val_downsample_frac"],
         "target_horizon_eras": horizon,
         "embargo_eras": embargo,
-        "eval_mode": clean_eval,
+        "eval_mode": knobs["clean_eval"],
         "walk_forward_step_eras": int(walk_forward_step_eras),
-        "walk_forward_window": clean_wf_win,
-        "era_weighting": clean_weight,
+        "walk_forward_window": knobs["clean_wf_win"],
+        "era_weighting": knobs["clean_weight"],
         "recency_decay": float(recency_decay),
         "random_state": int(random_state),
         "n_iter": int(n_iter),
@@ -2627,9 +2725,9 @@ def build_experiment_setup(
         "timestamp": timestamp,
         "VALIDATION_PARAM_SPACE": validation_param_space,
     }
-    if clean_baseline is not None:
-        cfg["baseline_mode"] = clean_baseline
-        cfg["selected_baselines"] = list(resolved_baselines) if resolved_baselines is not None else []
+    if knobs["clean_baseline"] is not None:
+        cfg["baseline_mode"] = knobs["clean_baseline"]
+        cfg["selected_baselines"] = list(knobs["resolved_baselines"]) if knobs["resolved_baselines"] is not None else []
     return cfg
 
 
@@ -3249,6 +3347,136 @@ def compute_r1399_churn_retention(
     return float(min(1.0, 2.0 / (1.0 + np.exp(np.clip(10.0 * (val - 0.1), -60.0, 60.0)))))
 
 
+@dataclass(frozen=True)
+class _FrozenRecordMapping(MappingABC):
+    """Mixin giving frozen dataclasses read-only Mapping access for backward compatibility."""
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self.__dataclass_fields__:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return (f.name for f in dataclass_fields(self))
+
+    def __len__(self) -> int:
+        return len(self.__dataclass_fields__)
+
+
+@dataclass(frozen=True)
+class ClippedEraReturnsMetadata(_FrozenRecordMapping):
+    """Immutable metadata contract returned by `_compute_clipped_era_returns`."""
+
+    has_mmc: bool
+    mmc_is_proxy: bool
+    mmc_status: str
+    basis_short: str
+    score_basis: str
+    payout_rule_summary: str
+    churn_status: str
+    used_diagnostics_ncorr: bool
+    n_pre_1393_eras: int = 0
+    n_r1393_eras: int = 0
+    n_r1399_eras: int = 0
+
+
+@dataclass(frozen=True)
+class LiveStakingScenarioMeta(_FrozenRecordMapping):
+    """Immutable staking scenario parameter summary."""
+
+    payout_factor: float
+    conservative_payout_factor: float
+    bmc_haircut: float
+    concurrent_rounds: int
+    settlement_rounds: int
+    mmc_is_proxy: bool
+
+
+@dataclass(frozen=True)
+class LiveStakingScenarioBundle(_FrozenRecordMapping):
+    """Immutable dual-scenario live staking bundle returned by `simulate_live_staking_scenarios`."""
+
+    title: str
+    conservative_floor: Dict[str, Any]
+    realistic_live: Dict[str, Any]
+    optimistic_raw_proxy: Dict[str, Any]
+    meta: LiveStakingScenarioMeta
+
+
+def _resolve_payout_regime_masks(
+    idx: pd.Index,
+    *,
+    payout_rule: str,
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute boolean masks for R1393+ and R1399+ Numerai payout regimes."""
+    n_eras = len(idx)
+    era_nums = _parse_era_numbers(idx)
+    resolved_ts = _resolve_era_timestamps(idx, era_dates=era_dates)
+    clean_rule = str(payout_rule or "auto").strip().lower()
+    if clean_rule not in ("auto", "pre_1393", "r1393"):
+        raise ValueError(f"payout_rule must be 'auto', 'pre_1393', or 'r1393', got {payout_rule!r}")
+    date_is_r1393 = np.asarray(pd.notna(resolved_ts) & (resolved_ts >= R1393_START_DATE), dtype=bool) if resolved_ts is not None else np.zeros(n_eras, dtype=bool)
+    date_is_r1399 = np.asarray(pd.notna(resolved_ts) & (resolved_ts >= R1399_START_DATE), dtype=bool) if resolved_ts is not None else np.zeros(n_eras, dtype=bool)
+    if clean_rule == "pre_1393":
+        is_r1393_mask = np.zeros(n_eras, dtype=bool)
+    elif clean_rule == "r1393":
+        is_r1393_mask = np.ones(n_eras, dtype=bool)
+    else:
+        is_r1393_mask = (np.isfinite(era_nums) & (era_nums >= float(R1393_START_ERA))) | date_is_r1393
+    is_r1399_mask = (np.isfinite(era_nums) & (era_nums >= float(R1399_START_ERA))) | date_is_r1399
+    return is_r1393_mask, is_r1399_mask
+
+
+def _describe_payout_basis(
+    *,
+    use_diagnostics: bool,
+    has_mmc: bool,
+    is_proxy: bool,
+    n_eras: int,
+    is_r1393_mask: np.ndarray,
+    corr_w_arr: np.ndarray,
+    mmc_w_arr: np.ndarray,
+    c_min_arr: np.ndarray,
+    c_max_arr: np.ndarray,
+) -> Tuple[str, str, str]:
+    """Build honest basis_short, score_basis, and payout_rule_summary strings."""
+    if use_diagnostics:
+        if has_mmc and not is_proxy:
+            basis_short, score_basis = "True MMC / NMMC", "True MMC / NMMC (Diagnostics NCORR + NMMC)"
+        elif has_mmc and is_proxy:
+            basis_short, score_basis = "BMC proxy", "BMC proxy (benchmark, NOT true MMC)"
+        else:
+            basis_short, score_basis = "CORR only", "CORR only (Diagnostics NCORR only — missing True NMMC)"
+    else:
+        if has_mmc and is_proxy:
+            basis_short, score_basis = "BMC proxy", "BMC proxy (benchmark, NOT true MMC)"
+        elif has_mmc:
+            basis_short, score_basis = "True MMC / NMMC", "True MMC / NMMC (CORR + MMC)"
+        else:
+            basis_short, score_basis = "CORR only", "CORR only (no True MMC / NMMC)"
+
+    contrib_tag = "BMC_proxy" if is_proxy else ("NMMC" if use_diagnostics else "MMC")
+    n_r1393 = int(is_r1393_mask.sum())
+    n_pre = n_eras - n_r1393
+    if n_r1393 == 0:
+        summary = (
+            f"Pre-1393: {corr_w_arr[0]:g}xCORR + {mmc_w_arr[0]:g}x{contrib_tag}, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
+            if has_mmc
+            else f"Pre-1393 (CORR only): {corr_w_arr[0]:g}xCORR, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
+        )
+    elif n_pre == 0:
+        corr_lbl = "NCORR" if use_diagnostics else "CORR"
+        summary = (
+            f"R1393+: {corr_w_arr[0]:g}x{corr_lbl} + {mmc_w_arr[0]:g}x{contrib_tag}, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
+            if has_mmc
+            else f"R1393+ (CORR only): {corr_w_arr[0]:g}x{corr_lbl}, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
+        )
+    else:
+        summary = f"Era-aware ({n_pre} pre-1393 [3x/15x, -100%..+100%] + {n_r1393} R1393+ [8x/32x, -100%..+200%])"
+    return basis_short, score_basis, summary
+
+
 def _compute_clipped_era_returns(
     per_era_corr: pd.Series,
     *,
@@ -3268,216 +3496,95 @@ def _compute_clipped_era_returns(
     corr_multiplier: Optional[float] = None,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
 ) -> Tuple[pd.Series, Dict[str, Any]]:
-    """Compute chronologically sorted per-round Numerai Classic payout returns using era- and date-accurate rules.
-
-    Official rules (`payout_rule='auto'`):
-    - Pre-round 1393 (`era < 1393` and `date < 2026-11-06`): `clip(3 * CORR60 + 15 * MMC60, -1.0, +1.0)`.
-    - Round 1393+ (`era >= 1393` OR `date >= 2026-11-06`): `clip(payout_factor * (8 * NCORR + 32 * NMMC), -1.0, +2.0)`.
-    - Round 1399+ (`era >= 1399` OR `date >= 2026-11-14`): if `neutral_churn` is provided, positive payouts are
-      multiplied by `min(1, 2 / (1 + exp(10 * (mean_neutral_churn - 0.1))))` after multipliers and clipping;
-      burns stay unchanged. Rounds 1393–1398 have no churn penalty.
-
-    Supports both official round indices (e.g. 1393+) AND remapped v6.0 sequential eras (`1..N`) when
-    `era_dates` (era -> calendar date mapping/Series) is provided.
-    """
+    """Compute chronologically sorted per-round Numerai Classic payout returns using era- and date-accurate rules."""
     use_diagnostics = per_era_ncorr is not None and len(per_era_ncorr) > 0
     primary_corr = per_era_ncorr if use_diagnostics else per_era_corr
     primary_mmc = per_era_nmmc if use_diagnostics else per_era_mmc
-    is_proxy = bool(mmc_is_proxy) or (
-        isinstance(primary_mmc, pd.Series) and str(primary_mmc.name or "").strip().lower() == "bmc_proxy"
-    )
+    is_proxy = bool(mmc_is_proxy) or (isinstance(primary_mmc, pd.Series) and str(primary_mmc.name or "").strip().lower() == "bmc_proxy")
 
     corr_series = pd.Series(primary_corr, dtype=np.float64).dropna().sort_index()
     step = max(1, int(stride))
     if step > 1 and len(corr_series) > 0:
         corr_series = corr_series.loc[corr_series.index[::step]]
     if len(corr_series) == 0:
-        return pd.Series(dtype=np.float64), {
-            "has_mmc": False,
-            "mmc_is_proxy": False,
-            "mmc_status": "missing",
-            "basis_short": "CORR only",
-            "score_basis": "CORR only (no True MMC / NMMC)",
-            "payout_rule_summary": "none",
-            "churn_status": "missing (not applied)",
-            "used_diagnostics_ncorr": bool(use_diagnostics),
-        }
+        return pd.Series(dtype=np.float64), ClippedEraReturnsMetadata(
+            has_mmc=False,
+            mmc_is_proxy=False,
+            mmc_status="missing",
+            basis_short="CORR only",
+            score_basis="CORR only (no True MMC / NMMC)",
+            payout_rule_summary="none",
+            churn_status="missing (not applied)",
+            used_diagnostics_ncorr=bool(use_diagnostics),
+        )
 
     idx = corr_series.index
     n_eras = len(idx)
-    era_nums = _parse_era_numbers(idx)
-    resolved_ts = _resolve_era_timestamps(idx, era_dates=era_dates)
-    clean_rule = str(payout_rule or "auto").strip().lower()
-    if clean_rule not in ("auto", "pre_1393", "r1393"):
-        raise ValueError(f"payout_rule must be 'auto', 'pre_1393', or 'r1393', got {payout_rule!r}")
-
-    date_is_r1393 = (
-        np.asarray(pd.notna(resolved_ts) & (resolved_ts >= R1393_START_DATE), dtype=bool)
-        if resolved_ts is not None
-        else np.zeros(n_eras, dtype=bool)
-    )
-    date_is_r1399 = (
-        np.asarray(pd.notna(resolved_ts) & (resolved_ts >= R1399_START_DATE), dtype=bool)
-        if resolved_ts is not None
-        else np.zeros(n_eras, dtype=bool)
-    )
-
-    if clean_rule == "pre_1393":
-        is_r1393_mask = np.zeros(n_eras, dtype=bool)
-    elif clean_rule == "r1393":
-        is_r1393_mask = np.ones(n_eras, dtype=bool)
-    else:
-        is_r1393_mask = (np.isfinite(era_nums) & (era_nums >= float(R1393_START_ERA))) | date_is_r1393
-
-    is_r1399_mask = (np.isfinite(era_nums) & (era_nums >= float(R1399_START_ERA))) | date_is_r1399
-
-    # Multipliers and official clips per era
-    eff_corr_override = float(corr_multiplier) if corr_multiplier is not None else (
-        float(corr_weight) if corr_weight is not None else None
-    )
+    is_r1393_mask, is_r1399_mask = _resolve_payout_regime_masks(idx, payout_rule=payout_rule, era_dates=era_dates)
+    eff_corr_override = float(corr_multiplier) if corr_multiplier is not None else (float(corr_weight) if corr_weight is not None else None)
     eff_mmc_override = float(mmc_weight) if mmc_weight is not None else None
 
-    corr_w_arr = (
-        np.full(n_eras, eff_corr_override, dtype=np.float64)
-        if eff_corr_override is not None
-        else np.where(is_r1393_mask, 8.0, 3.0)
-    )
-    mmc_w_arr = (
-        np.full(n_eras, eff_mmc_override, dtype=np.float64)
-        if eff_mmc_override is not None
-        else np.where(is_r1393_mask, 32.0, 15.0)
-    )
-    c_min_arr = (
-        np.full(n_eras, float(clip_min), dtype=np.float64)
-        if clip_min is not None
-        else np.full(n_eras, -1.0, dtype=np.float64)
-    )
-    c_max_arr = (
-        np.full(n_eras, float(clip_max), dtype=np.float64)
-        if clip_max is not None
-        else np.where(is_r1393_mask, 2.0, 1.0)
-    )
+    corr_w_arr = np.full(n_eras, eff_corr_override, dtype=np.float64) if eff_corr_override is not None else np.where(is_r1393_mask, 8.0, 3.0)
+    mmc_w_arr = np.full(n_eras, eff_mmc_override, dtype=np.float64) if eff_mmc_override is not None else np.where(is_r1393_mask, 32.0, 15.0)
+    c_min_arr = np.full(n_eras, float(clip_min), dtype=np.float64) if clip_min is not None else np.full(n_eras, -1.0, dtype=np.float64)
+    c_max_arr = np.full(n_eras, float(clip_max), dtype=np.float64) if clip_max is not None else np.where(is_r1393_mask, 2.0, 1.0)
 
     has_mmc = primary_mmc is not None and len(pd.Series(primary_mmc).dropna()) > 0
     corr_arr = corr_series.to_numpy(dtype=np.float64)
     if has_mmc:
-        mmc_aligned = (
-            pd.Series(primary_mmc, dtype=np.float64)
-            .dropna()
-            .sort_index()
-            .reindex(idx)
-        )
+        mmc_aligned = pd.Series(primary_mmc, dtype=np.float64).dropna().sort_index().reindex(idx)
         missing_mmc_eras = int(mmc_aligned.isna().sum())
-        mmc_arr = mmc_aligned.fillna(0.0).to_numpy(dtype=np.float64)
-        raw_score = corr_w_arr * corr_arr + mmc_w_arr * mmc_arr
-        if is_proxy:
-            mmc_status = (
-                "bmc_proxy (benchmark, NOT true MMC)"
-                if missing_mmc_eras == 0
-                else f"bmc_proxy partial ({missing_mmc_eras}/{n_eras} missing)"
-            )
-        else:
-            mmc_status = "present" if missing_mmc_eras == 0 else f"partial ({missing_mmc_eras}/{n_eras} missing)"
+        raw_score = corr_w_arr * corr_arr + mmc_w_arr * mmc_aligned.fillna(0.0).to_numpy(dtype=np.float64)
+        prefix = "bmc_proxy (benchmark, NOT true MMC)" if is_proxy else "present"
+        mmc_status = prefix if missing_mmc_eras == 0 else f"{'bmc_proxy ' if is_proxy else ''}partial ({missing_mmc_eras}/{n_eras} missing)"
     else:
         raw_score = corr_w_arr * corr_arr
         mmc_status = "missing"
 
     if isinstance(payout_factor, pd.Series):
-        pf_arr = (
-            pd.Series(payout_factor, dtype=np.float64)
-            .dropna()
-            .sort_index()
-            .reindex(idx)
-            .ffill()
-            .bfill()
-            .fillna(1.0)
-            .to_numpy(dtype=np.float64)
-        )
+        pf_arr = pd.Series(payout_factor, dtype=np.float64).dropna().sort_index().reindex(idx).ffill().bfill().fillna(1.0).to_numpy(dtype=np.float64)
     else:
         pf_arr = np.full(n_eras, float(payout_factor), dtype=np.float64)
+    clipped_arr = np.clip(raw_score * pf_arr, c_min_arr, c_max_arr)
 
-    # Apply payout_factor and official per-era clips
-    scaled_score = raw_score * pf_arr
-    clipped_arr = np.clip(scaled_score, c_min_arr, c_max_arr)
-
-    # R1399+ neutral churn penalty: positive payouts only, after multipliers and clipping; R1393-1398 unaffected
     churn_input = neutral_churn if neutral_churn is not None else churn_penalty
-    if churn_input is not None:
-        if np.any(is_r1399_mask):
-            if isinstance(churn_input, pd.Series):
-                ch_aligned = (
-                    pd.Series(churn_input, dtype=np.float64)
-                    .dropna()
-                    .sort_index()
-                    .reindex(idx)
-                )
-                ch_vals = ch_aligned.to_numpy(dtype=np.float64)
-                retention = compute_r1399_churn_retention(ch_vals)
-            else:
-                retention = np.full(n_eras, float(compute_r1399_churn_retention(float(churn_input))), dtype=np.float64)
-            apply_churn = is_r1399_mask & (clipped_arr > 0.0)
-            clipped_arr = np.where(apply_churn, clipped_arr * retention, clipped_arr)
-            churn_status = f"applied on {int(is_r1399_mask.sum())} R1399+ era(s) (positive payouts only)"
+    if churn_input is not None and np.any(is_r1399_mask):
+        if isinstance(churn_input, pd.Series):
+            ch_vals = pd.Series(churn_input, dtype=np.float64).dropna().sort_index().reindex(idx).to_numpy(dtype=np.float64)
+            retention = compute_r1399_churn_retention(ch_vals)
         else:
-            churn_status = "not applicable (all eras < 1399)"
+            retention = np.full(n_eras, float(compute_r1399_churn_retention(float(churn_input))), dtype=np.float64)
+        clipped_arr = np.where(is_r1399_mask & (clipped_arr > 0.0), clipped_arr * retention, clipped_arr)
+        churn_status = f"applied on {int(is_r1399_mask.sum())} R1399+ era(s) (positive payouts only)"
+    elif churn_input is not None:
+        churn_status = "not applicable (all eras < 1399)"
     else:
         churn_status = "missing (not applied)" if np.any(is_r1399_mask) else "not applicable (all eras < 1399)"
 
-    # Honest score basis and payout rule summary (never label BMC as MMC)
-    if use_diagnostics:
-        if has_mmc and not is_proxy:
-            basis_short = "True MMC / NMMC"
-            score_basis = "True MMC / NMMC (Diagnostics NCORR + NMMC)"
-        elif has_mmc and is_proxy:
-            basis_short = "BMC proxy"
-            score_basis = "BMC proxy (benchmark, NOT true MMC)"
-        else:
-            basis_short = "CORR only"
-            score_basis = "CORR only (Diagnostics NCORR only — missing True NMMC)"
-    else:
-        if has_mmc and is_proxy:
-            basis_short = "BMC proxy"
-            score_basis = "BMC proxy (benchmark, NOT true MMC)"
-        elif has_mmc:
-            basis_short = "True MMC / NMMC"
-            score_basis = "True MMC / NMMC (CORR + MMC)"
-        else:
-            basis_short = "CORR only"
-            score_basis = "CORR only (no True MMC / NMMC)"
-
-    contrib_tag = "BMC_proxy" if is_proxy else ("NMMC" if use_diagnostics else "MMC")
-    n_r1393 = int(is_r1393_mask.sum())
-    n_pre = n_eras - n_r1393
-    if n_r1393 == 0:
-        payout_rule_summary = (
-            f"Pre-1393: {corr_w_arr[0]:g}xCORR + {mmc_w_arr[0]:g}x{contrib_tag}, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
-            if has_mmc
-            else f"Pre-1393 (CORR only): {corr_w_arr[0]:g}xCORR, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
-        )
-    elif n_pre == 0:
-        payout_rule_summary = (
-            f"R1393+: {corr_w_arr[0]:g}x{'NCORR' if use_diagnostics else 'CORR'} + {mmc_w_arr[0]:g}x{contrib_tag}, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
-            if has_mmc
-            else f"R1393+ (CORR only): {corr_w_arr[0]:g}x{'NCORR' if use_diagnostics else 'CORR'}, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
-        )
-    else:
-        payout_rule_summary = (
-            f"Era-aware ({n_pre} pre-1393 [3x/15x, -100%..+100%] + {n_r1393} R1393+ [8x/32x, -100%..+200%])"
-        )
-
-    meta = {
-        "has_mmc": bool(has_mmc),
-        "mmc_is_proxy": bool(has_mmc and is_proxy),
-        "mmc_status": mmc_status,
-        "basis_short": basis_short,
-        "score_basis": score_basis,
-        "payout_rule_summary": payout_rule_summary,
-        "churn_status": churn_status,
-        "used_diagnostics_ncorr": bool(use_diagnostics),
-        "n_pre_1393_eras": int(n_pre),
-        "n_r1393_eras": int(n_r1393),
-        "n_r1399_eras": int(is_r1399_mask.sum()),
-    }
+    basis_short, score_basis, payout_rule_summary = _describe_payout_basis(
+        use_diagnostics=use_diagnostics,
+        has_mmc=has_mmc,
+        is_proxy=is_proxy,
+        n_eras=n_eras,
+        is_r1393_mask=is_r1393_mask,
+        corr_w_arr=corr_w_arr,
+        mmc_w_arr=mmc_w_arr,
+        c_min_arr=c_min_arr,
+        c_max_arr=c_max_arr,
+    )
+    meta = ClippedEraReturnsMetadata(
+        has_mmc=bool(has_mmc),
+        mmc_is_proxy=bool(has_mmc and is_proxy),
+        mmc_status=mmc_status,
+        basis_short=basis_short,
+        score_basis=score_basis,
+        payout_rule_summary=payout_rule_summary,
+        churn_status=churn_status,
+        used_diagnostics_ncorr=bool(use_diagnostics),
+        n_pre_1393_eras=int(n_eras - int(is_r1393_mask.sum())),
+        n_r1393_eras=int(is_r1393_mask.sum()),
+        n_r1399_eras=int(is_r1399_mask.sum()),
+    )
     return pd.Series(clipped_arr, index=idx, dtype=np.float64), meta
 
 
@@ -3910,6 +4017,80 @@ def simulate_stake_pnl(
     }
 
 
+def _pick_representative_mc_path(
+    candidate_indices: np.ndarray,
+    final_wallets: np.ndarray,
+    sim_paths: np.ndarray,
+    sim_rets: np.ndarray,
+    start_cap: float,
+    *,
+    retain_paths: bool,
+    staking_mode: str,
+    concurrent_rounds: int,
+    settlement_rounds: int,
+) -> Optional[Dict[str, Any]]:
+    """Select the median-outcome path from `candidate_indices` and extract its drawdown markers."""
+    if len(candidate_indices) == 0:
+        return None
+    med_target = float(np.median(final_wallets[candidate_indices]))
+    pick_idx = int(candidate_indices[int(np.argmin(np.abs(final_wallets[candidate_indices] - med_target)))])
+    if retain_paths:
+        eq_path = sim_paths[pick_idx]
+    else:
+        eq_path, _, _, _, _, _ = _simulate_single_wallet_path(
+            sim_rets[pick_idx],
+            start_cap,
+            staking_mode=staking_mode,
+            concurrent_rounds=concurrent_rounds,
+            settlement_rounds=settlement_rounds,
+        )
+    return _extract_path_drawdown_markers(eq_path, start_cap)
+
+
+def _build_empty_mc_result(
+    *,
+    title: str,
+    start_cap: float,
+    n_sims: int,
+    staking_mode: str,
+    meta: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Return a zeroed Monte Carlo result payload when no valid era returns exist."""
+    report = _build_mc_plain_english_report(
+        title=title,
+        start_cap=start_cap,
+        median_final=start_cap,
+        p05_final=start_cap,
+        p95_final=start_cap,
+        prob_profit_pct=0.0,
+        prob_ruin_pct=0.0,
+        p95_dd_pct=0.0,
+        n_sims=int(n_sims),
+        staking_mode=staking_mode,
+        score_basis=str(meta["score_basis"]),
+    )
+    return {
+        "start_capital": start_cap,
+        "actual_end_capital": start_cap,
+        "mc_p05_final_stake": start_cap,
+        "mc_median_final_stake": start_cap,
+        "mc_mean_final_stake": start_cap,
+        "mc_p95_final_stake": start_cap,
+        "mc_prob_profit_pct": 0.0,
+        "mc_prob_ruin_pct": 0.0,
+        "mc_p95_money_drawdown_pct": 0.0,
+        "final_stakes": np.empty(0, dtype=np.float64),
+        "money_drawdowns_pct": np.empty(0, dtype=np.float64),
+        "sim_equity_paths": np.empty((0, 0), dtype=np.float64),
+        "actual_equity_path": np.empty(0, dtype=np.float64),
+        "staking_mode": staking_mode,
+        "example_losing_path": None,
+        "example_winning_path": None,
+        **meta,
+        **report,
+    }
+
+
 def simulate_stake_pnl_monte_carlo(
     per_era_corr: pd.Series,
     per_era_mmc: Optional[pd.Series] = None,
@@ -3938,12 +4119,7 @@ def simulate_stake_pnl_monte_carlo(
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
     retain_paths: bool = True,
 ) -> Dict[str, Any]:
-    """One-wallet circular block-bootstrap Monte Carlo simulator under Numerai Classic overlapping-rounds staking.
-
-    Uses circular block resampling (`block_size=12` default matching 60D target overlap so boundary eras
-    are sampled with equal probability and autocorrelation structure is preserved) and simulates one continuous
-    wallet per path (no resets, no margin, equity >= 0).
-    """
+    """One-wallet circular block-bootstrap Monte Carlo simulator under Numerai Classic overlapping-rounds staking."""
     start_cap = max(0.0, float(total_capital if total_capital is not None else initial_stake))
     clean_mode = str(staking_mode or "compound").strip().lower()
     if clean_mode not in ("compound", "constant"):
@@ -3967,39 +4143,7 @@ def simulate_stake_pnl_monte_carlo(
         era_dates=era_dates,
     )
     if len(era_returns) == 0:
-        report = _build_mc_plain_english_report(
-            title=title,
-            start_cap=start_cap,
-            median_final=start_cap,
-            p05_final=start_cap,
-            p95_final=start_cap,
-            prob_profit_pct=0.0,
-            prob_ruin_pct=0.0,
-            p95_dd_pct=0.0,
-            n_sims=int(n_sims),
-            staking_mode=clean_mode,
-            score_basis=str(meta["score_basis"]),
-        )
-        return {
-            "start_capital": start_cap,
-            "actual_end_capital": start_cap,
-            "mc_p05_final_stake": start_cap,
-            "mc_median_final_stake": start_cap,
-            "mc_mean_final_stake": start_cap,
-            "mc_p95_final_stake": start_cap,
-            "mc_prob_profit_pct": 0.0,
-            "mc_prob_ruin_pct": 0.0,
-            "mc_p95_money_drawdown_pct": 0.0,
-            "final_stakes": np.empty(0, dtype=np.float64),
-            "money_drawdowns_pct": np.empty(0, dtype=np.float64),
-            "sim_equity_paths": np.empty((0, 0), dtype=np.float64),
-            "actual_equity_path": np.empty(0, dtype=np.float64),
-            "staking_mode": clean_mode,
-            "example_losing_path": None,
-            "example_winning_path": None,
-            **meta,
-            **report,
-        }
+        return _build_empty_mc_result(title=title, start_cap=start_cap, n_sims=int(n_sims), staking_mode=clean_mode, meta=meta)
 
     ret_arr = era_returns.to_numpy(dtype=np.float64)
     n_t = len(ret_arr)
@@ -4008,7 +4152,6 @@ def simulate_stake_pnl_monte_carlo(
     n_blocks = int(np.ceil(float(n_t) / float(b_size)))
     rng = np.random.default_rng(int(random_state))
 
-    # Circular block bootstrap so first/last eras have exact uniform sampling probability 1/n_t
     starts = rng.integers(0, n_t, size=(n_s, n_blocks))
     offsets = np.arange(b_size, dtype=np.int64)[None, None, :]
     boot_idx = ((starts[:, :, None] + offsets) % n_t).reshape(n_s, -1)[:, :n_t]
@@ -4021,11 +4164,7 @@ def simulate_stake_pnl_monte_carlo(
 
     for s_idx in range(n_s):
         eq_path, _, dd_pct, _, _, wiped = _simulate_single_wallet_path(
-            sim_rets[s_idx],
-            start_cap,
-            staking_mode=clean_mode,
-            concurrent_rounds=concurrent_rounds,
-            settlement_rounds=settlement_rounds,
+            sim_rets[s_idx], start_cap, staking_mode=clean_mode, concurrent_rounds=concurrent_rounds, settlement_rounds=settlement_rounds
         )
         if retain_paths:
             sim_paths[s_idx] = eq_path
@@ -4034,47 +4173,18 @@ def simulate_stake_pnl_monte_carlo(
         ruin_flags[s_idx] = bool(wiped)
 
     actual_eq, _, actual_dd_pct, _, _, _ = _simulate_single_wallet_path(
-        ret_arr,
-        start_cap,
-        staking_mode=clean_mode,
-        concurrent_rounds=concurrent_rounds,
-        settlement_rounds=settlement_rounds,
+        ret_arr, start_cap, staking_mode=clean_mode, concurrent_rounds=concurrent_rounds, settlement_rounds=settlement_rounds
     )
-
-    # Pick one representative losing path and one representative winning path for visual drawdown vs final balance explainer
-    losing_indices = np.flatnonzero(final_wallets < start_cap - 1e-9)
-    winning_indices = np.flatnonzero(final_wallets > start_cap + 1e-9)
-    example_losing_path: Optional[Dict[str, Any]] = None
-    example_winning_path: Optional[Dict[str, Any]] = None
-    if len(losing_indices) > 0:
-        med_loss_target = float(np.median(final_wallets[losing_indices]))
-        pick_loss = int(losing_indices[int(np.argmin(np.abs(final_wallets[losing_indices] - med_loss_target)))])
-        if retain_paths:
-            loss_eq = sim_paths[pick_loss]
-        else:
-            loss_eq, _, _, _, _, _ = _simulate_single_wallet_path(
-                sim_rets[pick_loss],
-                start_cap,
-                staking_mode=clean_mode,
-                concurrent_rounds=concurrent_rounds,
-                settlement_rounds=settlement_rounds,
-            )
-        example_losing_path = _extract_path_drawdown_markers(loss_eq, start_cap)
-    if len(winning_indices) > 0:
-        med_win_target = float(np.median(final_wallets[winning_indices]))
-        pick_win = int(winning_indices[int(np.argmin(np.abs(final_wallets[winning_indices] - med_win_target)))])
-        if retain_paths:
-            win_eq = sim_paths[pick_win]
-        else:
-            win_eq, _, _, _, _, _ = _simulate_single_wallet_path(
-                sim_rets[pick_win],
-                start_cap,
-                staking_mode=clean_mode,
-                concurrent_rounds=concurrent_rounds,
-                settlement_rounds=settlement_rounds,
-            )
-        example_winning_path = _extract_path_drawdown_markers(win_eq, start_cap)
-
+    example_losing_path = _pick_representative_mc_path(
+        np.flatnonzero(final_wallets < start_cap - 1e-9),
+        final_wallets, sim_paths, sim_rets, start_cap,
+        retain_paths=retain_paths, staking_mode=clean_mode, concurrent_rounds=concurrent_rounds, settlement_rounds=settlement_rounds,
+    )
+    example_winning_path = _pick_representative_mc_path(
+        np.flatnonzero(final_wallets > start_cap + 1e-9),
+        final_wallets, sim_paths, sim_rets, start_cap,
+        retain_paths=retain_paths, staking_mode=clean_mode, concurrent_rounds=concurrent_rounds, settlement_rounds=settlement_rounds,
+    )
     del starts, offsets, boot_idx, sim_rets
     gc.collect()
 
@@ -4085,21 +4195,11 @@ def simulate_stake_pnl_monte_carlo(
     prob_profit = float(np.mean(final_wallets > start_cap + 1e-9) * 100.0)
     prob_ruin = float(np.mean(ruin_flags) * 100.0)
     p95_dd = float(np.percentile(worst_dds_pct, 5.0))
-
     report = _build_mc_plain_english_report(
-        title=title,
-        start_cap=start_cap,
-        median_final=med_val,
-        p05_final=p05_val,
-        p95_final=p95_val,
-        prob_profit_pct=prob_profit,
-        prob_ruin_pct=prob_ruin,
-        p95_dd_pct=p95_dd,
-        n_sims=n_s,
-        staking_mode=clean_mode,
-        score_basis=str(meta["score_basis"]),
+        title=title, start_cap=start_cap, median_final=med_val, p05_final=p05_val, p95_final=p95_val,
+        prob_profit_pct=prob_profit, prob_ruin_pct=prob_ruin, p95_dd_pct=p95_dd,
+        n_sims=n_s, staking_mode=clean_mode, score_basis=str(meta["score_basis"]),
     )
-
     return {
         "start_capital": start_cap,
         "actual_end_capital": float(actual_eq[-1]),
@@ -4442,7 +4542,7 @@ def plot_cumulative_profit_gain(
         zorder=5,
     )
 
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"£{v:,.0f}"))
+    ax.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
     ax.set_title(title, loc="left", fontsize=13.0, fontweight="bold", pad=10, color="#1e293b")
     ax.set_ylabel(ylabel, fontsize=11.0, color="#334155")
     ax.set_xlabel(
@@ -4466,6 +4566,98 @@ def plot_cumulative_profit_gain(
     del fig
     gc.collect()
     return gain
+
+
+def _plot_mc_distribution_panel(
+    ax_hist: Any,
+    finals: np.ndarray,
+    mc: Mapping[str, Any],
+    *,
+    start_cap: float,
+    prob_profit: float,
+    prob_loss: float,
+) -> None:
+    """Render final-wallet histogram with loss/profit zones and quantile markers."""
+    actual_end = float(mc["actual_end_capital"])
+    med_val = float(mc["mc_median_final_stake"])
+    p05_val = float(mc["mc_p05_final_stake"])
+    p95_val = float(mc["mc_p95_final_stake"])
+    f_min, f_max = float(np.min(finals)), float(np.max(finals))
+    span = max(f_max - f_min, start_cap * 0.04)
+    x_lo = max(0.0, min(f_min, start_cap) - 0.08 * span)
+    x_hi = max(f_max, start_cap) + 0.08 * span
+
+    ax_hist.axvspan(x_lo, start_cap, color="#fee2e2", alpha=0.35, zorder=0, label=f"Losing zone (< £{start_cap:,.0f}: {prob_loss:.1f}%)")
+    ax_hist.axvspan(start_cap, x_hi, color="#dcfce7", alpha=0.35, zorder=0, label=f"Winning zone (> £{start_cap:,.0f}: {prob_profit:.1f}%)")
+    if f_max - f_min <= 1e-6:
+        ax_hist.bar([start_cap], [len(finals)], width=max(10.0, start_cap * 0.02), color="#64748b", alpha=0.8, edgecolor="white")
+    else:
+        counts, bin_edges = np.histogram(finals, bins=32)
+        bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+        bar_colors = ["#dc2626" if c < start_cap else "#059669" for c in bin_centers]
+        ax_hist.bar(bin_centers, counts, width=np.diff(bin_edges) * 0.92, color=bar_colors, alpha=0.78, edgecolor="white", zorder=2)
+
+    ax_hist.axvline(start_cap, color="#0f172a", linestyle="--", linewidth=1.8, zorder=4, label=f"Start (£{start_cap:,.0f})")
+    ax_hist.axvline(med_val, color="#b91c1c" if med_val < start_cap else "#047857", linestyle="-", linewidth=2.3, zorder=5, label=f"Median / 50th (£{med_val:,.2f})")
+    ax_hist.axvline(p05_val, color="#991b1b", linestyle=":", linewidth=1.6, zorder=4, label=f"5th Pct (£{p05_val:,.2f})")
+    ax_hist.axvline(p95_val, color="#15803d", linestyle=":", linewidth=1.6, zorder=4, label=f"95th Pct (£{p95_val:,.2f})")
+    ax_hist.axvline(actual_end, color="#1d4ed8", linestyle="-.", linewidth=1.5, zorder=4, label=f"Actual Path End (£{actual_end:,.2f})")
+    ax_hist.set_xlim(x_lo, x_hi)
+    ax_hist.set_xlabel("Final One-Wallet Balance (£)")
+    ax_hist.set_ylabel(f"Number of Simulated Paths (out of {mc['n_sims']:,})")
+    ax_hist.set_title(f"Final Wallet Distribution — {prob_profit:.1f}% Win / {prob_loss:.1f}% Lose", fontsize=11.5, fontweight="bold", pad=8)
+    ax_hist.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.3)
+
+
+def _plot_mc_pnl_fan_panel(
+    ax_fan: Any,
+    sim_eq_paths: np.ndarray,
+    actual_eq_path: np.ndarray,
+    *,
+    start_cap: float,
+    n_sims: int,
+) -> None:
+    """Render cumulative P&L paths with 25th/50th/75th percentile fan curves."""
+    from matplotlib.ticker import FuncFormatter
+
+    if sim_eq_paths.ndim != 2 or sim_eq_paths.shape[0] == 0 or sim_eq_paths.shape[1] == 0:
+        return
+    pnl_paths = np.hstack([np.zeros((sim_eq_paths.shape[0], 1), dtype=np.float64), sim_eq_paths - start_cap])
+    steps_fan = np.arange(pnl_paths.shape[1], dtype=np.int64)
+    ax_fan.plot(steps_fan, pnl_paths.T, color="#94a3b8", alpha=0.14, linewidth=0.75, zorder=1)
+    ax_fan.plot([], [], color="#94a3b8", alpha=0.55, linewidth=1.2, label=f"All {n_sims:,} Simulated Paths")
+
+    p25_curve = np.percentile(pnl_paths, 25.0, axis=0)
+    p50_curve = np.percentile(pnl_paths, 50.0, axis=0)
+    p75_curve = np.percentile(pnl_paths, 75.0, axis=0)
+    p25_end, p50_end, p75_end = float(p25_curve[-1]), float(p50_curve[-1]), float(p75_curve[-1])
+
+    ax_fan.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.3, zorder=3, label="Break-even (£0 P&L)")
+    if len(actual_eq_path) == sim_eq_paths.shape[1]:
+        actual_pnl_curve = np.concatenate(([0.0], actual_eq_path - start_cap))
+        ax_fan.plot(steps_fan, actual_pnl_curve, color="#7c3aed", linestyle="-.", linewidth=1.5, alpha=0.85, zorder=4, label=f"Actual Path (£{float(actual_pnl_curve[-1]):+,.2f})")
+
+    ax_fan.plot(steps_fan, p75_curve, color="#059669", linewidth=2.2, zorder=5, label=f"75th Percentile (£{p75_end:+,.2f})")
+    ax_fan.plot(steps_fan, p50_curve, color="#1d4ed8", linewidth=2.6, zorder=6, label=f"Median / 50th Pct (£{p50_end:+,.2f})")
+    ax_fan.plot(steps_fan, p25_curve, color="#dc2626", linewidth=2.2, zorder=5, label=f"25th Percentile (£{p25_end:+,.2f})")
+
+    y_min, y_max = float(np.min(pnl_paths)), float(np.max(pnl_paths))
+    y_span = max(y_max - y_min, start_cap * 0.05)
+    y_lo, y_hi = min(y_min, 0.0) - 0.08 * y_span, max(y_max, 0.0) + 0.08 * y_span
+    if y_lo < 0.0:
+        ax_fan.axhspan(y_lo, 0.0, color="#fee2e2", alpha=0.22, zorder=0)
+    ax_fan.set_ylim(y_lo, y_hi)
+    ax_fan.set_xlim(0, max(1, int(steps_fan[-1])) * 1.07)
+
+    for y_end, color, tag in ((p75_end, "#059669", "75th"), (p50_end, "#1d4ed8", "Median"), (p25_end, "#dc2626", "25th")):
+        ax_fan.annotate(f"{tag}: £{y_end:+,.0f}", xy=(steps_fan[-1], y_end), xytext=(6, 0), textcoords="offset points", va="center", ha="left", fontsize=8.2, fontweight="bold", color=color)
+
+    ax_fan.yaxis.set_major_formatter(FuncFormatter(_format_signed_gbp_tick))
+    ax_fan.set_xlabel("Simulated Week (Era Step)")
+    ax_fan.set_ylabel("Cumulative P&L (£)")
+    ax_fan.set_title(f"Cleaner Monte Carlo Simulation Paths — Cumulative P&L (£) Across {n_sims:,} Runs (25th / Median / 75th)", fontsize=11.5, fontweight="bold", pad=8)
+    ax_fan.legend(loc="upper left", ncol=3, frameon=True, facecolor="white", framealpha=0.92, fontsize=8.3)
+    del pnl_paths
 
 
 def plot_stake_pnl_monte_carlo(
@@ -4499,243 +4691,66 @@ def plot_stake_pnl_monte_carlo(
 ) -> Dict[str, Any]:
     """Plot a plain-English 2-panel ONE-WALLET Monte Carlo risk chart with a verdict-first banner and example paths."""
     import matplotlib.pyplot as plt
+    import textwrap
 
     mc = simulate_stake_pnl_monte_carlo(
-        per_era_corr,
-        per_era_mmc=per_era_mmc,
-        per_era_ncorr=per_era_ncorr,
-        per_era_nmmc=per_era_nmmc,
-        mmc_is_proxy=mmc_is_proxy,
-        total_capital=total_capital,
-        initial_stake=initial_stake,
-        concurrent_rounds=concurrent_rounds,
-        settlement_rounds=settlement_rounds,
-        corr_weight=corr_weight,
-        mmc_weight=mmc_weight,
-        payout_factor=payout_factor,
-        clip_min=clip_min,
-        clip_max=clip_max,
-        neutral_churn=neutral_churn,
-        churn_penalty=churn_penalty,
-        payout_rule=payout_rule,
-        staking_mode=staking_mode,
-        stride=stride,
-        n_sims=n_sims,
-        block_size=block_size,
-        random_state=random_state,
-        title=title,
-        era_dates=era_dates,
-        retain_paths=True,
+        per_era_corr, per_era_mmc=per_era_mmc, per_era_ncorr=per_era_ncorr, per_era_nmmc=per_era_nmmc,
+        mmc_is_proxy=mmc_is_proxy, total_capital=total_capital, initial_stake=initial_stake,
+        concurrent_rounds=concurrent_rounds, settlement_rounds=settlement_rounds,
+        corr_weight=corr_weight, mmc_weight=mmc_weight, payout_factor=payout_factor,
+        clip_min=clip_min, clip_max=clip_max, neutral_churn=neutral_churn, churn_penalty=churn_penalty,
+        payout_rule=payout_rule, staking_mode=staking_mode, stride=stride, n_sims=n_sims,
+        block_size=block_size, random_state=random_state, title=title, era_dates=era_dates, retain_paths=True,
     )
     finals = np.asarray(mc["final_stakes"], dtype=np.float64)
     if len(finals) == 0:
         return mc
 
     start_cap = float(mc["start_capital"])
-    actual_end = float(mc["actual_end_capital"])
-    med_val = float(mc["mc_median_final_stake"])
-    p05_val = float(mc["mc_p05_final_stake"])
-    p95_val = float(mc["mc_p95_final_stake"])
     prob_profit = float(mc["mc_prob_profit_pct"])
     prob_loss = max(0.0, 100.0 - prob_profit)
     mode_label = "Compounding" if str(mc["staking_mode"]).lower() == "compound" else "Constant Stake"
-
-    verdict_status = str(mc.get("mc_verdict_status", "flat"))
-    if verdict_status == "loss":
-        banner_bg, banner_edge, banner_fg = "#fef2f2", "#dc2626", "#991b1b"
-    elif verdict_status == "profit":
-        banner_bg, banner_edge, banner_fg = "#ecfdf5", "#059669", "#065f46"
-    else:
-        banner_bg, banner_edge, banner_fg = "#f8fafc", "#64748b", "#334155"
+    banner_styles = {
+        "loss": ("#fef2f2", "#dc2626", "#991b1b"),
+        "profit": ("#ecfdf5", "#059669", "#065f46"),
+    }
+    banner_bg, banner_edge, banner_fg = banner_styles.get(str(mc.get("mc_verdict_status", "flat")), ("#f8fafc", "#64748b", "#334155"))
 
     fig = plt.figure(figsize=(16.5, 11.4), facecolor="white")
     gs = fig.add_gridspec(2, 2, width_ratios=[1.15, 1.0], height_ratios=[1.0, 1.08], hspace=0.34, wspace=0.18)
-    ax_hist = fig.add_subplot(gs[0, 0])
-    ax_paths = fig.add_subplot(gs[0, 1])
-    ax_fan = fig.add_subplot(gs[1, :])
+    ax_hist, ax_paths, ax_fan = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[1, :])
     for ax in (ax_hist, ax_paths, ax_fan):
         ax.set_facecolor("white")
         ax.grid(axis="y", color="#e2e8f0", linewidth=0.8)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
 
-    # --- Left Panel: Final Balance Distribution with Red (Loss < Start) vs Green (Profit > Start) shading ---
-    f_min = float(np.min(finals))
-    f_max = float(np.max(finals))
-    span = max(f_max - f_min, start_cap * 0.04)
-    x_lo = max(0.0, min(f_min, start_cap) - 0.08 * span)
-    x_hi = max(f_max, start_cap) + 0.08 * span
+    _plot_mc_distribution_panel(ax_hist, finals, mc, start_cap=start_cap, prob_profit=prob_profit, prob_loss=prob_loss)
 
-    ax_hist.axvspan(x_lo, start_cap, color="#fee2e2", alpha=0.35, zorder=0, label=f"Losing zone (< £{start_cap:,.0f}: {prob_loss:.1f}%)")
-    ax_hist.axvspan(start_cap, x_hi, color="#dcfce7", alpha=0.35, zorder=0, label=f"Winning zone (> £{start_cap:,.0f}: {prob_profit:.1f}%)")
-
-    if f_max - f_min <= 1e-6:
-        ax_hist.bar([start_cap], [len(finals)], width=max(10.0, start_cap * 0.02), color="#64748b", alpha=0.8, edgecolor="white")
-    else:
-        counts, bin_edges = np.histogram(finals, bins=32)
-        bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
-        bin_widths = np.diff(bin_edges)
-        bar_colors = ["#dc2626" if c < start_cap else "#059669" for c in bin_centers]
-        ax_hist.bar(bin_centers, counts, width=bin_widths * 0.92, color=bar_colors, alpha=0.78, edgecolor="white", zorder=2)
-
-    ax_hist.axvline(start_cap, color="#0f172a", linestyle="--", linewidth=1.8, zorder=4, label=f"Start (£{start_cap:,.0f})")
-    ax_hist.axvline(med_val, color="#b91c1c" if med_val < start_cap else "#047857", linestyle="-", linewidth=2.3, zorder=5, label=f"Median / 50th (£{med_val:,.2f})")
-    ax_hist.axvline(p05_val, color="#991b1b", linestyle=":", linewidth=1.6, zorder=4, label=f"5th Pct (£{p05_val:,.2f})")
-    ax_hist.axvline(p95_val, color="#15803d", linestyle=":", linewidth=1.6, zorder=4, label=f"95th Pct (£{p95_val:,.2f})")
-    ax_hist.axvline(actual_end, color="#1d4ed8", linestyle="-.", linewidth=1.5, zorder=4, label=f"Actual Path End (£{actual_end:,.2f})")
-
-    ax_hist.set_xlim(x_lo, x_hi)
-    ax_hist.set_xlabel("Final One-Wallet Balance (£)")
-    ax_hist.set_ylabel(f"Number of Simulated Paths (out of {mc['n_sims']:,})")
-    ax_hist.set_title(f"Final Wallet Distribution — {prob_profit:.1f}% Win / {prob_loss:.1f}% Lose", fontsize=11.5, fontweight="bold", pad=8)
-    ax_hist.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.3)
-
-    # --- Right Panel: Example Losing Path vs Example Winning Path (Peak, Drawdown Dip, Final) ---
-    lose_ex = mc.get("example_losing_path")
-    win_ex = mc.get("example_winning_path")
+    lose_ex, win_ex = mc.get("example_losing_path"), mc.get("example_winning_path")
     ax_paths.axhline(start_cap, color="#0f172a", linestyle="--", linewidth=1.4, label=f"Start (£{start_cap:,.0f})")
-
     if lose_ex is not None:
         _plot_monte_carlo_example_path(ax_paths, lose_ex, "#dc2626", "Example Losing Path")
     if win_ex is not None:
         _plot_monte_carlo_example_path(ax_paths, win_ex, "#059669", "Example Winning Path")
     if lose_ex is None and win_ex is None:
-        ax_paths.text(
-            0.5,
-            0.5,
-            f"All {mc['n_sims']:,} simulated paths stayed flat at £{start_cap:,.2f}\n(constant prediction — zero active signal).",
-            transform=ax_paths.transAxes,
-            ha="center",
-            va="center",
-            fontsize=10.0,
-            color="#475569",
-            bbox={"boxstyle": "round,pad=0.5", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1"},
-        )
-
-    path_arrays = [
-        np.asarray(ex["equity_path"], dtype=np.float64)
-        for ex in (lose_ex, win_ex)
-        if ex is not None and ex.get("equity_path") is not None
-    ]
+        ax_paths.text(0.5, 0.5, f"All {mc['n_sims']:,} simulated paths stayed flat at £{start_cap:,.2f}\n(constant prediction — zero active signal).", transform=ax_paths.transAxes, ha="center", va="center", fontsize=10.0, color="#475569", bbox={"boxstyle": "round,pad=0.5", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1"})
+    path_arrays = [np.asarray(ex["equity_path"], dtype=np.float64) for ex in (lose_ex, win_ex) if ex is not None and ex.get("equity_path") is not None]
     paths_ylim = _compute_wallet_ylim(path_arrays, start_cap)
     if paths_ylim is not None:
         ax_paths.set_ylim(*paths_ylim)
-
     ax_paths.set_xlabel("Simulated Week (Era Step)")
     ax_paths.set_ylabel("One-Wallet Balance (£)")
     ax_paths.set_title("Drawdown (Mid-Path Dip) vs Final Balance — Example Paths", fontsize=11.5, fontweight="bold", pad=8)
     ax_paths.legend(loc="best", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.3)
 
-    # --- Bottom Full-Width Panel: Cleaner Monte Carlo Simulation Graph (Cumulative P&L £, can go negative) ---
-    from matplotlib.ticker import FuncFormatter
-
     sim_eq_paths = np.asarray(mc.get("sim_equity_paths", np.empty((0, 0))), dtype=np.float64)
     actual_eq_path = np.asarray(mc.get("actual_equity_path", np.empty(0)), dtype=np.float64)
-    if sim_eq_paths.ndim == 2 and sim_eq_paths.shape[0] > 0 and sim_eq_paths.shape[1] > 0:
-        # Convert wallet equity to Cumulative P&L (£) relative to start_cap so losses go negative (< £0)
-        pnl_paths = np.hstack([np.zeros((sim_eq_paths.shape[0], 1), dtype=np.float64), sim_eq_paths - start_cap])
-        steps_fan = np.arange(pnl_paths.shape[1], dtype=np.int64)
+    _plot_mc_pnl_fan_panel(ax_fan, sim_eq_paths, actual_eq_path, start_cap=start_cap, n_sims=int(mc["n_sims"]))
 
-        # Faded neutral background paths to show full range without visual clutter
-        ax_fan.plot(steps_fan, pnl_paths.T, color="#94a3b8", alpha=0.14, linewidth=0.75, zorder=1)
-        ax_fan.plot([], [], color="#94a3b8", alpha=0.55, linewidth=1.2, label=f"All {mc['n_sims']:,} Simulated Paths")
-
-        p25_curve = np.percentile(pnl_paths, 25.0, axis=0)
-        p50_curve = np.percentile(pnl_paths, 50.0, axis=0)
-        p75_curve = np.percentile(pnl_paths, 75.0, axis=0)
-
-        p25_end, p50_end, p75_end = float(p25_curve[-1]), float(p50_curve[-1]), float(p75_curve[-1])
-
-        ax_fan.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.3, zorder=3, label="Break-even (£0 P&L)")
-        if len(actual_eq_path) == sim_eq_paths.shape[1]:
-            actual_pnl_curve = np.concatenate(([0.0], actual_eq_path - start_cap))
-            actual_pnl_end = float(actual_pnl_curve[-1])
-            ax_fan.plot(
-                steps_fan,
-                actual_pnl_curve,
-                color="#7c3aed",
-                linestyle="-.",
-                linewidth=1.5,
-                alpha=0.85,
-                zorder=4,
-                label=f"Actual Path (£{actual_pnl_end:+,.2f})",
-            )
-
-        ax_fan.plot(steps_fan, p75_curve, color="#059669", linewidth=2.2, zorder=5, label=f"75th Percentile (£{p75_end:+,.2f})")
-        ax_fan.plot(steps_fan, p50_curve, color="#1d4ed8", linewidth=2.6, zorder=6, label=f"Median / 50th Pct (£{p50_end:+,.2f})")
-        ax_fan.plot(steps_fan, p25_curve, color="#dc2626", linewidth=2.2, zorder=5, label=f"25th Percentile (£{p25_end:+,.2f})")
-
-        y_min = float(np.min(pnl_paths))
-        y_max = float(np.max(pnl_paths))
-        y_span = max(y_max - y_min, start_cap * 0.05)
-        y_lo = min(y_min, 0.0) - 0.08 * y_span
-        y_hi = max(y_max, 0.0) + 0.08 * y_span
-        if y_lo < 0.0:
-            ax_fan.axhspan(y_lo, 0.0, color="#fee2e2", alpha=0.22, zorder=0)
-        ax_fan.set_ylim(y_lo, y_hi)
-        ax_fan.set_xlim(0, max(1, int(steps_fan[-1])) * 1.07)
-
-        for y_end, color, tag in (
-            (p75_end, "#059669", "75th"),
-            (p50_end, "#1d4ed8", "Median"),
-            (p25_end, "#dc2626", "25th"),
-        ):
-            ax_fan.annotate(
-                f"{tag}: £{y_end:+,.0f}",
-                xy=(steps_fan[-1], y_end),
-                xytext=(6, 0),
-                textcoords="offset points",
-                va="center",
-                ha="left",
-                fontsize=8.2,
-                fontweight="bold",
-                color=color,
-            )
-
-        ax_fan.yaxis.set_major_formatter(FuncFormatter(_format_signed_gbp_tick))
-        ax_fan.set_xlabel("Simulated Week (Era Step)")
-        ax_fan.set_ylabel("Cumulative P&L (£)")
-        ax_fan.set_title(
-            f"Cleaner Monte Carlo Simulation Paths — Cumulative P&L (£) Across {mc['n_sims']:,} Runs (25th / Median / 75th)",
-            fontsize=11.5,
-            fontweight="bold",
-            pad=8,
-        )
-        ax_fan.legend(loc="upper left", ncol=3, frameon=True, facecolor="white", framealpha=0.92, fontsize=8.3)
-        del pnl_paths
-
-    # --- Top Suptitle, Plain-English Verdict Banner, & Bottom Drawdown Footnote ---
-    import textwrap
-
-    wrapped_verdict = textwrap.fill(str(mc["mc_verdict_text"]), width=110)
-    fig.suptitle(
-        f"One-Wallet Monte Carlo — {title}  [{mc['score_basis']}]",
-        fontsize=13.0,
-        fontweight="bold",
-        y=0.985,
-    )
-    fig.text(
-        0.5,
-        0.935,
-        wrapped_verdict,
-        ha="center",
-        va="top",
-        fontsize=9.6,
-        fontweight="bold",
-        color=banner_fg,
-        bbox={"boxstyle": "round,pad=0.45", "facecolor": banner_bg, "edgecolor": banner_edge, "linewidth": 1.6},
-    )
-    fig.text(
-        0.5,
-        0.015,
-        f"{mc['mc_drawdown_explanation_line']}  |  "
-        f"One-Wallet MC (continuous wallet, no resets; {mode_label} sizing TVL/{concurrent_rounds}, {settlement_rounds}-era lock, block_size={mc['block_size']})  |  "
-        f"Basis: {mc['score_basis']}",
-        ha="center",
-        va="bottom",
-        fontsize=8.2,
-        color="#334155",
-    )
+    fig.suptitle(f"One-Wallet Monte Carlo — {title}  [{mc['score_basis']}]", fontsize=13.0, fontweight="bold", y=0.985)
+    fig.text(0.5, 0.935, textwrap.fill(str(mc["mc_verdict_text"]), width=110), ha="center", va="top", fontsize=9.6, fontweight="bold", color=banner_fg, bbox={"boxstyle": "round,pad=0.45", "facecolor": banner_bg, "edgecolor": banner_edge, "linewidth": 1.6})
+    fig.text(0.5, 0.015, f"{mc['mc_drawdown_explanation_line']}  |  One-Wallet MC (continuous wallet, no resets; {mode_label} sizing TVL/{concurrent_rounds}, {settlement_rounds}-era lock, block_size={mc['block_size']})  |  Basis: {mc['score_basis']}", ha="center", va="bottom", fontsize=8.2, color="#334155")
     fig.subplots_adjust(left=0.06, right=0.95, top=0.835, bottom=0.075)
     if save_path is not None:
         out_path = Path(save_path)
@@ -5097,6 +5112,43 @@ def _annotate_envelope_peak(
     )
 
 
+def _add_era_block_dividers(ax: Any, min_era: int, max_era: int) -> None:
+    """Draw annual/quarterly era-block vertical dividers and labels above the axes."""
+    era_span = max_era - min_era + 1
+    block_step = 52 if era_span >= 104 else max(1, era_span // 4)
+    block_starts = list(range(min_era, max_era + 1, block_step))
+    if len(block_starts) < 2:
+        return
+    for block_idx, b_start in enumerate(block_starts, start=1):
+        b_end = block_starts[block_idx] if block_idx < len(block_starts) else max_era + 1
+        if b_end - b_start < max(2, block_step // 4):
+            continue
+        midpoint = 0.5 * (b_start + min(b_end - 1, max_era))
+        block_label = f"Y{block_idx}" if block_step == 52 else f"B{block_idx}"
+        ax.text(midpoint, 1.01, block_label, transform=ax.get_xaxis_transform(), ha="center", va="bottom", fontsize=9.5, fontweight="bold", color="#666666", clip_on=False)
+        if block_idx > 1:
+            ax.axvline(b_start, color="#BBBBBB", linewidth=0.8, linestyle="--", zorder=0)
+
+
+def _add_era_envelope_legend(ax: Any, *, has_interpolated: bool, purple: str, blue: str, deep_blue: str, orange: str, deep_orange: str) -> None:
+    """Attach the right-hand legend for the directional era error envelope chart."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    legend_handles = [
+        Line2D([], [], color=purple, linestyle=":", linewidth=2.3, label="Data points per era"),
+        Patch(facecolor=blue, alpha=0.45, label="Overforecast share"),
+        Patch(facecolor=orange, alpha=0.45, label="Underforecast share"),
+        Line2D([], [], color=deep_blue, marker="^", linestyle="None", markersize=7, label="Max overforecast era"),
+        Line2D([], [], color=deep_orange, marker="v", linestyle="None", markersize=7, label="Max underforecast era"),
+        Line2D([], [], color="#94a3b8", linestyle=":", linewidth=1.2, label="100% max volume ref"),
+        Line2D([], [], color=purple, marker="o", linestyle="None", markersize=5, label="Evaluated era"),
+    ]
+    if has_interpolated:
+        legend_handles.append(Line2D([], [], color=purple, marker="o", markerfacecolor="white", linestyle="None", markersize=6, label="Interpolated era"))
+    ax.legend(handles=legend_handles, loc="center left", bbox_to_anchor=(1.015, 0.5), frameon=False, ncol=1, handletextpad=0.6, labelspacing=0.95, fontsize=9.5)
+
+
 def plot_era_error_envelope(
     y_true: Any,
     y_pred: Any,
@@ -5110,16 +5162,9 @@ def plot_era_error_envelope(
 ) -> pd.DataFrame:
     """Plot the directional error envelope across Numerai eras with max overforecast/underforecast peak callouts."""
     import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import Patch
     from matplotlib.ticker import FuncFormatter
 
-    PURPLE = "#7446A5"
-    BLUE = "#5C9ED6"
-    DEEP_BLUE = "#1d4ed8"
-    ORANGE = "#EEA04B"
-    DEEP_ORANGE = "#c2410c"
-
+    PURPLE, BLUE, DEEP_BLUE, ORANGE, DEEP_ORANGE = "#7446A5", "#5C9ED6", "#1d4ed8", "#EEA04B", "#c2410c"
     envelope_df = compute_era_error_envelope(y_true, y_pred, eras)
     era_index = envelope_df.index.to_numpy(dtype=np.int32)
     centre = envelope_df["data_points"].to_numpy(dtype=np.float64)
@@ -5131,12 +5176,9 @@ def plot_era_error_envelope(
     is_measured = ~is_interpolated
 
     value_span = float(np.nanmax(centre) - np.nanmin(centre))
-    fallback_span = max(float(np.nanmax(centre)) * 0.25, 1.0)
-    scale = float(band_size) * (value_span if value_span > 1e-9 else fallback_span)
-    lower = centre - scale * under_share
-    upper = centre + scale * over_share
-    theo_upper = centre + scale
-    theo_lower = centre - scale
+    scale = float(band_size) * (value_span if value_span > 1e-9 else max(float(np.nanmax(centre)) * 0.25, 1.0))
+    lower, upper = centre - scale * under_share, centre + scale * over_share
+    theo_lower, theo_upper = centre - scale, centre + scale
 
     fig, ax = plt.subplots(figsize=(17.5, 6.8), facecolor="white")
     ax.set_facecolor("white")
@@ -5147,104 +5189,46 @@ def plot_era_error_envelope(
     ax.plot(era_index, upper, color=BLUE, linewidth=1.3, zorder=3)
     ax.plot(era_index, lower, color=ORANGE, linewidth=1.3, zorder=3)
     ax.plot(era_index, centre, color=PURPLE, linestyle=":", linewidth=2.3, zorder=4)
-
     ax.scatter(era_index[is_measured], centre[is_measured], color=PURPLE, s=22, zorder=5)
     if np.any(is_interpolated):
-        ax.scatter(
-            era_index[is_interpolated],
-            centre[is_interpolated],
-            facecolors="white",
-            edgecolors=PURPLE,
-            linewidths=1.5,
-            s=45,
-            zorder=6,
-        )
+        ax.scatter(era_index[is_interpolated], centre[is_interpolated], facecolors="white", edgecolors=PURPLE, linewidths=1.5, s=45, zorder=6)
 
     n_measured = int(is_measured.sum())
     min_era, max_era = int(era_index[0]), int(era_index[-1])
-
     max_over_peak = _find_envelope_peak_era(era_index, centre, over_share, over_count, is_measured)
     max_under_peak = _find_envelope_peak_era(era_index, centre, under_share, under_count, is_measured)
-
     if max_over_peak is not None:
-        ov_pos = max_over_peak["pos"]
         _annotate_envelope_peak(
-            ax,
-            era_id=max_over_peak["era"],
-            y_val=float(upper[ov_pos]),
-            label_text=(
-                f"Max Over: {max_over_peak['share_pct']:.1f}% "
-                f"({max_over_peak['count']:,}/{max_over_peak['total']:,}) @ Era {max_over_peak['era']}"
-            ),
-            marker_color=DEEP_BLUE,
-            bg_color="#eff6ff",
-            text_color="#1e3a8a",
-            is_upper=True,
-            era_min=min_era,
-            era_max=max_era,
+            ax, era_id=max_over_peak["era"], y_val=float(upper[max_over_peak["pos"]]),
+            label_text=f"Max Over: {max_over_peak['share_pct']:.1f}% ({max_over_peak['count']:,}/{max_over_peak['total']:,}) @ Era {max_over_peak['era']}",
+            marker_color=DEEP_BLUE, bg_color="#eff6ff", text_color="#1e3a8a", is_upper=True, era_min=min_era, era_max=max_era,
         )
-
     if max_under_peak is not None:
-        un_pos = max_under_peak["pos"]
         _annotate_envelope_peak(
-            ax,
-            era_id=max_under_peak["era"],
-            y_val=float(lower[un_pos]),
-            label_text=(
-                f"Max Under: {max_under_peak['share_pct']:.1f}% "
-                f"({max_under_peak['count']:,}/{max_under_peak['total']:,}) @ Era {max_under_peak['era']}"
-            ),
-            marker_color=DEEP_ORANGE,
-            bg_color="#fff7ed",
-            text_color="#9a3412",
-            is_upper=False,
-            era_min=min_era,
-            era_max=max_era,
+            ax, era_id=max_under_peak["era"], y_val=float(lower[max_under_peak["pos"]]),
+            label_text=f"Max Under: {max_under_peak['share_pct']:.1f}% ({max_under_peak['count']:,}/{max_under_peak['total']:,}) @ Era {max_under_peak['era']}",
+            marker_color=DEEP_ORANGE, bg_color="#fff7ed", text_color="#9a3412", is_upper=False, era_min=min_era, era_max=max_era,
         )
 
-    env_ymin = float(np.nanmin(theo_lower))
-    env_ymax = float(np.nanmax(theo_upper))
+    env_ymin, env_ymax = float(np.nanmin(theo_lower)), float(np.nanmax(theo_upper))
     env_span = max(env_ymax - env_ymin, 1.0)
     ax.set_ylim(env_ymin - 0.24 * env_span, env_ymax + 0.26 * env_span)
 
-    title_prefix = "[BEST] " if is_best else ""
-    title_color = PURPLE if is_best else "#111111"
-    fig.suptitle(
-        f"{title_prefix}{title}  \u00b7  {n_measured} validation eras  \u00b7  Era {min_era}\u2013{max_era}",
-        x=0.06,
-        y=0.965,
-        ha="left",
-        fontsize=17.5,
-        fontweight="bold",
-        color=title_color,
-    )
+    fig.suptitle(f"{'[BEST] ' if is_best else ''}{title}  \u00b7  {n_measured} validation eras  \u00b7  Era {min_era}\u2013{max_era}", x=0.06, y=0.965, ha="left", fontsize=17.5, fontweight="bold", color=PURPLE if is_best else "#111111")
     if max_over_peak is not None and max_under_peak is not None:
         badge_line = (
             f"Theoretical Max Volume: 100% of era rows  |  "
             f"Observed Peak Over: {max_over_peak['share_pct']:.1f}% ({max_over_peak['count']:,}/{max_over_peak['total']:,}) @ Era {max_over_peak['era']}  |  "
             f"Observed Peak Under: {max_under_peak['share_pct']:.1f}% ({max_under_peak['count']:,}/{max_under_peak['total']:,}) @ Era {max_under_peak['era']}"
         )
-        fig.text(
-            0.06,
-            0.895,
-            badge_line,
-            ha="left",
-            va="top",
-            fontsize=8.9,
-            fontweight="bold",
-            color="#334155",
-            bbox={"boxstyle": "round,pad=0.30", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1", "linewidth": 1.0},
-        )
+        fig.text(0.06, 0.895, badge_line, ha="left", va="top", fontsize=8.9, fontweight="bold", color="#334155", bbox={"boxstyle": "round,pad=0.30", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1", "linewidth": 1.0})
     if is_best:
         fig.patch.set_edgecolor(PURPLE)
         fig.patch.set_linewidth(2.5)
     ax.set_xlabel("Validation Era")
     ax.set_ylabel("Data points per era")
     ax.set_xlim(min_era, max_era)
-    if float(np.nanmax(theo_upper)) >= 1000.0:
-        ax.yaxis.set_major_formatter(FuncFormatter(_format_thousands_count_tick))
-    else:
-        ax.yaxis.set_major_formatter(FuncFormatter(_format_integer_count_tick))
+    ax.yaxis.set_major_formatter(FuncFormatter(_format_thousands_count_tick if float(np.nanmax(theo_upper)) >= 1000.0 else _format_integer_count_tick))
     _shade_financial_quarters(ax, era_index, era_dates=era_dates, era_ids=era_index)
     ax.grid(axis="y", color="#DDDDDD", linewidth=0.7)
     ax.set_axisbelow(True)
@@ -5252,76 +5236,12 @@ def plot_era_error_envelope(
     for spine in ax.spines.values():
         spine.set_visible(False)
 
-    # Era-block / annual (52-era) section dividers
-    era_span = max_era - min_era + 1
-    block_step = 52 if era_span >= 104 else max(1, era_span // 4)
-    block_starts = list(range(min_era, max_era + 1, block_step))
-    if len(block_starts) >= 2:
-        for block_idx, b_start in enumerate(block_starts, start=1):
-            b_end = block_starts[block_idx] if block_idx < len(block_starts) else max_era + 1
-            if b_end - b_start < max(2, block_step // 4):
-                continue
-            midpoint = 0.5 * (b_start + min(b_end - 1, max_era))
-            block_label = f"Y{block_idx}" if block_step == 52 else f"B{block_idx}"
-            ax.text(
-                midpoint,
-                1.01,
-                block_label,
-                transform=ax.get_xaxis_transform(),
-                ha="center",
-                va="bottom",
-                fontsize=9.5,
-                fontweight="bold",
-                color="#666666",
-                clip_on=False,
-            )
-            if block_idx > 1:
-                ax.axvline(b_start, color="#BBBBBB", linewidth=0.8, linestyle="--", zorder=0)
-
-    legend_handles = [
-        Line2D([], [], color=PURPLE, linestyle=":", linewidth=2.3, label="Data points per era"),
-        Patch(facecolor=BLUE, alpha=0.45, label="Overforecast share"),
-        Patch(facecolor=ORANGE, alpha=0.45, label="Underforecast share"),
-        Line2D([], [], color=DEEP_BLUE, marker="^", linestyle="None", markersize=7, label="Max overforecast era"),
-        Line2D([], [], color=DEEP_ORANGE, marker="v", linestyle="None", markersize=7, label="Max underforecast era"),
-        Line2D([], [], color="#94a3b8", linestyle=":", linewidth=1.2, label="100% max volume ref"),
-        Line2D([], [], color=PURPLE, marker="o", linestyle="None", markersize=5, label="Evaluated era"),
-    ]
-    if np.any(is_interpolated):
-        legend_handles.append(
-            Line2D(
-                [],
-                [],
-                color=PURPLE,
-                marker="o",
-                markerfacecolor="white",
-                linestyle="None",
-                markersize=6,
-                label="Interpolated era",
-            )
-        )
-    ax.legend(
-        handles=legend_handles,
-        loc="center left",
-        bbox_to_anchor=(1.015, 0.5),
-        frameon=False,
-        ncol=1,
-        handletextpad=0.6,
-        labelspacing=0.95,
-        fontsize=9.5,
-    )
+    _add_era_block_dividers(ax, min_era, max_era)
+    _add_era_envelope_legend(ax, has_interpolated=bool(np.any(is_interpolated)), purple=PURPLE, blue=BLUE, deep_blue=DEEP_BLUE, orange=ORANGE, deep_orange=DEEP_ORANGE)
 
     mean_over_pct = float(np.nanmean(over_share[is_measured]) * 100.0)
     mean_under_pct = float(np.nanmean(under_share[is_measured]) * 100.0)
-    fig.text(
-        0.06,
-        0.025,
-        f"Bands show the share of held-out predictions above/below target (mean overforecast {mean_over_pct:.1f}%, "
-        f"underforecast {mean_under_pct:.1f}%), not error magnitude. Dotted bounds mark 100% theoretical era-row volume "
-        f"(ribbon scaled to {int(round(band_size * 100))}% of era data-point range).",
-        fontsize=8.8,
-        color="#555555",
-    )
+    fig.text(0.06, 0.025, f"Bands show the share of held-out predictions above/below target (mean overforecast {mean_over_pct:.1f}%, underforecast {mean_under_pct:.1f}%), not error magnitude. Dotted bounds mark 100% theoretical era-row volume (ribbon scaled to {int(round(band_size * 100))}% of era data-point range).", fontsize=8.8, color="#555555")
     fig.subplots_adjust(left=0.06, right=0.80, top=0.80, bottom=0.15)
     if save_path is not None:
         target_path = Path(save_path)
@@ -5858,119 +5778,28 @@ def _align_predictions_to_target_scale(
     return aligned, True
 
 
-def plot_residual_diagnostics(
-    y_true: Any,
-    predictions_by_model: Mapping[str, Any],
-    eras: Any,
+def _plot_residual_bin_boxplots(
+    actual_all: np.ndarray,
+    extracted_preds: Mapping[str, np.ndarray],
+    valid_masks: Mapping[str, np.ndarray],
+    model_colors: Mapping[str, str],
+    display_labels: Mapping[str, str],
+    rank_aligned_flags: Mapping[str, bool],
+    unique_actuals: np.ndarray,
     *,
-    best_variant_name: Optional[str] = None,
-    variant_order: Optional[Sequence[str]] = None,
-    max_models: int = 4,
-    max_scatter_points: int = 5000,
-    jitter_discrete: bool = False,
-    era_window: Optional[Tuple[Any, Any]] = None,
-    random_state: int = 42,
-    save_prefix: Optional[Any] = None,
-    plot: bool = True,
-) -> pd.DataFrame:
-    """Plot clean Numerai-native residual diagnostics (replacing vertical-stripe raw scatter, flat era-mean, and % error charts).
-
-    Generates two clean, scale-aligned diagnostic figures:
-      1. Residual Distribution by Actual Target Bin (`Aligned Pred - Actual`, boxplot + bin means per target bin).
-      2. Prediction Decile Calibration & Per-Era MAE Trend (monotonic calibration across 10 predicted deciles
-         stacked above per-era mean absolute residual across validation eras).
-
-    Automatically rank-normalizes out-of-range predictions (e.g. `era_zscore` in `[-4, +4]`) per era to `[0, 1]`
-    so residual scales remain directly comparable across variants.
-    """
+    prefix_path: Optional[Path],
+) -> None:
+    """Plot residual boxplots by actual target bin for each model variant."""
     import matplotlib.pyplot as plt
 
-    del max_scatter_points, jitter_discrete, random_state  # Retained for call-site compatibility
-
-    actual_all = np.asarray(y_true, dtype=np.float64).ravel()
-    era_all, era_kind = _normalize_eras_for_grouping(eras)
-    if len(actual_all) == 0 or len(actual_all) != len(era_all):
-        raise ValueError(
-            f"y_true ({len(actual_all)}) and eras ({len(era_all)}) must be non-empty and equal length."
-        )
-    if not predictions_by_model:
-        raise ValueError("predictions_by_model must contain at least one model entry.")
-
-    ordered_names = _order_residual_variants(
-        predictions_by_model,
-        best_variant_name=best_variant_name,
-        variant_order=variant_order,
-        max_models=max_models,
-    )
-
-    extracted_preds: Dict[str, np.ndarray] = {}
-    rank_aligned_flags: Dict[str, bool] = {}
-    for name in ordered_names:
-        pred_arr = _extract_variant_predictions(predictions_by_model[name])
-        if len(pred_arr) != len(actual_all):
-            raise ValueError(
-                f"Prediction length mismatch for {name!r}: expected {len(actual_all)}, got {len(pred_arr)}."
-            )
-        aligned_arr, was_aligned = _align_predictions_to_target_scale(pred_arr, actual_all, eras=era_all)
-        extracted_preds[name] = aligned_arr
-        rank_aligned_flags[name] = was_aligned
-
-    palette = ["#2e8b57", "#e07b00", "#2563eb", "#7446A5", "#dc2626", "#0d9488"]
-    model_colors = {name: palette[idx % len(palette)] for idx, name in enumerate(extracted_preds)}
-    display_labels = {
-        name: (f"[BEST] {name}" if best_variant_name is not None and name == best_variant_name else name)
-        for name in extracted_preds
-    }
-
-    finite_actual = np.isfinite(actual_all)
-    valid_masks: Dict[str, np.ndarray] = {}
-    summary_rows: List[Dict[str, Any]] = []
-    for name, pred_arr in extracted_preds.items():
-        mask = finite_actual & np.isfinite(pred_arr)
-        if not np.any(mask):
-            raise ValueError(f"No finite prediction/target pairs available for {name!r}.")
-        valid_masks[name] = mask
-        a_v = actual_all[mask]
-        p_v = pred_arr[mask]
-        r_v = p_v - a_v
-        summary_rows.append({
-            "variant": display_labels[name],
-            "n_valid": int(len(r_v)),
-            "mean_residual": round(float(np.mean(r_v)), 6),
-            "mae": round(float(np.mean(np.abs(r_v))), 4),
-            "rmse": round(float(np.sqrt(np.mean(r_v * r_v))), 4),
-            "under_predict_pct": round(float(np.mean(r_v < 0.0) * 100.0), 2),
-            "over_predict_pct": round(float(np.mean(r_v > 0.0) * 100.0), 2),
-        })
-
-    if not plot:
-        del extracted_preds, valid_masks
-        return pd.DataFrame(summary_rows)
-
     n_models = len(extracted_preds)
-    unique_actuals = np.sort(np.unique(actual_all[finite_actual]))
     is_discrete_target = 2 <= len(unique_actuals) <= 10
-
-    prefix_path = Path(save_prefix) if save_prefix is not None else None
-    if prefix_path is not None:
-        prefix_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # ------------------------------------------------------------------
-    # 1. Residual Distribution by Actual Target Bin (Boxplot + Bin Mean)
-    # ------------------------------------------------------------------
-    fig1, axes1 = plt.subplots(
-        1,
-        n_models,
-        figsize=(6.8 * n_models, 4.8),
-        sharey=True,
-        squeeze=False,
-    )
+    fig1, axes1 = plt.subplots(1, n_models, figsize=(6.8 * n_models, 4.8), sharey=True, squeeze=False)
     flat_axes1 = axes1.ravel()
     for idx, (name, pred_arr) in enumerate(extracted_preds.items()):
         ax = flat_axes1[idx]
         mask = valid_masks[name]
-        a_v = actual_all[mask]
-        r_v = pred_arr[mask] - a_v
+        a_v, r_v = actual_all[mask], pred_arr[mask] - actual_all[mask]
         color = model_colors[name]
 
         if is_discrete_target:
@@ -5983,28 +5812,20 @@ def plot_residual_diagnostics(
                 bin_labels = [f"[{q_edges[i]:.2f}, {q_edges[i + 1]:.2f}]" for i in range(len(q_edges) - 1)]
                 grouped_res = [r_v[bin_idx == i] for i in range(len(q_edges) - 1)]
             else:
-                bin_labels = ["All"]
-                grouped_res = [r_v]
+                bin_labels, grouped_res = ["All"], [r_v]
 
         non_empty = [(lbl, arr) for lbl, arr in zip(bin_labels, grouped_res) if len(arr) > 0]
         positions = np.arange(1, len(non_empty) + 1)
         bp = ax.boxplot(
-            [arr for _, arr in non_empty],
-            positions=positions,
-            widths=0.48,
-            patch_artist=True,
-            showfliers=False,
-            medianprops={"color": "#0f172a", "linewidth": 1.6},
-            whiskerprops={"color": color, "linewidth": 1.2},
-            capprops={"color": color, "linewidth": 1.2},
+            [arr for _, arr in non_empty], positions=positions, widths=0.48, patch_artist=True, showfliers=False,
+            medianprops={"color": "#0f172a", "linewidth": 1.6}, whiskerprops={"color": color, "linewidth": 1.2}, capprops={"color": color, "linewidth": 1.2},
         )
         for patch in bp["boxes"]:
             patch.set_facecolor(color)
             patch.set_alpha(0.32)
             patch.set_edgecolor(color)
 
-        means = [float(np.mean(arr)) for _, arr in non_empty]
-        ax.plot(positions, means, color=color, marker="D", markersize=5.5, linewidth=1.6, label="Bin mean residual", zorder=4)
+        ax.plot(positions, [float(np.mean(arr)) for _, arr in non_empty], color=color, marker="D", markersize=5.5, linewidth=1.6, label="Bin mean residual", zorder=4)
         ax.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.1, zorder=3)
         ax.set_xticks(positions)
         ax.set_xticklabels([lbl for lbl, _ in non_empty], rotation=0 if is_discrete_target else 20)
@@ -6025,9 +5846,23 @@ def plot_residual_diagnostics(
     del fig1
     gc.collect()
 
-    # ------------------------------------------------------------------
-    # 2. Decile Calibration Curve & Per-Era MAE Trend
-    # ------------------------------------------------------------------
+
+def _plot_decile_calibration_and_era_mae(
+    actual_all: np.ndarray,
+    finite_actual: np.ndarray,
+    era_all: np.ndarray,
+    era_kind: str,
+    extracted_preds: Mapping[str, np.ndarray],
+    valid_masks: Mapping[str, np.ndarray],
+    model_colors: Mapping[str, str],
+    display_labels: Mapping[str, str],
+    *,
+    era_window: Optional[Tuple[Any, Any]],
+    prefix_path: Optional[Path],
+) -> None:
+    """Plot decile calibration curve stacked above per-era MAE trend."""
+    import matplotlib.pyplot as plt
+
     fig2, (ax_cal, ax_mae) = plt.subplots(2, 1, figsize=(13.5, 8.2))
     overall_actual_mean = float(np.mean(actual_all[finite_actual])) if np.any(finite_actual) else 0.5
     ax_cal.axhline(overall_actual_mean, color="#64748b", linestyle=":", linewidth=1.2, label=f"Target mean ({overall_actual_mean:.3f})")
@@ -6035,22 +5870,16 @@ def plot_residual_diagnostics(
     era_mae_cols: Dict[str, Any] = {"era": era_all}
     for name, pred_arr in extracted_preds.items():
         mask = valid_masks[name]
-        a_v = actual_all[mask]
-        p_v = pred_arr[mask]
-        color = model_colors[name]
-
-        # Decile calibration: mean actual target across 10 predicted deciles
+        a_v, p_v = actual_all[mask], pred_arr[mask]
         p_ranks = pd.Series(p_v).rank(method="first", pct=True).to_numpy(dtype=np.float64)
         deciles = np.clip(np.ceil(p_ranks * 10.0).astype(np.int64), 1, 10)
-        dec_x = []
-        dec_y = []
+        dec_x, dec_y = [], []
         for d in range(1, 11):
             d_mask = deciles == d
             if np.any(d_mask):
                 dec_x.append(d)
                 dec_y.append(float(np.mean(a_v[d_mask])))
-        ax_cal.plot(dec_x, dec_y, color=color, marker="o", linewidth=2.0, markersize=5, label=display_labels[name])
-
+        ax_cal.plot(dec_x, dec_y, color=model_colors[name], marker="o", linewidth=2.0, markersize=5, label=display_labels[name])
         abs_err = np.full(len(actual_all), np.nan, dtype=np.float64)
         abs_err[mask] = np.abs(p_v - a_v)
         era_mae_cols[name] = abs_err
@@ -6062,17 +5891,11 @@ def plot_residual_diagnostics(
     ax_cal.legend(frameon=False, fontsize=9.0)
     _apply_clean_residual_axes_style(ax_cal)
 
-    mae_df = pd.DataFrame(era_mae_cols).groupby("era", sort=True).mean()
-    mae_df = _slice_era_window(mae_df, era_window, era_kind=era_kind)
+    mae_df = _slice_era_window(pd.DataFrame(era_mae_cols).groupby("era", sort=True).mean(), era_window, era_kind=era_kind)
     if not mae_df.empty:
         n_eras_plotted = len(mae_df)
-        if era_kind == "str":
-            x_era = np.arange(n_eras_plotted, dtype=np.int64)
-            era_tick_labels = mae_df.index.astype(str).to_numpy()
-        else:
-            x_era = mae_df.index.to_numpy()
-            era_tick_labels = None
-
+        x_era = np.arange(n_eras_plotted, dtype=np.int64) if era_kind == "str" else mae_df.index.to_numpy()
+        era_tick_labels = mae_df.index.astype(str).to_numpy() if era_kind == "str" else None
         roll_win = min(12, max(1, n_eras_plotted // 4))
         for name in extracted_preds:
             s_mae = mae_df[name].to_numpy(dtype=np.float64)
@@ -6095,10 +5918,82 @@ def plot_residual_diagnostics(
         fig2.savefig(f"{prefix_path}_calibration_and_era_mae.png", dpi=140)
     plt.show()
     plt.close(fig2)
-    del fig2
+    del fig2, mae_df
     gc.collect()
 
-    del extracted_preds, valid_masks, mae_df
+
+def plot_residual_diagnostics(
+    y_true: Any,
+    predictions_by_model: Mapping[str, Any],
+    eras: Any,
+    *,
+    best_variant_name: Optional[str] = None,
+    variant_order: Optional[Sequence[str]] = None,
+    max_models: int = 4,
+    max_scatter_points: int = 5000,
+    jitter_discrete: bool = False,
+    era_window: Optional[Tuple[Any, Any]] = None,
+    random_state: int = 42,
+    save_prefix: Optional[Any] = None,
+    plot: bool = True,
+) -> pd.DataFrame:
+    """Plot Numerai-native residual diagnostics (target-bin boxplots, decile calibration, and per-era MAE trend)."""
+    del max_scatter_points, jitter_discrete, random_state  # Retained for call-site compatibility
+
+    actual_all = np.asarray(y_true, dtype=np.float64).ravel()
+    era_all, era_kind = _normalize_eras_for_grouping(eras)
+    if len(actual_all) == 0 or len(actual_all) != len(era_all):
+        raise ValueError(f"y_true ({len(actual_all)}) and eras ({len(era_all)}) must be non-empty and equal length.")
+    if not predictions_by_model:
+        raise ValueError("predictions_by_model must contain at least one model entry.")
+
+    ordered_names = _order_residual_variants(predictions_by_model, best_variant_name=best_variant_name, variant_order=variant_order, max_models=max_models)
+    extracted_preds: Dict[str, np.ndarray] = {}
+    rank_aligned_flags: Dict[str, bool] = {}
+    for name in ordered_names:
+        pred_arr = _extract_variant_predictions(predictions_by_model[name])
+        if len(pred_arr) != len(actual_all):
+            raise ValueError(f"Prediction length mismatch for {name!r}: expected {len(actual_all)}, got {len(pred_arr)}.")
+        aligned_arr, was_aligned = _align_predictions_to_target_scale(pred_arr, actual_all, eras=era_all)
+        extracted_preds[name] = aligned_arr
+        rank_aligned_flags[name] = was_aligned
+
+    palette = ["#2e8b57", "#e07b00", "#2563eb", "#7446A5", "#dc2626", "#0d9488"]
+    model_colors = {name: palette[idx % len(palette)] for idx, name in enumerate(extracted_preds)}
+    display_labels = {name: (f"[BEST] {name}" if best_variant_name is not None and name == best_variant_name else name) for name in extracted_preds}
+
+    finite_actual = np.isfinite(actual_all)
+    valid_masks: Dict[str, np.ndarray] = {}
+    summary_rows: List[Dict[str, Any]] = []
+    for name, pred_arr in extracted_preds.items():
+        mask = finite_actual & np.isfinite(pred_arr)
+        if not np.any(mask):
+            raise ValueError(f"No finite prediction/target pairs available for {name!r}.")
+        valid_masks[name] = mask
+        r_v = pred_arr[mask] - actual_all[mask]
+        summary_rows.append({
+            "variant": display_labels[name],
+            "n_valid": int(len(r_v)),
+            "mean_residual": round(float(np.mean(r_v)), 6),
+            "mae": round(float(np.mean(np.abs(r_v))), 4),
+            "rmse": round(float(np.sqrt(np.mean(r_v * r_v))), 4),
+            "under_predict_pct": round(float(np.mean(r_v < 0.0) * 100.0), 2),
+            "over_predict_pct": round(float(np.mean(r_v > 0.0) * 100.0), 2),
+        })
+
+    if plot:
+        prefix_path = Path(save_prefix) if save_prefix is not None else None
+        if prefix_path is not None:
+            prefix_path.parent.mkdir(parents=True, exist_ok=True)
+        unique_actuals = np.sort(np.unique(actual_all[finite_actual]))
+        _plot_residual_bin_boxplots(
+            actual_all, extracted_preds, valid_masks, model_colors, display_labels, rank_aligned_flags, unique_actuals, prefix_path=prefix_path
+        )
+        _plot_decile_calibration_and_era_mae(
+            actual_all, finite_actual, era_all, era_kind, extracted_preds, valid_masks, model_colors, display_labels, era_window=era_window, prefix_path=prefix_path
+        )
+
+    del extracted_preds, valid_masks
     return pd.DataFrame(summary_rows)
 
 
@@ -6348,20 +6243,20 @@ def simulate_live_staking_scenarios(
         era_dates=era_dates,
     )
 
-    return {
-        "title": title,
-        "conservative_floor": {"pnl": cons_pnl, "mc": cons_mc},
-        "realistic_live": {"pnl": live_pnl, "mc": live_mc},
-        "optimistic_raw_proxy": {"pnl": opt_pnl},
-        "meta": {
-            "payout_factor": float(live_payout_factor),
-            "conservative_payout_factor": float(conservative_payout_factor),
-            "bmc_haircut": float(eff_haircut),
-            "concurrent_rounds": int(weekly_concurrent_rounds),
-            "settlement_rounds": int(settlement_rounds),
-            "mmc_is_proxy": bool(mmc_is_proxy),
-        },
-    }
+    return LiveStakingScenarioBundle(
+        title=title,
+        conservative_floor={"pnl": cons_pnl, "mc": cons_mc},
+        realistic_live={"pnl": live_pnl, "mc": live_mc},
+        optimistic_raw_proxy={"pnl": opt_pnl},
+        meta=LiveStakingScenarioMeta(
+            payout_factor=float(live_payout_factor),
+            conservative_payout_factor=float(conservative_payout_factor),
+            bmc_haircut=float(eff_haircut),
+            concurrent_rounds=int(weekly_concurrent_rounds),
+            settlement_rounds=int(settlement_rounds),
+            mmc_is_proxy=bool(mmc_is_proxy),
+        ),
+    )
 
 
 def build_live_staking_scenarios_df(
@@ -7507,13 +7402,14 @@ def build_afml_diagnostics_df(
             label=str(variant_name),
             random_state=random_state,
         )
+        row_dict = dict(row)
         if "validation_fnc" in res_entry:
             fnc_val = float(res_entry["validation_fnc"])
-            row["fnc_mean"] = round(fnc_val, 4) if np.isfinite(fnc_val) else float(np.nan)
+            row_dict["fnc_mean"] = round(fnc_val, 4) if np.isfinite(fnc_val) else float(np.nan)
         if "validation_fnc_sharpe" in res_entry:
             fnc_sr = float(res_entry["validation_fnc_sharpe"])
-            row["fnc_sharpe"] = round(fnc_sr, 4) if np.isfinite(fnc_sr) else float(np.nan)
-        rows.append(row)
+            row_dict["fnc_sharpe"] = round(fnc_sr, 4) if np.isfinite(fnc_sr) else float(np.nan)
+        rows.append(row_dict)
     return pd.DataFrame(rows)
 
 
@@ -7753,3 +7649,45 @@ def plot_candidate_timing_analysis(
         gc.collect()
 
     return summary_df
+
+
+def compute_variant_mmc_and_scenarios(
+    variant_name: str,
+    *,
+    results_by_variant: Mapping[str, Mapping[str, Any]],
+    val_mmc_df: pd.DataFrame,
+    contrib_info: Mapping[str, Any],
+    era_col: str,
+    target_col: str,
+    val_era_dates: Optional[pd.Series],
+    random_state: int,
+) -> Tuple[str, Optional[pd.Series], Dict[str, Any]]:
+    """Compute per-era MMC/BMC contribution and dual-scenario live staking results for one variant."""
+    staking_is_proxy = bool(contrib_info["mmc_is_proxy"])
+    v_era_corrs = results_by_variant[variant_name]["validation_era_corrs"]
+    v_era_contrib = compute_per_era_mmc(
+        val_mmc_df,
+        results_by_variant[variant_name]["validation_preds"],
+        meta_model_path=contrib_info["meta_model_path"],
+        benchmark_path=contrib_info["benchmark_path"],
+        is_benchmark_proxy=staking_is_proxy,
+        era_col=era_col,
+        target_col=target_col,
+    )
+    v_scenarios = simulate_live_staking_scenarios(
+        v_era_corrs,
+        per_era_mmc=v_era_contrib,
+        mmc_is_proxy=staking_is_proxy,
+        total_capital=1000.0,
+        settlement_rounds=12,
+        weekly_concurrent_rounds=12,
+        conservative_payout_factor=0.5,
+        live_payout_factor=0.5,
+        bmc_proxy_haircut=0.5,
+        n_sims=500,
+        block_size=12,
+        random_state=random_state,
+        title=variant_name,
+        era_dates=val_era_dates,
+    )
+    return variant_name, v_era_contrib, v_scenarios

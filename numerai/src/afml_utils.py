@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import gc
 
+from collections.abc import Mapping as MappingABC
+from dataclasses import dataclass, fields as dataclass_fields
 from itertools import combinations
 from math import comb
 from pathlib import Path
@@ -1618,6 +1620,46 @@ def compute_clustered_mda(
 # 6. Unified AFML + Numerai Diagnostic Report Builder
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class AFMLBacktestSummary(MappingABC):
+    """Immutable, Mapping-compatible AFML backtest summary returned by `summarize_afml_backtest_diagnostics`."""
+
+    variant: str
+    n_eras: int
+    mean_corr: float
+    positive_era_pct: float
+    era_consistency_pct: float
+    numerai_sharpe: float
+    lo_adjusted_sharpe: float
+    psr: float
+    dsr: float
+    effective_n_trials_onc: float
+    sidak_alpha: float
+    min_trl_eras: float
+    min_trl_years: float
+    pbo_cscv: float
+    fnc_mean: float
+    fnc_sharpe: float
+    corr_drawdown: float
+    tuw_max_eras: int
+    tuw_max_years: float
+    hhi_pos: float
+    hhi_neg: float
+    hhi_time: float
+    strategy_fail_prob: float
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self.__dataclass_fields__:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return (f.name for f in dataclass_fields(self))
+
+    def __len__(self) -> int:
+        return len(self.__dataclass_fields__)
+
+
 def summarize_afml_backtest_diagnostics(
     era_corrs: Any,
     *,
@@ -1677,31 +1719,31 @@ def summarize_afml_backtest_diagnostics(
         else float(np.inf)
     )
 
-    return {
-        "variant": str(label),
-        "n_eras": int(len(arr)),
-        "mean_corr": round(mean_corr, 4),
-        "positive_era_pct": round(pos_era_pct, 2),
-        "era_consistency_pct": round(era_consistency_pct, 2),
-        "numerai_sharpe": round(float(lo_info["sr_raw"]), 4),
-        "lo_adjusted_sharpe": round(float(lo_info["sr_lo"]), 4),
-        "psr": round(float(dsr_info["psr"]), 4),
-        "dsr": round(float(dsr_info["dsr"]), 4),
-        "effective_n_trials_onc": round(float(dsr_info["effective_n_trials"]), 2),
-        "sidak_alpha": round(float(dsr_info["sidak_alpha"]), 4),
-        "min_trl_eras": round(min_trl_eras, 1) if np.isfinite(min_trl_eras) else float(np.inf),
-        "min_trl_years": min_trl_years,
-        "pbo_cscv": round(pbo_val, 4) if np.isfinite(pbo_val) else float(np.nan),
-        "fnc_mean": round(fnc_mean, 4) if np.isfinite(fnc_mean) else float(np.nan),
-        "fnc_sharpe": round(fnc_sharpe, 4) if np.isfinite(fnc_sharpe) else float(np.nan),
-        "corr_drawdown": round(float(dd_info["max_drawdown"]), 4),
-        "tuw_max_eras": int(dd_info["tuw_max_eras"]),
-        "tuw_max_years": round(float(dd_info["tuw_max_years"]), 2),
-        "hhi_pos": float(hhi_info["hhi_pos"]),
-        "hhi_neg": float(hhi_info["hhi_neg"]),
-        "hhi_time": float(hhi_info["hhi_time"]),
-        "strategy_fail_prob": float(risk_info["prob_strategy_failure"]),
-    }
+    return AFMLBacktestSummary(
+        variant=str(label),
+        n_eras=int(len(arr)),
+        mean_corr=round(mean_corr, 4),
+        positive_era_pct=round(pos_era_pct, 2),
+        era_consistency_pct=round(era_consistency_pct, 2),
+        numerai_sharpe=round(float(lo_info["sr_raw"]), 4),
+        lo_adjusted_sharpe=round(float(lo_info["sr_lo"]), 4),
+        psr=round(float(dsr_info["psr"]), 4),
+        dsr=round(float(dsr_info["dsr"]), 4),
+        effective_n_trials_onc=round(float(dsr_info["effective_n_trials"]), 2),
+        sidak_alpha=round(float(dsr_info["sidak_alpha"]), 4),
+        min_trl_eras=round(min_trl_eras, 1) if np.isfinite(min_trl_eras) else float(np.inf),
+        min_trl_years=min_trl_years,
+        pbo_cscv=round(pbo_val, 4) if np.isfinite(pbo_val) else float(np.nan),
+        fnc_mean=round(fnc_mean, 4) if np.isfinite(fnc_mean) else float(np.nan),
+        fnc_sharpe=round(fnc_sharpe, 4) if np.isfinite(fnc_sharpe) else float(np.nan),
+        corr_drawdown=round(float(dd_info["max_drawdown"]), 4),
+        tuw_max_eras=int(dd_info["tuw_max_eras"]),
+        tuw_max_years=round(float(dd_info["tuw_max_years"]), 2),
+        hhi_pos=float(hhi_info["hhi_pos"]),
+        hhi_neg=float(hhi_info["hhi_neg"]),
+        hhi_time=float(hhi_info["hhi_time"]),
+        strategy_fail_prob=float(risk_info["prob_strategy_failure"]),
+    )
 
 
 # ---------------------------------------------------------------------------

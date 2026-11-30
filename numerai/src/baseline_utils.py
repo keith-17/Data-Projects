@@ -1580,6 +1580,68 @@ def _build_baseline_cv_search(
     )
 
 
+def _run_baseline_cv_phase(
+    baseline_name: str,
+    pipeline: Any,
+    param_space: Any,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    train_eras: pd.Series,
+    *,
+    search_mode: str,
+    score_version: str,
+    cv_object: Any,
+    n_iter: int,
+    random_state: int,
+    verbose: int,
+    error_score: Any,
+    n_jobs: int,
+) -> Tuple[pd.DataFrame, Dict[str, Any], Dict[str, Any], str]:
+    """Run CV hyperparameter search for one baseline and return `(cv_results_df, best_params, search_summary_row, effective_ver)`."""
+    from utils import build_quick_results_df, compute_pbo_cscv, make_candidate_scorer, reset_cv_metric_log
+
+    clear_extraction_cache()
+    cv_scorer = make_candidate_scorer(score_version=score_version)
+    search = _build_baseline_cv_search(
+        pipeline,
+        param_space,
+        search_mode=search_mode,
+        cv_scorer=cv_scorer,
+        cv_object=cv_object,
+        n_iter=n_iter,
+        random_state=random_state,
+        verbose=verbose,
+        error_score=error_score,
+        n_jobs=n_jobs,
+    )
+    reset_cv_metric_log()
+    search.fit(X_train, y_train, groups=train_eras)
+    cv_results_df = build_quick_results_df(search)
+    best_params = dict(search.best_params_)
+    effective_ver = (
+        str(cv_results_df.loc[0, "score_version"])
+        if ("score_version" in cv_results_df.columns and len(cv_results_df) > 0)
+        else str(score_version)
+    )
+    trials_matrix = cv_results_df.attrs.get("trials_era_corrs_df")
+    pbo_info = compute_pbo_cscv(trials_matrix, random_state=random_state) if trials_matrix is not None else {"pbo": float(np.nan)}
+    search_summary_row = {
+        "baseline": baseline_name,
+        "search_mode": search_mode,
+        "score_version": effective_ver,
+        "best_cv_score": float(search.best_score_),
+        "best_cv_corr": float(cv_results_df.loc[0, "mean_numerai_corr"])
+        if ("mean_numerai_corr" in cv_results_df.columns and len(cv_results_df) > 0)
+        else float(search.best_score_),
+        "best_cv_score_pct": round(float(search.best_score_) * 100.0, 2),
+        "pbo_cscv": round(float(pbo_info["pbo"]), 4) if np.isfinite(pbo_info["pbo"]) else float(np.nan),
+        "best_params": best_params,
+    }
+    del search
+    clear_extraction_cache()
+    return cv_results_df, best_params, search_summary_row, effective_ver
+
+
 def run_baseline(
     baseline_name: str,
     pipeline: Any,
@@ -1609,22 +1671,14 @@ def run_baseline(
     extraction_cache_config: Optional[Dict[str, Any]] = None,
     memory_guard_config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, Dict[str, Dict[str, Any]], pd.DataFrame, Dict[str, Any], Any]:
-    """Execute one baseline's static default holdout, CV search, and optional tuned walk-forward holdout in a picklable worker.
-
-    Configures error binning and resets/collects the process-local `_CV_FOLD_METRIC_LOG` inside the worker so
-    parallel execution under `joblib` (`loky`) preserves all extended CV metrics without loss.
-    """
+    """Execute one baseline's static default holdout, CV search, and optional tuned walk-forward holdout in a picklable worker."""
     from utils import (
-        build_quick_results_df,
         compute_deflated_sharpe_ratio,
-        compute_pbo_cscv,
         configure_error_binning,
         configure_memory_guard,
         evaluate_numerai_predictions,
-        make_candidate_scorer,
         prepare_tuned_pipeline,
         purge_train_before_validation,
-        reset_cv_metric_log,
         simulate_stake_pnl,
         walk_forward_predict,
     )
@@ -1636,17 +1690,13 @@ def run_baseline(
     if memory_guard_config is not None:
         configure_memory_guard(**memory_guard_config)
 
-    val_era_dates: Optional[pd.Series] = None
-    if isinstance(X_validation, pd.DataFrame) and "date" in X_validation.columns and "era" in X_validation.columns:
-        val_era_dates = X_validation.groupby("era", sort=True)["date"].first()
-
-    # AFML Ch. 7.4.1: Purge trailing training eras whose target horizon overlaps the start of validation for static fits
+    val_era_dates = (
+        X_validation.groupby("era", sort=True)["date"].first()
+        if isinstance(X_validation, pd.DataFrame) and "date" in X_validation.columns and "era" in X_validation.columns
+        else None
+    )
     X_train_static, y_train_static, train_eras_static, purge_info = purge_train_before_validation(
-        X_train,
-        y_train,
-        train_eras,
-        validation_eras,
-        target_horizon_eras=target_horizon_eras,
+        X_train, y_train, train_eras, validation_eras, target_horizon_eras=target_horizon_eras
     )
     if purge_info["n_eras_purged"] > 0:
         print(
@@ -1658,106 +1708,45 @@ def run_baseline(
     results_entries: Dict[str, Dict[str, Any]] = {}
     default_model = clone(pipeline).fit(X_train_static, y_train_static)
     default_params = default_model.named_steps["estimator"].get_params()
-
     train_preds = default_model.predict(X_train_static)
     val_preds = default_model.predict(X_validation)
-
     train_eval = evaluate_numerai_predictions(
-        y_train_static,
-        train_preds,
-        eras=train_eras_static,
-        features_df=X_train_static,
-        feature_columns=feature_columns,
-        label=f"{baseline_name} — Final Training Scores",
-        verbose=True,
+        y_train_static, train_preds, eras=train_eras_static, features_df=X_train_static,
+        feature_columns=feature_columns, label=f"{baseline_name} — Final Training Scores", verbose=True,
     )
     val_eval = evaluate_numerai_predictions(
-        y_validation,
-        val_preds,
-        eras=validation_eras,
-        features_df=X_validation,
-        feature_columns=feature_columns,
-        label=f"{baseline_name} — Final Validation Scores",
-        verbose=True,
+        y_validation, val_preds, eras=validation_eras, features_df=X_validation,
+        feature_columns=feature_columns, label=f"{baseline_name} — Final Validation Scores", verbose=True,
     )
     del default_model, train_preds
 
     if eval_mode in ("static", "both"):
         default_variant_name = f"{baseline_name} [Default]"
-        val_pnl = simulate_stake_pnl(val_eval["numerai_era_corrs"], era_dates=val_era_dates)
-        val_dsr_info = compute_deflated_sharpe_ratio(val_eval["numerai_era_corrs"], [val_eval["numerai_sharpe"]])
         results_entries[default_variant_name] = _build_baseline_result_entry(
-            variant_name=default_variant_name,
-            train_eval=train_eval,
-            val_eval=val_eval,
-            val_preds=val_preds,
-            val_pnl=val_pnl,
-            val_dsr_info=val_dsr_info,
-            score_version=str(score_version),
-            estimator_params=default_params,
+            variant_name=default_variant_name, train_eval=train_eval, val_eval=val_eval, val_preds=val_preds,
+            val_pnl=simulate_stake_pnl(val_eval["numerai_era_corrs"], era_dates=val_era_dates),
+            val_dsr_info=compute_deflated_sharpe_ratio(val_eval["numerai_era_corrs"], [val_eval["numerai_sharpe"]]),
+            score_version=str(score_version), estimator_params=default_params,
         )
 
-    clear_extraction_cache()
-    cv_scorer = make_candidate_scorer(score_version=score_version)
-    search = _build_baseline_cv_search(
-        pipeline,
-        param_space,
-        search_mode=search_mode,
-        cv_scorer=cv_scorer,
-        cv_object=cv_object,
-        n_iter=n_iter,
-        random_state=random_state,
-        verbose=verbose,
-        error_score=error_score,
-        n_jobs=n_jobs,
+    cv_results_df, best_params, search_summary_row, effective_ver = _run_baseline_cv_phase(
+        baseline_name, pipeline, param_space, X_train, y_train, train_eras,
+        search_mode=search_mode, score_version=score_version, cv_object=cv_object,
+        n_iter=n_iter, random_state=random_state, verbose=verbose, error_score=error_score, n_jobs=n_jobs,
     )
-
-    reset_cv_metric_log()
-    search.fit(X_train, y_train, groups=train_eras)
-    cv_results_df = build_quick_results_df(search)
-    best_params = dict(search.best_params_)
-    effective_ver = (
-        str(cv_results_df.loc[0, "score_version"])
-        if ("score_version" in cv_results_df.columns and len(cv_results_df) > 0)
-        else str(score_version)
-    )
-    search_summary_row = {
-        "baseline": baseline_name,
-        "search_mode": search_mode,
-        "score_version": effective_ver,
-        "best_cv_score": float(search.best_score_),
-        "best_cv_corr": float(cv_results_df.loc[0, "mean_numerai_corr"])
-        if ("mean_numerai_corr" in cv_results_df.columns and len(cv_results_df) > 0)
-        else float(search.best_score_),
-        "best_cv_score_pct": round(float(search.best_score_) * 100.0, 2),
-        "best_params": best_params,
-    }
-    del search
-    clear_extraction_cache()
 
     tuned_pipeline = prepare_tuned_pipeline(pipeline, best_params)
     tuned_model = clone(tuned_pipeline).fit(X_train_static, y_train_static)
     tuned_params = tuned_model.named_steps["estimator"].get_params()
     tuned_train_preds = tuned_model.predict(X_train_static)
     tuned_val_preds = tuned_model.predict(X_validation)
-
     tuned_train_eval = evaluate_numerai_predictions(
-        y_train_static,
-        tuned_train_preds,
-        eras=train_eras_static,
-        features_df=X_train_static,
-        feature_columns=feature_columns,
-        label=f"{baseline_name} [Tuned] — Final Training Scores",
-        verbose=True,
+        y_train_static, tuned_train_preds, eras=train_eras_static, features_df=X_train_static,
+        feature_columns=feature_columns, label=f"{baseline_name} [Tuned] — Final Training Scores", verbose=True,
     )
     tuned_val_eval = evaluate_numerai_predictions(
-        y_validation,
-        tuned_val_preds,
-        eras=validation_eras,
-        features_df=X_validation,
-        feature_columns=feature_columns,
-        label=f"{baseline_name} [Tuned] — Final Validation Scores",
-        verbose=True,
+        y_validation, tuned_val_preds, eras=validation_eras, features_df=X_validation,
+        feature_columns=feature_columns, label=f"{baseline_name} [Tuned] — Final Validation Scores", verbose=True,
     )
 
     trial_srs = (
@@ -1766,72 +1755,33 @@ def run_baseline(
         else np.array([tuned_val_eval["numerai_sharpe"]], dtype=np.float64)
     )
     trials_matrix = cv_results_df.attrs.get("trials_era_corrs_df")
-    pbo_info = compute_pbo_cscv(trials_matrix, random_state=random_state) if trials_matrix is not None else {"pbo": float(np.nan)}
-    search_summary_row["pbo_cscv"] = round(float(pbo_info["pbo"]), 4) if np.isfinite(pbo_info["pbo"]) else float(np.nan)
 
     if eval_mode in ("static", "both"):
-        tuned_val_pnl = simulate_stake_pnl(tuned_val_eval["numerai_era_corrs"], era_dates=val_era_dates)
-        tuned_dsr_info = compute_deflated_sharpe_ratio(
-            tuned_val_eval["numerai_era_corrs"],
-            trial_srs,
-            trials_matrix=trials_matrix,
-            random_state=random_state,
-        )
         tuned_variant_name = f"{baseline_name} [Tuned]"
         results_entries[tuned_variant_name] = _build_baseline_result_entry(
-            variant_name=tuned_variant_name,
-            train_eval=tuned_train_eval,
-            val_eval=tuned_val_eval,
-            val_preds=tuned_val_preds,
-            val_pnl=tuned_val_pnl,
-            val_dsr_info=tuned_dsr_info,
-            score_version=effective_ver,
-            estimator_params=tuned_params,
+            variant_name=tuned_variant_name, train_eval=tuned_train_eval, val_eval=tuned_val_eval, val_preds=tuned_val_preds,
+            val_pnl=simulate_stake_pnl(tuned_val_eval["numerai_era_corrs"], era_dates=val_era_dates),
+            val_dsr_info=compute_deflated_sharpe_ratio(tuned_val_eval["numerai_era_corrs"], trial_srs, trials_matrix=trials_matrix, random_state=random_state),
+            score_version=effective_ver, estimator_params=tuned_params,
         )
 
     if eval_mode in ("walk_forward", "both"):
         tuned_wf_preds = walk_forward_predict(
-            tuned_pipeline,
-            X_train,
-            y_train,
-            train_eras,
-            X_validation,
-            y_validation,
-            validation_eras,
-            step_eras=walk_forward_step_eras,
-            window_mode=walk_forward_window,
-            target_horizon_eras=target_horizon_eras,
-            era_stride=era_stride,
+            tuned_pipeline, X_train, y_train, train_eras, X_validation, y_validation, validation_eras,
+            step_eras=walk_forward_step_eras, window_mode=walk_forward_window, target_horizon_eras=target_horizon_eras, era_stride=era_stride,
         )
         tuned_wf_eval = evaluate_numerai_predictions(
-            y_validation,
-            tuned_wf_preds,
-            eras=validation_eras,
-            features_df=X_validation,
-            feature_columns=feature_columns,
-            label=f"{baseline_name} [Tuned] — Walk-Forward Validation Scores",
-            verbose=True,
-        )
-        tuned_wf_pnl = simulate_stake_pnl(tuned_wf_eval["numerai_era_corrs"], era_dates=val_era_dates)
-        tuned_wf_dsr_info = compute_deflated_sharpe_ratio(
-            tuned_wf_eval["numerai_era_corrs"],
-            trial_srs,
-            trials_matrix=trials_matrix,
-            random_state=random_state,
+            y_validation, tuned_wf_preds, eras=validation_eras, features_df=X_validation,
+            feature_columns=feature_columns, label=f"{baseline_name} [Tuned] — Walk-Forward Validation Scores", verbose=True,
         )
         tuned_wf_variant_name = f"{baseline_name} [Tuned Walk-Forward]"
         results_entries[tuned_wf_variant_name] = _build_baseline_result_entry(
-            variant_name=tuned_wf_variant_name,
-            train_eval=tuned_train_eval,
-            val_eval=tuned_wf_eval,
-            val_preds=tuned_wf_preds,
-            val_pnl=tuned_wf_pnl,
-            val_dsr_info=tuned_wf_dsr_info,
-            score_version=effective_ver,
-            estimator_params=tuned_params,
+            variant_name=tuned_wf_variant_name, train_eval=tuned_train_eval, val_eval=tuned_wf_eval, val_preds=tuned_wf_preds,
+            val_pnl=simulate_stake_pnl(tuned_wf_eval["numerai_era_corrs"], era_dates=val_era_dates),
+            val_dsr_info=compute_deflated_sharpe_ratio(tuned_wf_eval["numerai_era_corrs"], trial_srs, trials_matrix=trials_matrix, random_state=random_state),
+            score_version=effective_ver, estimator_params=tuned_params,
         )
 
-    # Strip any retained training buffers from `tuned_model` and clear extraction cache before returning
     tuned_est = tuned_model.named_steps["estimator"] if hasattr(tuned_model, "named_steps") else tuned_model
     for _buf_attr in ("_wf_train_X_", "_wf_train_y_", "_wf_train_eras_"):
         if hasattr(tuned_est, _buf_attr):
@@ -2119,3 +2069,42 @@ def display_top_cv_candidates(cv_analysis_artifacts: Mapping[str, Any]) -> None:
         csv_path = saved_csv_paths.get(baseline_name)
         if csv_path is not None:
             print("Saved CV results CSV:", csv_path)
+
+
+def eval_baseline_record_pair(
+    rec: Dict[str, Any],
+    *,
+    X_validation: pd.DataFrame,
+    y_validation: pd.Series,
+    validation_eras: pd.Series,
+    persist_cols: Sequence[str],
+    feature_columns: Sequence[str],
+) -> Tuple[Dict[str, Any], np.ndarray, Dict[str, Any], np.ndarray, Dict[str, Any]]:
+    """Evaluate a baseline record's default and tuned models on the validation split."""
+    from utils import evaluate_numerai_predictions
+
+    b_name = rec["name"]
+    meta_only = bool(rec["meta_only"])
+    x_val_in = X_validation[list(persist_cols)] if meta_only else X_validation
+    f_cols_in: List[str] = [] if meta_only else list(feature_columns)
+    def_preds = rec["default_model"].predict(x_val_in)
+    def_eval = evaluate_numerai_predictions(
+        y_validation,
+        def_preds,
+        eras=validation_eras,
+        features_df=x_val_in,
+        feature_columns=f_cols_in,
+        label=f"{b_name} — Final Validation Scores",
+        verbose=True,
+    )
+    tun_preds = rec["tuned_model"].predict(x_val_in)
+    tun_eval = evaluate_numerai_predictions(
+        y_validation,
+        tun_preds,
+        eras=validation_eras,
+        features_df=x_val_in,
+        feature_columns=f_cols_in,
+        label=f"{b_name} [Tuned] — Final Validation Scores",
+        verbose=True,
+    )
+    return rec, def_preds, def_eval, tun_preds, tun_eval

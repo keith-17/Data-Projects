@@ -2318,3 +2318,15 @@ def discover_and_fetch_v6_meta_or_benchmark(
         "downloaded_files": downloaded_files,
         "reason": reason,
     }
+
+
+def load_unity_validation_subset(
+    eras_to_load: Sequence[int],
+    **loader_kwargs: Any,
+) -> pd.DataFrame:
+    """Load only the requested validation era subset via `load_unity_numerai_data_cached`."""
+    kwargs = dict(loader_kwargs)
+    kwargs["split"] = "validation"
+    kwargs["val_era_subset"] = eras_to_load
+    _, val_chunk_df, _, _ = load_unity_numerai_data_cached(**kwargs)
+    return val_chunk_df
