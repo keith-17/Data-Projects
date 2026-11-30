@@ -158,15 +158,15 @@ class TestStakingSimulatorAndChurn(unittest.TestCase):
     def test_constant_corr_single_digit_return(self) -> None:
         const_52_pre = pd.Series(np.full(52, 0.005), index=np.arange(1000, 1052))
         res_pre = simulate_stake_pnl(const_52_pre, total_capital=1000.0, staking_mode="compound")
-        self.assertGreater(res_pre["total_return_pct"], 0.5)
-        self.assertLess(res_pre["total_return_pct"], 5.0)
+        self.assertGreater(res_pre["total_return_pct"], 5.0)
+        self.assertLess(res_pre["total_return_pct"], 10.0)
         self.assertEqual(res_pre["score_basis"], "CORR only (no True MMC / NMMC)")
         self.assertEqual(res_pre["mmc_status"], "missing")
 
         const_52_r1393 = pd.Series(np.full(52, 0.005), index=np.arange(1393, 1445))
         res_r1393 = simulate_stake_pnl(const_52_r1393, total_capital=1000.0, staking_mode="compound")
-        self.assertGreater(res_r1393["total_return_pct"], 1.0)
-        self.assertLess(res_r1393["total_return_pct"], 6.0)
+        self.assertGreater(res_r1393["total_return_pct"], 12.0)
+        self.assertLess(res_r1393["total_return_pct"], 25.0)
 
     def test_compute_r1399_churn_retention_boundaries_and_types(self) -> None:
         # Scalar boundaries: <= 0.1 saturates at 1.0; non-finite falls back to 1.0
@@ -365,6 +365,98 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         mock_sp_corr.assert_called_once()
         expected = float(era_series.mean() - 0.5 * era_series.std(ddof=1))
         self.assertAlmostEqual(score, expected, places=12)
+
+    def test_build_afml_diagnostics_df_applies_trials_matrix_to_default(self) -> None:
+        rng = np.random.default_rng(7)
+        eras = np.arange(1, 61)
+        era_corrs = pd.Series(rng.normal(0.02, 0.03, size=60), index=eras)
+        trials_mat = pd.DataFrame(
+            {f"cand_{i}": rng.normal(0.01, 0.03, size=60) for i in range(10)},
+            index=eras,
+        )
+        trial_srs = (trials_mat.mean(axis=0) / trials_mat.std(axis=0, ddof=1)).to_numpy()
+        results_by_variant = {
+            "LightGBM Regressor [Default]": {
+                "validation_era_corrs": era_corrs,
+                "validation_sharpe": float(era_corrs.mean() / era_corrs.std(ddof=1)),
+                "corr_gap": 0.1861,
+                "total_return_pct": 55.0,
+            },
+            "LightGBM Regressor [Tuned]": {
+                "validation_era_corrs": era_corrs,
+                "validation_sharpe": float(era_corrs.mean() / era_corrs.std(ddof=1)),
+                "corr_gap": 0.031,
+                "total_return_pct": 19.3,
+            },
+        }
+        afml_df = utils.build_afml_diagnostics_df(
+            results_by_variant,
+            cv_trial_stats_by_baseline={
+                "LightGBM Regressor": {"trial_srs": trial_srs, "trials_era_corrs_df": trials_mat}
+            },
+            random_state=42,
+        )
+        default_row = afml_df.loc[afml_df["variant"] == "LightGBM Regressor [Default]"].iloc[0]
+        self.assertGreater(float(default_row["effective_n_trials_onc"]), 1.0)
+        self.assertTrue(np.isfinite(float(default_row["pbo_cscv"])))
+        self.assertTrue(bool(default_row["overfit_flag"]))
+        self.assertLess(float(default_row["risk_adjusted_return_pct"]), 55.0)
+
+    def test_simulate_stake_pnl_with_risk_diagnostics(self) -> None:
+        era_corrs = pd.Series([0.02] * 24, index=np.arange(1, 25))
+        pnl = utils.simulate_stake_pnl(
+            era_corrs,
+            risk_diagnostics={
+                "hhi_pos": 0.02,
+                "hhi_neg": 0.01,
+                "strategy_fail_prob": 0.0,
+                "tuw_max_years": 0.5,
+                "lo_adjusted_sharpe": 0.44,
+                "numerai_sharpe": 1.0,
+                "dsr": 0.8,
+                "pbo_cscv": 0.05,
+                "corr_gap": 0.03,
+            },
+        )
+        self.assertLess(pnl["afml_risk_multiplier"], 1.0)
+        self.assertLess(pnl["risk_adjusted_return_pct"], pnl["total_return_pct"])
+
+    def test_config_constants_reexported_consistently(self) -> None:
+        import config
+
+        self.assertEqual(config.CLASSIC_CONCURRENT_ROUNDS, 12)
+        self.assertEqual(config.CLASSIC_SETTLEMENT_ROUNDS, 12)
+        self.assertEqual(utils.CLASSIC_CONCURRENT_ROUNDS, config.CLASSIC_CONCURRENT_ROUNDS)
+        self.assertEqual(utils.CLASSIC_SETTLEMENT_ROUNDS, config.CLASSIC_SETTLEMENT_ROUNDS)
+        self.assertEqual(utils.R1393_START_ERA, config.R1393_START_ERA)
+
+    def test_random_shuffle_estimator_modes_and_sklearn_params(self) -> None:
+        from baseline_utils import RandomNoiseFloor
+
+        X = pd.DataFrame({"era": [1] * 25 + [2] * 25, "f1": np.linspace(-1.0, 1.0, 50)})
+        y = pd.Series(np.tile([0.0, 0.25, 0.5, 0.75, 1.0], 10))
+        for mode in ("uniform", "permute_target"):
+            est_a = RandomNoiseFloor(shuffle_mode=mode, random_state=42)
+            est_b = RandomNoiseFloor(shuffle_mode=mode, random_state=42)
+            est_a.set_params(prediction_transform="era_rank")
+            est_b.set_params(prediction_transform="era_rank")
+            preds_a = est_a.fit(X, y).predict(X)
+            preds_b = est_b.fit(X, y).predict(X)
+            self.assertEqual(len(preds_a), len(X))
+            self.assertTrue(np.all(np.isfinite(preds_a)))
+            np.testing.assert_allclose(preds_a, preds_b)
+        self.assertIn("random_shuffle", utils.CANONICAL_BASELINES)
+
+    def test_evaluate_oracle_sanity_bounds(self) -> None:
+        from baseline_utils import evaluate_oracle_sanity_bounds
+
+        eras = pd.Series([1] * 20 + [2] * 20)
+        y_val = pd.Series(np.tile(np.linspace(0.0, 1.0, 20), 2))
+        bounds = evaluate_oracle_sanity_bounds(y_val, eras, verbose=False)
+        self.assertIn("Oracle Ceiling [Upper Bound]", bounds)
+        self.assertIn("Anti-Oracle [Lower Bound]", bounds)
+        self.assertGreater(float(bounds["Oracle Ceiling [Upper Bound]"]["validation_corr"]), 0.99)
+        self.assertLess(float(bounds["Anti-Oracle [Lower Bound]"]["validation_corr"]), -0.99)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ Implements:
 from __future__ import annotations
 
 import gc
+import warnings
 
 from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass, fields as dataclass_fields
@@ -172,6 +173,7 @@ class PurgedEraKFold:
         purge_eras: int = 12,
         embargo_eras: int = 0,
         embargo_pct: float = 0.01,
+        allow_unpurged_fallback: bool = True,
     ):
         if int(n_splits) < 2:
             raise ValueError(f"n_splits must be >= 2, got {n_splits!r}.")
@@ -179,6 +181,7 @@ class PurgedEraKFold:
         self.purge_eras = max(0, int(purge_eras))
         self.embargo_eras = max(0, int(embargo_eras))
         self.embargo_pct = max(0.0, float(embargo_pct))
+        self.allow_unpurged_fallback = bool(allow_unpurged_fallback)
 
     def get_n_splits(self, X: Any = None, y: Any = None, groups: Any = None) -> int:
         return self.n_splits
@@ -225,9 +228,31 @@ class PurgedEraKFold:
             train_mask = (~test_mask) & (before_ok | after_ok)
 
             if not np.any(train_mask):
+                if not self.allow_unpurged_fallback:
+                    raise ValueError(
+                        f"PurgedEraKFold [{t_min}..{t_max}]: purge/embargo ({self.purge_eras}/{eff_embargo_span}) "
+                        "left no training eras and allow_unpurged_fallback=False."
+                    )
                 # Fallback if purge/embargo exceeds tiny synthetic panel: relax embargo first
+                warnings.warn(
+                    f"PurgedEraKFold [{t_min}..{t_max}]: purge/embargo ({self.purge_eras}/{eff_embargo_span}) "
+                    "left no training eras; relaxing embargo.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 train_mask = (~test_mask) & ((era_arr <= (t_min - self.purge_eras)) | (era_arr > t_max))
             if not np.any(train_mask):
+                if not self.allow_unpurged_fallback:
+                    raise ValueError(
+                        f"PurgedEraKFold [{t_min}..{t_max}]: purge ({self.purge_eras}) consumed all training eras "
+                        "and allow_unpurged_fallback=False."
+                    )
+                warnings.warn(
+                    f"PurgedEraKFold [{t_min}..{t_max}]: purge ({self.purge_eras}) consumed all training eras; "
+                    "falling back to unpurged ~test_mask.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 train_mask = ~test_mask
 
             yield row_indices[train_mask], row_indices[test_mask]
@@ -248,6 +273,7 @@ class CombinatorialPurgedEraCV:
         purge_eras: int = 12,
         embargo_eras: int = 0,
         embargo_pct: float = 0.01,
+        allow_unpurged_fallback: bool = True,
     ):
         n_g = int(n_groups)
         n_t = int(n_test_groups)
@@ -260,6 +286,7 @@ class CombinatorialPurgedEraCV:
         self.purge_eras = max(0, int(purge_eras))
         self.embargo_eras = max(0, int(embargo_eras))
         self.embargo_pct = max(0.0, float(embargo_pct))
+        self.allow_unpurged_fallback = bool(allow_unpurged_fallback)
 
     @property
     def n_splits(self) -> int:
@@ -324,6 +351,17 @@ class CombinatorialPurgedEraCV:
 
             train_mask = ~excluded_train
             if not np.any(train_mask):
+                if not self.allow_unpurged_fallback:
+                    raise ValueError(
+                        f"CombinatorialPurgedEraCV: purge/embargo ({self.purge_eras}/{after_gap}) "
+                        "consumed all training eras and allow_unpurged_fallback=False."
+                    )
+                warnings.warn(
+                    f"CombinatorialPurgedEraCV: purge/embargo ({self.purge_eras}/{after_gap}) "
+                    "consumed all training eras; falling back to unpurged ~test_mask.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 train_mask = ~test_mask
             yield row_indices[train_mask], row_indices[test_mask]
 
@@ -398,11 +436,14 @@ def build_era_cv_splits(
     embargo_pct: float = 0.01,
     cpcv_n_groups: int = 6,
     cpcv_n_test_groups: int = 2,
+    window_mode: str = "expanding",
+    sliding_eras: Optional[int] = None,
+    allow_unpurged_fallback: bool = True,
 ) -> List[Tuple[np.ndarray, np.ndarray]]:
     """Build strictly era-purged CV splits `(train_idx, test_idx)` for GridSearchCV / BayesSearchCV.
 
     Supports:
-      - `'timeseries'`: Expanding chronological era splits with strict era-number horizon purging
+      - `'timeseries'`: Expanding or sliding chronological era splits with strict era-number horizon purging
         (`train_era <= test_start_era - target_horizon_eras`, immune to irregular downsampling).
         When `n_splits == 1`, creates one chronological holdout split at `cv_split`.
       - `'purged_kfold'`: AFML Ch. 7 Purged & Embargoed K-Fold across contiguous era blocks.
@@ -414,6 +455,11 @@ def build_era_cv_splits(
     clean_strat = str(cv_strategy or "purged_kfold").strip().lower()
     horizon = max(0, int(target_horizon_eras))
     eff_embargo = max(0, int(embargo_eras)) if embargo_eras is not None else 0
+    clean_window = str(window_mode or "expanding").strip().lower()
+    if clean_window not in ("expanding", "sliding"):
+        raise ValueError(f"Unsupported window_mode {window_mode!r}; expected 'expanding' or 'sliding'.")
+    total_era_span = max(1, int(unique_eras[-1] - unique_eras[0])) if n_unique >= 2 else 1
+    eff_sliding_span = max(1, int(sliding_eras)) if sliding_eras is not None else max(1, total_era_span // 2)
 
     if n_unique < 2:
         raise ValueError(f"Need at least 2 unique eras for CV splitting, got {n_unique}.")
@@ -427,7 +473,20 @@ def build_era_cv_splits(
             test_eras = unique_eras[cutoff_pos:]
             t_min = int(test_eras[0])
             train_mask = era_arr <= (t_min - horizon)
+            if clean_window == "sliding":
+                train_mask = train_mask & (era_arr >= (t_min - horizon - eff_sliding_span))
             if not np.any(train_mask):
+                if not allow_unpurged_fallback:
+                    raise ValueError(
+                        f"build_era_cv_splits(timeseries, k=1): horizon ({horizon}) consumed all training eras "
+                        "and allow_unpurged_fallback=False."
+                    )
+                warnings.warn(
+                    f"build_era_cv_splits(timeseries, k=1): horizon ({horizon}) consumed all training eras; "
+                    "falling back to era_arr < t_min.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 train_mask = era_arr < t_min
             test_mask = era_arr >= t_min
             return [(row_indices[train_mask], row_indices[test_mask])]
@@ -444,7 +503,20 @@ def build_era_cv_splits(
             t_max = int(test_eras[-1])
             test_mask = (era_arr >= t_min) & (era_arr <= t_max)
             train_mask = era_arr <= (t_min - horizon)
+            if clean_window == "sliding":
+                train_mask = train_mask & (era_arr >= (t_min - horizon - eff_sliding_span))
             if not np.any(train_mask):
+                if not allow_unpurged_fallback:
+                    raise ValueError(
+                        f"build_era_cv_splits(timeseries): horizon ({horizon}) consumed all training eras "
+                        "and allow_unpurged_fallback=False."
+                    )
+                warnings.warn(
+                    f"build_era_cv_splits(timeseries, k=1): horizon ({horizon}) consumed all training eras; "
+                    "falling back to era_arr < t_min.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 train_mask = era_arr < t_min
             if np.any(train_mask) and np.any(test_mask):
                 splits.append((row_indices[train_mask], row_indices[test_mask]))
@@ -459,6 +531,7 @@ def build_era_cv_splits(
             purge_eras=horizon,
             embargo_eras=eff_embargo,
             embargo_pct=float(embargo_pct),
+            allow_unpurged_fallback=bool(allow_unpurged_fallback),
         )
         return list(splitter.split(row_indices, groups=era_arr))
 
@@ -471,6 +544,7 @@ def build_era_cv_splits(
             purge_eras=horizon,
             embargo_eras=eff_embargo,
             embargo_pct=float(embargo_pct),
+            allow_unpurged_fallback=bool(allow_unpurged_fallback),
         )
         return list(splitter.split(row_indices, groups=era_arr))
 

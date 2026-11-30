@@ -102,6 +102,53 @@ except ImportError:
     SkCategorical = None
     SKOPT_AVAILABLE = False
 
+try:
+    from config import (
+        CLASSIC_CONCURRENT_ROUNDS,
+        CLASSIC_SETTLEMENT_ROUNDS,
+        CORR_SANITY_HIGH_THRESHOLD,
+        CORR_SANITY_LOW_THRESHOLD,
+        DEFAULT_PAYOUT_FACTOR,
+        DEFAULT_START_CAPITAL_GBP,
+        LIVE_PAYOUT_FACTOR,
+        PRE_1393_CLIP_MAX,
+        PRE_1393_CLIP_MIN,
+        PRE_1393_CORR_WEIGHT,
+        PRE_1393_MMC_WEIGHT,
+        R1393_CLIP_MAX,
+        R1393_CLIP_MIN,
+        R1393_CORR_WEIGHT,
+        R1393_MMC_WEIGHT,
+        R1393_START_DATE,
+        R1393_START_ERA,
+        R1399_START_DATE,
+        R1399_START_ERA,
+        SHARPE_OFFICIAL_CEILING,
+    )
+except ImportError:
+    from .config import (
+        CLASSIC_CONCURRENT_ROUNDS,
+        CLASSIC_SETTLEMENT_ROUNDS,
+        CORR_SANITY_HIGH_THRESHOLD,
+        CORR_SANITY_LOW_THRESHOLD,
+        DEFAULT_PAYOUT_FACTOR,
+        DEFAULT_START_CAPITAL_GBP,
+        LIVE_PAYOUT_FACTOR,
+        PRE_1393_CLIP_MAX,
+        PRE_1393_CLIP_MIN,
+        PRE_1393_CORR_WEIGHT,
+        PRE_1393_MMC_WEIGHT,
+        R1393_CLIP_MAX,
+        R1393_CLIP_MIN,
+        R1393_CORR_WEIGHT,
+        R1393_MMC_WEIGHT,
+        R1393_START_DATE,
+        R1393_START_ERA,
+        R1399_START_DATE,
+        R1399_START_ERA,
+        SHARPE_OFFICIAL_CEILING,
+    )
+
 FORBIDDEN_FEATURE_COLS = frozenset({
     "era",
     "date",
@@ -112,10 +159,6 @@ FORBIDDEN_FEATURE_COLS = frozenset({
     "year_horizon",
     "target",
 })
-
-CORR_SANITY_LOW_THRESHOLD = 0.005
-CORR_SANITY_HIGH_THRESHOLD = 0.040
-SHARPE_OFFICIAL_CEILING = 2.50
 
 _MEMORY_GUARD_CONFIG: Dict[str, Any] = {
     "enabled": True,
@@ -2378,34 +2421,52 @@ def infer_target_horizon_eras(target_col: str) -> int:
 VALID_DOWNSAMPLE_MODES = (None, "recent", "earliest", "uniform")
 VALID_VAL_DOWNSAMPLE_MODES = VALID_DOWNSAMPLE_MODES + ("same",)
 VALID_SCORE_VERSIONS = ("v0_default", "v1_skepta", "v2_skepta_mmc")
-CANONICAL_BASELINES: Tuple[str, ...] = ("bin_snapping", "lag_reversal", "persistence")
+CANONICAL_BASELINES: Tuple[str, ...] = (
+    "best_bin_lookup",
+    "autocorr_flip",
+    "local_ticker_target",
+    "global_ticker_target",
+    "single_best_feature",
+    "ridge",
+    "random_noise_floor",
+)
 BASELINE_DISPLAY_NAMES: Dict[str, str] = {
-    "bin_snapping": "Bin-Snapping",
-    "lag_reversal": "Lag-Reversal",
-    "persistence": "Persistence",
+    "best_bin_lookup": "BestBinLookup",
+    "autocorr_flip": "AutoCorrFlip",
+    "local_ticker_target": "LocalTickerTarget",
+    "global_ticker_target": "GlobalTickerTarget",
+    "single_best_feature": "SingleBestFeature",
+    "ridge": "RidgeBaseline",
+    "random_noise_floor": "RandomNoiseFloor",
 }
 _BASELINE_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "bin_snapping": ("bin_snapping",),
-    "bin-snapping": ("bin_snapping",),
-    "binsnapping": ("bin_snapping",),
-    "baseline_a": ("bin_snapping",),
-    "lag_reversal": ("lag_reversal",),
-    "lag-reversal": ("lag_reversal",),
-    "lagreversal": ("lag_reversal",),
-    "baseline_e": ("lag_reversal",),
-    "persistence": ("persistence",),
-    "baseline_p": ("persistence",),
+    "best_bin_lookup": ("best_bin_lookup",),
+    "best-bin-lookup": ("best_bin_lookup",),
+    "bestbinlookup": ("best_bin_lookup",),
+    "autocorr_flip": ("autocorr_flip",),
+    "autocorr-flip": ("autocorr_flip",),
+    "autocorrflip": ("autocorr_flip",),
+    "local_ticker_target": ("local_ticker_target",),
+    "local-ticker-target": ("local_ticker_target",),
+    "localtickertarget": ("local_ticker_target",),
+    "global_ticker_target": ("global_ticker_target",),
+    "global-ticker-target": ("global_ticker_target",),
+    "globaltickertarget": ("global_ticker_target",),
+    "single_best_feature": ("single_best_feature",),
+    "single-best-feature": ("single_best_feature",),
+    "singlebestfeature": ("single_best_feature",),
+    "ridge": ("ridge",),
+    "ridge_baseline": ("ridge",),
+    "ridgebaseline": ("ridge",),
+    "random_noise_floor": ("random_noise_floor",),
+    "random-noise-floor": ("random_noise_floor",),
+    "randomnoisefloor": ("random_noise_floor",),
     "all": CANONICAL_BASELINES,
 }
 
 
 def normalize_baseline_mode(baseline_mode: Any) -> Optional[Tuple[str, ...]]:
-    """Normalize `baseline_mode` into a deduplicated tuple of canonical names (`'bin_snapping'`, `'lag_reversal'`, `'persistence'`).
-
-    Accepts a single name (`'bin_snapping'`, `'lag_reversal'`, `'persistence'`, `'all'`), a comma/pipe-separated
-    string (`'bin_snapping, lag_reversal'`), a list/tuple/set of names (`['bin_snapping', 'persistence']`), or
-    legacy aliases (`'baseline_a'`, `'baseline_e'`, `'baseline_p'`, `'both'`).
-    """
+    """Normalize `baseline_mode` into a deduplicated tuple of canonical names."""
     if baseline_mode is None:
         return None
     if isinstance(baseline_mode, str):
@@ -2418,18 +2479,17 @@ def normalize_baseline_mode(baseline_mode: Any) -> Optional[Tuple[str, ...]]:
                     raw_tokens.append(tok.strip().lower())
     else:
         raise ValueError(
-            "baseline_mode must be a baseline name, comma-separated string, or list/tuple of "
-            "['bin_snapping', 'lag_reversal', 'persistence'] (or 'all')."
+            f"baseline_mode must be a baseline name, comma-separated string, or list/tuple of {list(CANONICAL_BASELINES)} (or 'all')."
         )
     if not raw_tokens:
         raise ValueError(
-            "baseline_mode cannot be empty; choose from ['bin_snapping', 'lag_reversal', 'persistence'] or 'all'."
+            f"baseline_mode cannot be empty; choose from {list(CANONICAL_BASELINES)} or 'all'."
         )
     resolved: List[str] = []
     for tok in raw_tokens:
         if tok not in _BASELINE_ALIASES:
             raise ValueError(
-                f"Unknown baseline {tok!r}; choose from 'bin_snapping', 'lag_reversal', 'persistence', 'all' "
+                f"Unknown baseline {tok!r}; choose from {list(CANONICAL_BASELINES)} or 'all' "
                 "(as a string, comma-separated string, or list)."
             )
         for canon in _BASELINE_ALIASES[tok]:
@@ -3276,14 +3336,6 @@ def _compute_single_era_contribution(
     return val if np.isfinite(val) else 0.0
 
 
-R1393_START_ERA = 1393
-R1399_START_ERA = 1399
-R1393_START_DATE = pd.Timestamp("2026-11-06")
-R1399_START_DATE = pd.Timestamp("2026-11-14")
-CLASSIC_CONCURRENT_ROUNDS = 64
-CLASSIC_SETTLEMENT_ROUNDS = 12
-
-
 def _resolve_era_timestamps(
     idx: pd.Index,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
@@ -3823,6 +3875,75 @@ def _build_mc_plain_english_report(
     }
 
 
+def compute_afml_risk_adjusted_return(
+    total_return_pct: float,
+    *,
+    hhi_pos: float = 0.0,
+    hhi_neg: float = 0.0,
+    strategy_fail_prob: float = 0.0,
+    tuw_max_years: float = 0.0,
+    lo_adjusted_sharpe: Optional[float] = None,
+    numerai_sharpe: Optional[float] = None,
+    dsr: Optional[float] = None,
+    pbo_cscv: Optional[float] = None,
+    corr_gap: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Penalize raw staking return by AFML risk, autocorrelation, and overfitting diagnostics."""
+    ret = float(total_return_pct) if np.isfinite(total_return_pct) else 0.0
+
+    # 1. Lo (2002) autocorrelation inflation factor
+    if (
+        lo_adjusted_sharpe is not None
+        and numerai_sharpe is not None
+        and np.isfinite(lo_adjusted_sharpe)
+        and np.isfinite(numerai_sharpe)
+        and float(numerai_sharpe) > 1e-12
+    ):
+        lo_factor = float(np.clip(float(lo_adjusted_sharpe) / float(numerai_sharpe), 0.0, 1.0))
+    else:
+        lo_factor = 1.0
+
+    # 2. Concentration penalty (AFML Ch. 14.5 HHI)
+    hhi_sum = max(0.0, float(hhi_pos) if np.isfinite(hhi_pos) else 0.0) + max(
+        0.0, float(hhi_neg) if np.isfinite(hhi_neg) else 0.0
+    )
+    hhi_factor = float(np.exp(-5.0 * hhi_sum))
+
+    # 3. Strategy risk / failure probability penalty (AFML Ch. 15)
+    fail_p = float(np.clip(float(strategy_fail_prob), 0.0, 1.0)) if np.isfinite(strategy_fail_prob) else 0.0
+    fail_factor = max(0.0, 1.0 - fail_p)
+
+    # 4. Time under water penalty (AFML Ch. 14.6)
+    tuw_yrs = max(0.0, float(tuw_max_years)) if np.isfinite(tuw_max_years) else 0.0
+    tuw_factor = 1.0 / (1.0 + tuw_yrs)
+
+    # 5. Multiple-testing & train/val overfitting guardrails
+    dsr_factor = float(np.clip(float(dsr), 0.0, 1.0)) if (dsr is not None and np.isfinite(dsr)) else 1.0
+    pbo_factor = max(0.0, 1.0 - float(np.clip(float(pbo_cscv), 0.0, 1.0))) if (pbo_cscv is not None and np.isfinite(pbo_cscv)) else 1.0
+    if corr_gap is not None and np.isfinite(corr_gap):
+        gap_excess = max(0.0, float(corr_gap) - 0.05)
+        gap_factor = float(np.exp(-5.0 * gap_excess))
+    else:
+        gap_factor = 1.0
+
+    multiplier = float(np.clip(
+        lo_factor * hhi_factor * fail_factor * tuw_factor * dsr_factor * pbo_factor * gap_factor,
+        0.0,
+        1.0,
+    ))
+    adj_ret = ret * multiplier if ret >= 0.0 else ret / max(0.1, multiplier)
+    overfit_flag = bool(
+        (corr_gap is not None and np.isfinite(corr_gap) and float(corr_gap) > 0.10)
+        or (dsr is not None and np.isfinite(dsr) and float(dsr) < 0.50)
+        or (pbo_cscv is not None and np.isfinite(pbo_cscv) and float(pbo_cscv) > 0.25)
+    )
+    return {
+        "afml_risk_multiplier": round(multiplier, 4),
+        "risk_adjusted_return_pct": round(float(adj_ret), 2),
+        "overfit_flag": overfit_flag,
+    }
+
+
 def simulate_stake_pnl(
     per_era_corr: pd.Series,
     per_era_mmc: Optional[pd.Series] = None,
@@ -3848,6 +3969,7 @@ def simulate_stake_pnl(
     nmr_gbp_prices: Optional[pd.Series] = None,
     corr_multiplier: Optional[float] = None,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    risk_diagnostics: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """One-wallet Numerai Classic overlapping-rounds staking simulator (no window resets, no margin).
 
@@ -3983,11 +4105,29 @@ def simulate_stake_pnl(
     end_nmr = float(eq_nmr[-1])
     profit_nmr = end_nmr - start_nmr
 
+    risk_adj = (
+        compute_afml_risk_adjusted_return(
+            total_return_pct,
+            hhi_pos=float(risk_diagnostics.get("hhi_pos", 0.0)),
+            hhi_neg=float(risk_diagnostics.get("hhi_neg", 0.0)),
+            strategy_fail_prob=float(risk_diagnostics.get("strategy_fail_prob", 0.0)),
+            tuw_max_years=float(risk_diagnostics.get("tuw_max_years", 0.0)),
+            lo_adjusted_sharpe=risk_diagnostics.get("lo_adjusted_sharpe"),
+            numerai_sharpe=risk_diagnostics.get("numerai_sharpe"),
+            dsr=risk_diagnostics.get("dsr"),
+            pbo_cscv=risk_diagnostics.get("pbo_cscv"),
+            corr_gap=risk_diagnostics.get("corr_gap"),
+        )
+        if risk_diagnostics is not None
+        else {"afml_risk_multiplier": 1.0, "risk_adjusted_return_pct": round(float(total_return_pct), 2), "overfit_flag": False}
+    )
+
     return {
         "start_capital": start_cap_gbp,
         "end_capital": end_cap_gbp,
         "total_profit": total_profit_gbp,
         "total_return_pct": total_return_pct,
+        **risk_adj,
         "worst_round": worst_round_gbp,
         "worst_round_gbp": worst_round_gbp,
         "money_drawdown_pct": money_dd_pct,
@@ -4837,7 +4977,11 @@ def _strip_estimator_param_prefix(col_name: Any) -> str:
     return name_str[len("estimator__") :] if name_str.startswith("estimator__") else name_str
 
 
-def build_quick_results_df(search_or_results: Any) -> pd.DataFrame:
+def build_quick_results_df(
+    search_or_results: Any,
+    *,
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+) -> pd.DataFrame:
     """Build a flat candidate results table with score_version, extended CV metrics, one-wallet OOF staking P&L scalars, and hyperparameters."""
     _TIME_GUARD_CONFIG["cv_active"] = False
     set_active_fold_start(None)
@@ -4926,7 +5070,7 @@ def build_quick_results_df(search_or_results: Any) -> pd.DataFrame:
                 stitched_oof = pd.concat(fold_era_corrs).sort_index()
                 stitched_oof = stitched_oof.loc[~stitched_oof.index.duplicated(keep="last")]
                 trials_era_corrs_map[row_idx] = stitched_oof
-                oof_pnl = simulate_stake_pnl(stitched_oof)
+                oof_pnl = simulate_stake_pnl(stitched_oof, era_dates=era_dates)
                 for k in pnl_scalar_keys:
                     pnl_cols[k].append(round(float(oof_pnl[k]), 2))
             else:
@@ -5958,8 +6102,7 @@ def plot_residual_diagnostics(
         extracted_preds[name] = aligned_arr
         rank_aligned_flags[name] = was_aligned
 
-    palette = ["#2e8b57", "#e07b00", "#2563eb", "#7446A5", "#dc2626", "#0d9488"]
-    model_colors = {name: palette[idx % len(palette)] for idx, name in enumerate(extracted_preds)}
+    model_colors = get_distinct_model_colors(list(extracted_preds.keys()), winner_name=best_variant_name)
     display_labels = {name: (f"[BEST] {name}" if best_variant_name is not None and name == best_variant_name else name) for name in extracted_preds}
 
     finite_actual = np.isfinite(actual_all)
@@ -6036,7 +6179,7 @@ def plot_residuals_vs_actual(
     is_discrete_target = 2 <= len(unique_actuals) <= 10
 
     n_models = len(selected)
-    palette = ["#2e8b57", "#e07b00", "#2563eb", "#7446A5"]
+    model_colors = get_distinct_model_colors(selected)
     fig, axes = plt.subplots(
         1,
         n_models,
@@ -6074,7 +6217,7 @@ def plot_residuals_vs_actual(
             y_plot,
             s=22,
             alpha=0.55,
-            color=palette[idx % len(palette)],
+            color=model_colors[name],
             edgecolors="none",
             zorder=2,
         )
@@ -6729,7 +6872,7 @@ def plot_residuals_vs_actual_scatter(
     if n_models == 0:
         return
 
-    palette = ["#2e8b57", "#e07b00", "#2563eb", "#7c3aed"]
+    model_colors = get_distinct_model_colors([name for name, _ in items])
     rng = np.random.default_rng(int(random_state))
 
     fig, axes = plt.subplots(
@@ -6752,7 +6895,7 @@ def plot_residuals_vs_actual_scatter(
             a_v = a_v[sample_idx]
             r_v = r_v[sample_idx]
 
-        ax.scatter(a_v, r_v, alpha=0.55, s=24, color=palette[idx % len(palette)], edgecolors="none")
+        ax.scatter(a_v, r_v, alpha=0.55, s=24, color=model_colors[name], edgecolors="none")
         ax.axhline(0.0, color="black", linestyle="--", linewidth=1.3, zorder=3)
         ax.set_title(f"{name}: Residuals vs Actual", fontsize=11.0, fontweight="bold")
         ax.set_xlabel("Actual Target")
@@ -6812,15 +6955,17 @@ def plot_cumulative_validation_corr(
     x_pos = np.arange(len(cum_df), dtype=np.int64)
     era_labels = cum_df.index.astype(str).to_numpy()
     tick_step = max(1, len(x_pos) // 10)
-    palette = ["#2563eb", "#059669", "#d97706", "#7c3aed", "#dc2626", "#0891b2"]
+    model_colors = get_distinct_model_colors(list(cum_df.columns), winner_name=best_variant_name)
+    model_styles = get_distinct_model_styles(list(cum_df.columns), winner_name=best_variant_name)
 
     fig, ax = plt.subplots(figsize=(14.5, 5.2), facecolor="white")
     ax.set_facecolor("white")
     ax.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.2, alpha=0.85, zorder=2)
 
-    for idx, variant_name in enumerate(cum_df.columns):
+    for variant_name in cum_df.columns:
         is_winner = best_variant_name is not None and str(variant_name) == str(best_variant_name)
-        color = "#1d4ed8" if is_winner else palette[(idx + 1) % len(palette)]
+        color = model_colors[variant_name]
+        linestyle = model_styles[variant_name]
         y_vals = cum_df[variant_name].to_numpy(dtype=np.float64)
         final_val = float(y_vals[-1]) if len(y_vals) else 0.0
         lbl_prefix = "[WINNER] " if is_winner else ""
@@ -6828,8 +6973,9 @@ def plot_cumulative_validation_corr(
             x_pos,
             y_vals,
             color=color,
+            linestyle=linestyle,
             linewidth=2.6 if is_winner else 1.8,
-            alpha=1.0 if is_winner else 0.82,
+            alpha=1.0 if is_winner else 0.85,
             zorder=5 if is_winner else 3,
             label=f"{lbl_prefix}{variant_name} (SR {sharpe_map[variant_name]:.2f}, End {final_val:+.2f})",
         )
@@ -6900,8 +7046,10 @@ def plot_rolling_validation_corr(
     # Optional subtle overlays of non-winner variants
     all_plotted_vals: List[np.ndarray] = [y_vals]
     if comparison_corrs:
-        sec_colors = ["#64748b", "#8b5cf6", "#0891b2", "#a16207"]
-        for c_idx, (v_name, v_series) in enumerate(comparison_corrs.items()):
+        comp_names = list(comparison_corrs.keys())
+        sec_colors = get_distinct_model_colors(comp_names)
+        sec_styles = get_distinct_model_styles(comp_names)
+        for v_name, v_series in comparison_corrs.items():
             v_clean = pd.Series(v_series, dtype=np.float64).dropna().sort_index()
             if len(v_clean) == 0:
                 continue
@@ -6912,10 +7060,10 @@ def plot_rolling_validation_corr(
                 ax.plot(
                     x_pos,
                     v_arr,
-                    color=sec_colors[c_idx % len(sec_colors)],
-                    linestyle="--",
-                    linewidth=1.25,
-                    alpha=0.58,
+                    color=sec_colors[v_name],
+                    linestyle=sec_styles[v_name] if sec_styles[v_name] != "-" else "--",
+                    linewidth=1.35,
+                    alpha=0.72,
                     zorder=2,
                     label=f"{v_name} ({eff_window}-era roll)",
                 )
@@ -7386,15 +7534,14 @@ def build_afml_diagnostics_df(
     rows: List[Dict[str, Any]] = []
     for variant_name, res_entry in results_by_variant.items():
         base_key = str(variant_name).split(" [")[0]
-        is_tuned = "[Tuned" in str(variant_name)
         stats_ref = trial_stats_map.get(base_key, {})
-        raw_trial_srs = stats_ref.get("trial_srs") if is_tuned else None
+        raw_trial_srs = stats_ref.get("trial_srs")
         v_trial_srs = (
             raw_trial_srs
             if (raw_trial_srs is not None and len(raw_trial_srs) > 0)
             else [res_entry["validation_sharpe"]]
         )
-        v_trials_mat = stats_ref.get("trials_era_corrs_df") if is_tuned else None
+        v_trials_mat = stats_ref.get("trials_era_corrs_df")
         row = summarize_afml_backtest_diagnostics(
             res_entry["validation_era_corrs"],
             trial_srs=v_trial_srs,
@@ -7403,6 +7550,24 @@ def build_afml_diagnostics_df(
             random_state=random_state,
         )
         row_dict = dict(row)
+        if "corr_gap" in res_entry:
+            gap_val = float(res_entry["corr_gap"])
+            row_dict["corr_gap"] = round(gap_val, 4) if np.isfinite(gap_val) else float(np.nan)
+        if "total_return_pct" in res_entry:
+            risk_adj = compute_afml_risk_adjusted_return(
+                float(res_entry["total_return_pct"]),
+                hhi_pos=float(row_dict.get("hhi_pos", 0.0)),
+                hhi_neg=float(row_dict.get("hhi_neg", 0.0)),
+                strategy_fail_prob=float(row_dict.get("strategy_fail_prob", 0.0)),
+                tuw_max_years=float(row_dict.get("tuw_max_years", 0.0)),
+                lo_adjusted_sharpe=row_dict.get("lo_adjusted_sharpe"),
+                numerai_sharpe=row_dict.get("numerai_sharpe"),
+                dsr=row_dict.get("dsr"),
+                pbo_cscv=row_dict.get("pbo_cscv"),
+                corr_gap=row_dict.get("corr_gap"),
+            )
+            row_dict["total_return_pct"] = round(float(res_entry["total_return_pct"]), 2)
+            row_dict.update(risk_adj)
         if "validation_fnc" in res_entry:
             fnc_val = float(res_entry["validation_fnc"])
             row_dict["fnc_mean"] = round(fnc_val, 4) if np.isfinite(fnc_val) else float(np.nan)
@@ -7691,3 +7856,132 @@ def compute_variant_mmc_and_scenarios(
         era_dates=val_era_dates,
     )
     return variant_name, v_era_contrib, v_scenarios
+
+
+# ---------------------------------------------------------------------------
+# Distinct Overlay Palette & v2 Analysis Diagnostic Helpers
+# ---------------------------------------------------------------------------
+
+DISTINCT_MODEL_PALETTE: Tuple[str, ...] = (
+    "#059669",  # emerald
+    "#d97706",  # amber
+    "#7c3aed",  # violet
+    "#dc2626",  # crimson
+    "#0891b2",  # cyan
+    "#db2777",  # magenta
+    "#65a30d",  # lime
+    "#ea580c",  # orange
+    "#4f46e5",  # indigo
+    "#0d9488",  # teal
+    "#b45309",  # ochre
+    "#334155",  # slate
+)
+
+
+def get_distinct_model_colors(
+    model_names: Sequence[Any],
+    *,
+    winner_name: Optional[Any] = None,
+) -> Dict[Any, str]:
+    """Assign a high-contrast, colorblind-safe color to each model/variant (reserving `#1d4ed8` for winner)."""
+    colors: Dict[Any, str] = {}
+    idx = 0
+    for name in model_names:
+        if winner_name is not None and str(name) == str(winner_name):
+            colors[name] = "#1d4ed8"
+        else:
+            colors[name] = DISTINCT_MODEL_PALETTE[idx % len(DISTINCT_MODEL_PALETTE)]
+            idx += 1
+    return colors
+
+
+def get_distinct_model_styles(
+    model_names: Sequence[Any],
+    *,
+    winner_name: Optional[Any] = None,
+) -> Dict[Any, str]:
+    """Assign distinct line styles when >6 models are overlaid so curves remain separable in print/grayscale."""
+    cycle = ("-", "--", "-.", ":")
+    styles: Dict[Any, str] = {}
+    idx = 0
+    for name in model_names:
+        if winner_name is not None and str(name) == str(winner_name):
+            styles[name] = "-"
+        else:
+            styles[name] = cycle[(idx // len(DISTINCT_MODEL_PALETTE)) % len(cycle)] if len(model_names) <= 6 else cycle[idx % len(cycle)]
+            idx += 1
+    return styles
+
+
+def compute_pinball_loss(
+    y_true: Any,
+    y_pred: Any,
+    quantiles: Tuple[float, ...] = (0.1, 0.5, 0.9),
+) -> Dict[str, float]:
+    """Compute asymmetric pinball (quantile) loss across `quantiles` on finite aligned pairs."""
+    yt = np.asarray(y_true, dtype=np.float64).ravel()
+    yp = np.asarray(y_pred, dtype=np.float64).ravel()
+    mask = np.isfinite(yt) & np.isfinite(yp)
+    if not np.any(mask):
+        return {f"pinball_q{int(round(q * 100)):02d}": float("nan") for q in quantiles}
+    err = yt[mask] - yp[mask]
+    out: Dict[str, float] = {}
+    for q in quantiles:
+        qf = float(q)
+        loss = np.maximum(qf * err, (qf - 1.0) * err)
+        out[f"pinball_q{int(round(qf * 100)):02d}"] = float(np.mean(loss))
+    return out
+
+
+def compute_diebold_mariano_against_baseline(
+    era_corrs_by_variant: Mapping[str, pd.Series],
+    baseline_name: str,
+) -> pd.DataFrame:
+    """Compute paired era-level Diebold-Mariano z-stat and two-sided p-value of each model vs. `baseline_name`."""
+    from scipy.stats import norm
+
+    if baseline_name not in era_corrs_by_variant:
+        return pd.DataFrame(columns=["variant", "baseline", "n_eras", "mean_diff", "dm_stat", "p_value"])
+    base_s = pd.Series(era_corrs_by_variant[baseline_name], dtype=np.float64).dropna()
+    rows: List[Dict[str, Any]] = []
+    for name, s in era_corrs_by_variant.items():
+        if name == baseline_name:
+            continue
+        cand_s = pd.Series(s, dtype=np.float64).dropna()
+        joined = pd.concat([cand_s.rename("cand"), base_s.rename("base")], axis=1).dropna()
+        n = int(len(joined))
+        if n < 3:
+            rows.append({"variant": name, "baseline": baseline_name, "n_eras": n, "mean_diff": float("nan"), "dm_stat": float("nan"), "p_value": float("nan")})
+            continue
+        diff = (joined["cand"] - joined["base"]).to_numpy(dtype=np.float64)
+        mean_d = float(np.mean(diff))
+        std_d = float(np.std(diff, ddof=1))
+        se = std_d / np.sqrt(float(n))
+        dm_stat = mean_d / se if se > 1e-12 else 0.0
+        p_val = float(2.0 * norm.sf(abs(dm_stat)))
+        rows.append({
+            "variant": name,
+            "baseline": baseline_name,
+            "n_eras": n,
+            "mean_diff": mean_d,
+            "dm_stat": dm_stat,
+            "p_value": p_val,
+        })
+    return pd.DataFrame(rows)
+
+
+def compute_residual_acf_ljungbox(
+    era_residuals: pd.Series,
+    max_lag: int = 6,
+) -> Dict[str, Any]:
+    """Compute lag-1..max_lag residual autocorrelation and Ljung-Box p-value on era-mean residuals."""
+    from statsmodels.stats.diagnostic import acorr_ljungbox
+
+    s = pd.Series(era_residuals, dtype=np.float64).dropna()
+    eff_lag = min(max(1, int(max_lag)), max(1, len(s) // 3))
+    if len(s) < 6:
+        return {"n_eras": int(len(s)), "lag1_acf": float("nan"), "ljungbox_pvalue": float("nan")}
+    lag1 = float(s.autocorr(lag=1)) if len(s) > 2 else float("nan")
+    lb_df = acorr_ljungbox(s.to_numpy(dtype=np.float64), lags=[eff_lag], return_df=True)
+    pval = float(lb_df["lb_pvalue"].to_numpy()[0])
+    return {"n_eras": int(len(s)), "lag1_acf": lag1, "ljungbox_pvalue": pval}

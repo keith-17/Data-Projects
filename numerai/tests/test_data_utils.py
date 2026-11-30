@@ -18,7 +18,7 @@ from sklearn.pipeline import Pipeline
 
 from _fixtures import make_synthetic_numerai_panel, write_synthetic_unity_dataset
 from afml_utils import build_era_cv_splits
-from baseline_utils import PersistenceEstimator, run_baseline
+from baseline_utils import LocalTickerTarget, run_baseline
 import data_utils
 from data_utils import (
     FORBIDDEN_FEATURE_COLS,
@@ -685,7 +685,7 @@ class TestLoadUnityNumeraiDataAndCache(unittest.TestCase):
             assert last_split is not None
             tr_pers, va_pers, _ = last_split
             persist_cols = ["era", "numerai_ticker"]
-            pipe = Pipeline([("estimator", PersistenceEstimator(persistence_mode="last", persistence_lag=1, target_horizon_eras=1))])
+            pipe = Pipeline([("estimator", LocalTickerTarget(persistence_mode="last", persistence_lag=1, target_horizon_eras=1))])
             grid = {"estimator__persistence_mode": ["last", "expanding_mean"], "estimator__smoothing": [0.0]}
             b_name, b_entries, b_cv_df, b_summary, _ = run_baseline(
                 "Baseline P (Persistence)",

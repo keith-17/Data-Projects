@@ -1214,7 +1214,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
         from skopt import BayesSearchCV
         from skopt.space import Integer
         from lgbm_utils import LightGBMNumeraiEstimator
-        from baseline_utils import LagReversalEstimator
+        from baseline_utils import AutoCorrFlip
 
         df, feat_cols = make_synthetic_numerai_panel(n_eras=8, n_tickers=10, n_features=6, seed=11)
         X = df[["era", "numerai_ticker"] + feat_cols].copy()
@@ -1250,7 +1250,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
             from unittest.mock import patch
 
             utils.configure_time_guard(enabled=False, max_candidate_seconds=1800.0)
-            lag_pipe = Pipeline([("estimator", LagReversalEstimator(lag=1, top_k=None))])
+            lag_pipe = Pipeline([("estimator", AutoCorrFlip(lag=1, top_k=None))])
             search_mem = BayesSearchCV(
                 estimator=lag_pipe,
                 search_spaces={"estimator__lag": Integer(1, 2)},
@@ -1340,7 +1340,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
     def test_parallel_walk_forward_and_chunked_val_loader_match_sequential(self) -> None:
         """Parallel walk_forward_predict(n_jobs=2, val_loader=...) matches sequential n_jobs=1."""
         from sklearn.pipeline import Pipeline
-        from baseline_utils import LagReversalEstimator
+        from baseline_utils import AutoCorrFlip
 
         rng = np.random.default_rng(11)
         tr_eras = np.repeat(np.arange(1, 11, dtype=np.int32), 15)
@@ -1358,7 +1358,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
             "target": rng.uniform(0.0, 1.0, size=len(va_eras)).astype(np.float32),
         })
         feat_cols = ["era", "feature_a", "feature_b"]
-        pipe = Pipeline([("estimator", LagReversalEstimator(lag=1, top_k=2))])
+        pipe = Pipeline([("estimator", AutoCorrFlip(lag=1, top_k=2))])
 
         seq_preds = walk_forward_predict(
             pipe,

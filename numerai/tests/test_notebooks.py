@@ -18,9 +18,9 @@ from _fixtures import NOTEBOOKS_DIR, REPO_ROOT, make_synthetic_numerai_panel
 import baseline_utils
 from baseline_utils import (
     BaseNumeraiEstimator,
-    BinSnappingEstimator,
-    LagReversalEstimator,
-    PersistenceEstimator,
+    BestBinLookup,
+    AutoCorrFlip,
+    LocalTickerTarget,
     _build_extraction_cache_key,
     clear_extraction_cache,
     configure_extraction_cache,
@@ -185,9 +185,9 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
         )
         expected_symbols = {
             "baseline_unity.ipynb": (
-                "BinSnappingEstimator",
-                "LagReversalEstimator",
-                "PersistenceEstimator",
+                "BestBinLookup",
+                "AutoCorrFlip",
+                "LocalTickerTarget",
                 "clear_extraction_cache",
                 "run_baseline",
             ) + shared_analysis_symbols,
@@ -258,7 +258,7 @@ class TestBaselineNotebookUtils(unittest.TestCase):
         clear_extraction_cache()
         self.assertEqual(len(baseline_utils._EXTRACTION_CACHE), 0)
 
-        est = BinSnappingEstimator(extractor=NumeraiExtractions(top_k=4), top_k=3)
+        est = BestBinLookup(extractor=NumeraiExtractions(top_k=4), top_k=3)
         est.fit(small_df, small_df["target"])
         self.assertGreaterEqual(len(baseline_utils._EXTRACTION_CACHE), 1)
 
@@ -277,7 +277,7 @@ class TestBaselineNotebookUtils(unittest.TestCase):
         self.assertEqual(len(val_100), 100)
         persist_cols = ["era", "numerai_ticker"]
 
-        pipe = Pipeline([("estimator", PersistenceEstimator(persistence_mode="last", persistence_lag=2, target_horizon_eras=2))])
+        pipe = Pipeline([("estimator", LocalTickerTarget(persistence_mode="last", persistence_lag=2, target_horizon_eras=2))])
         grid = {"estimator__persistence_mode": ["last", "expanding_mean"], "estimator__smoothing": [0.0]}
         b_name, entries, cv_df, _, tuned_model = run_baseline(
             "Baseline P (Persistence)",
@@ -342,11 +342,11 @@ class TestBaselineNotebookUtils(unittest.TestCase):
         X_va = self.val_df[self.input_cols]
 
         with self.assertRaises(ValueError):
-            BinSnappingEstimator().predict(X_va)
+            BestBinLookup().predict(X_va)
 
         for agg_mode in ("mean", "corr_weighted"):
             with self.subTest(agg_mode=agg_mode):
-                est = BinSnappingEstimator(
+                est = BestBinLookup(
                     extractor=NumeraiExtractions(top_k=5),
                     top_k=4,
                     smoothing=5.0,
@@ -360,7 +360,7 @@ class TestBaselineNotebookUtils(unittest.TestCase):
                 self.assertEqual(len(est.lookup_table_), 4)
 
         with self.assertRaises(ValueError):
-            BinSnappingEstimator(agg_mode="bad_agg").fit(X_tr, y_tr)
+            BestBinLookup(agg_mode="bad_agg").fit(X_tr, y_tr)
 
     def test_lag_reversal_estimator_modes_and_errors(self) -> None:
         X_tr = self.train_df[self.input_cols]
@@ -368,7 +368,7 @@ class TestBaselineNotebookUtils(unittest.TestCase):
         X_va = self.val_df[self.input_cols]
 
         with self.assertRaises(ValueError):
-            LagReversalEstimator().predict(X_va)
+            AutoCorrFlip().predict(X_va)
 
         configs = [
             {"acf_mode": "feature_mean", "acf_metric": "acf", "sign_mode": "hard"},
@@ -377,18 +377,18 @@ class TestBaselineNotebookUtils(unittest.TestCase):
         ]
         for cfg in configs:
             with self.subTest(**cfg):
-                est = LagReversalEstimator(lag=1, top_k=5, **cfg).fit(X_tr, y_tr)
+                est = AutoCorrFlip(lag=1, top_k=5, **cfg).fit(X_tr, y_tr)
                 preds = est.predict(X_va)
                 self.assertEqual(len(preds), len(X_va))
                 self.assertTrue(np.all(np.isfinite(preds)))
                 self.assertIn("effective_weight", est.rule_summary_.columns)
 
         with self.assertRaises(ValueError):
-            LagReversalEstimator(acf_mode="invalid").fit(X_tr, y_tr)
+            AutoCorrFlip(acf_mode="invalid").fit(X_tr, y_tr)
         with self.assertRaises(ValueError):
-            LagReversalEstimator(acf_metric="invalid").fit(X_tr, y_tr)
+            AutoCorrFlip(acf_metric="invalid").fit(X_tr, y_tr)
         with self.assertRaises(ValueError):
-            LagReversalEstimator(sign_mode="invalid").fit(X_tr, y_tr)
+            AutoCorrFlip(sign_mode="invalid").fit(X_tr, y_tr)
 
     def test_persistence_estimator_modes_and_strict_causality(self) -> None:
         X_tr = self.train_df[self.input_cols]
@@ -396,11 +396,11 @@ class TestBaselineNotebookUtils(unittest.TestCase):
         X_va = self.val_df[self.input_cols]
 
         with self.assertRaises(ValueError):
-            PersistenceEstimator().predict(X_va)
+            LocalTickerTarget().predict(X_va)
 
         for mode in (None, "zero_rule", "last", "rolling_mean", "expanding_mean"):
             with self.subTest(persistence_mode=mode):
-                est = PersistenceEstimator(
+                est = LocalTickerTarget(
                     persistence_mode=mode,
                     persistence_lag=4,
                     persistence_window=3,
@@ -412,7 +412,7 @@ class TestBaselineNotebookUtils(unittest.TestCase):
                 self.assertTrue(np.all(np.isfinite(preds)))
 
         # Unseen ticker must fall back to global_mean_
-        est_last = PersistenceEstimator(persistence_mode="last", persistence_lag=4, target_horizon_eras=4).fit(X_tr, y_tr)
+        est_last = LocalTickerTarget(persistence_mode="last", persistence_lag=4, target_horizon_eras=4).fit(X_tr, y_tr)
         unseen = pd.DataFrame({"era": [20], "numerai_ticker": ["UNSEEN_TICKER"]})
         self.assertAlmostEqual(float(est_last.predict(unseen)[0]), est_last.global_mean_, places=6)
 
@@ -420,13 +420,13 @@ class TestBaselineNotebookUtils(unittest.TestCase):
         query_era = 8
         y_pert = y_tr.copy()
         y_pert.loc[self.train_df["era"] > (query_era - 4)] = 1.0
-        est_orig = PersistenceEstimator(persistence_mode="last", persistence_lag=4, target_horizon_eras=4, smoothing=0.0).fit(X_tr, y_tr)
-        est_pert = PersistenceEstimator(persistence_mode="last", persistence_lag=4, target_horizon_eras=4, smoothing=0.0).fit(X_tr, y_pert)
+        est_orig = LocalTickerTarget(persistence_mode="last", persistence_lag=4, target_horizon_eras=4, smoothing=0.0).fit(X_tr, y_tr)
+        est_pert = LocalTickerTarget(persistence_mode="last", persistence_lag=4, target_horizon_eras=4, smoothing=0.0).fit(X_tr, y_pert)
         q_df = self.train_df.loc[self.train_df["era"] == query_era, ["era", "numerai_ticker"]]
         np.testing.assert_allclose(est_orig.predict(q_df), est_pert.predict(q_df))
 
         with self.assertRaises(ValueError):
-            PersistenceEstimator(persistence_mode="invalid").fit(X_tr, y_tr)
+            LocalTickerTarget(persistence_mode="invalid").fit(X_tr, y_tr)
 
     def test_run_baseline_smoke_grid_search(self) -> None:
         X_tr = self.train_df[self.input_cols]
@@ -434,7 +434,7 @@ class TestBaselineNotebookUtils(unittest.TestCase):
         X_va = self.val_df[self.input_cols]
         y_va = self.val_df["target"]
 
-        pipe = Pipeline([("estimator", BinSnappingEstimator(top_k=4))])
+        pipe = Pipeline([("estimator", BestBinLookup(top_k=4))])
         grid = {"estimator__top_k": [3, 4], "estimator__smoothing": [0.0]}
         name, entries, cv_df, summary, tuned = run_baseline(
             "Baseline A (Test)",
@@ -740,7 +740,7 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         f0 = np.tile(np.array([0, 1, 2, 3, 4], dtype=np.int8), 20)
         y = f0.astype(np.float32) / 4.0
         df = pd.DataFrame({"era": np.repeat(np.arange(1, 11), 10), "f0": f0})
-        est = BinSnappingEstimator(n_bins=3, top_k=1, correlation_method="pandas_mean", smoothing=0.0).fit(df, y)
+        est = BestBinLookup(n_bins=3, top_k=1, correlation_method="pandas_mean", smoothing=0.0).fit(df, y)
         preds = est.predict(pd.DataFrame({"era": [11, 11, 11], "f0": [0, 2, 4]}))
         # Bin 0 < Bin 1 < Bin 2 strictly (previously 2, 3, 4 all clipped into bin 2!)
         self.assertLess(float(preds[0]), float(preds[1]))
@@ -756,8 +756,8 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         self.assertIsNotNone(w_unweighted)
         self.assertAlmostEqual(float(np.mean(w_unweighted)), 1.0, places=5)
 
-        est_plain = LagReversalEstimator(lag=1, top_k=5, era_weighting=None).fit(X, y)
-        est_decay = LagReversalEstimator(lag=1, top_k=5, era_weighting="uniqueness_decay", recency_decay=0.5).fit(X, y)
+        est_plain = AutoCorrFlip(lag=1, top_k=5, era_weighting=None).fit(X, y)
+        est_decay = AutoCorrFlip(lag=1, top_k=5, era_weighting="uniqueness_decay", recency_decay=0.5).fit(X, y)
         self.assertFalse(np.allclose(est_plain.feature_means_, est_decay.feature_means_))
 
     def test_all_unity_notebooks_have_zero_undefined_names(self) -> None:
@@ -826,37 +826,35 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
                 )
 
     def test_baseline_mode_canonical_names_and_list_or_csv_selection(self) -> None:
-        from utils import normalize_baseline_mode
+        from utils import CANONICAL_BASELINES, normalize_baseline_mode
 
-        self.assertEqual(normalize_baseline_mode("bin_snapping"), ("bin_snapping",))
-        self.assertEqual(normalize_baseline_mode("lag_reversal"), ("lag_reversal",))
-        self.assertEqual(normalize_baseline_mode("persistence"), ("persistence",))
+        self.assertEqual(normalize_baseline_mode("best_bin_lookup"), ("best_bin_lookup",))
+        self.assertEqual(normalize_baseline_mode("autocorr_flip"), ("autocorr_flip",))
+        self.assertEqual(normalize_baseline_mode("local_ticker_target"), ("local_ticker_target",))
+        self.assertEqual(normalize_baseline_mode("global_ticker_target"), ("global_ticker_target",))
+        self.assertEqual(normalize_baseline_mode("single_best_feature"), ("single_best_feature",))
+        self.assertEqual(normalize_baseline_mode("ridge"), ("ridge",))
+        self.assertEqual(normalize_baseline_mode("random_noise_floor"), ("random_noise_floor",))
         self.assertEqual(
-            normalize_baseline_mode("bin_snapping, lag_reversal"),
-            ("bin_snapping", "lag_reversal"),
+            normalize_baseline_mode("best_bin_lookup, autocorr_flip"),
+            ("best_bin_lookup", "autocorr_flip"),
         )
         self.assertEqual(
-            normalize_baseline_mode(["persistence", "bin_snapping", "persistence"]),
-            ("persistence", "bin_snapping"),
+            normalize_baseline_mode(["local_ticker_target", "best_bin_lookup", "local_ticker_target"]),
+            ("local_ticker_target", "best_bin_lookup"),
         )
-        self.assertEqual(
-            normalize_baseline_mode("all"),
-            ("bin_snapping", "lag_reversal", "persistence"),
-        )
-        # Backward-compatible aliases (without 'both')
-        self.assertEqual(normalize_baseline_mode("baseline_a"), ("bin_snapping",))
-        self.assertEqual(normalize_baseline_mode("baseline_e"), ("lag_reversal",))
+        self.assertEqual(normalize_baseline_mode("all"), CANONICAL_BASELINES)
         with self.assertRaises(ValueError):
             normalize_baseline_mode("both")
 
-        cfg_list = build_experiment_setup(baseline_mode=["lag_reversal", "persistence"])
-        self.assertEqual(cfg_list["selected_baselines"], ["lag_reversal", "persistence"])
-        cfg_csv = build_experiment_setup(baseline_mode="bin_snapping, persistence")
-        self.assertEqual(cfg_csv["selected_baselines"], ["bin_snapping", "persistence"])
+        cfg_list = build_experiment_setup(baseline_mode=["autocorr_flip", "local_ticker_target"])
+        self.assertEqual(cfg_list["selected_baselines"], ["autocorr_flip", "local_ticker_target"])
+        cfg_csv = build_experiment_setup(baseline_mode="best_bin_lookup, ridge")
+        self.assertEqual(cfg_csv["selected_baselines"], ["best_bin_lookup", "ridge"])
         with self.assertRaises(ValueError):
             normalize_baseline_mode([])
         with self.assertRaises(ValueError):
-            normalize_baseline_mode("bin_snapping, unknown_model")
+            normalize_baseline_mode("best_bin_lookup, unknown_model")
 
     def test_memory_guard_explicit_toggle_and_fail_safe(self) -> None:
         from utils import check_memory_budget, configure_memory_guard
@@ -883,8 +881,8 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         X = df[["era", "numerai_ticker"] + feat_cols].copy()
         y = df["target"].copy()
 
-        # Verify LagReversalEstimator batched predict matches exact (X - mu) @ w including NaNs
-        est = LagReversalEstimator(lag=1, top_k=None, center_features=True).fit(X, y)
+        # Verify AutoCorrFlip batched predict matches exact (X - mu) @ w including NaNs
+        est = AutoCorrFlip(lag=1, top_k=None, center_features=True).fit(X, y)
         X_val = X.copy()
         X_val[feat_cols[0]] = X_val[feat_cols[0]].astype(np.float32)
         X_val.loc[X_val.index[0], feat_cols[0]] = np.nan
@@ -899,7 +897,7 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         clear_extraction_cache()
         tr_mask = df["era"] <= 6
         va_mask = df["era"] > 6
-        wf_est = BinSnappingEstimator(extractor=NumeraiExtractions(top_k=4), top_k=4)
+        wf_est = BestBinLookup(extractor=NumeraiExtractions(top_k=4), top_k=4)
         _ = walk_forward_predict(
             wf_est,
             X.loc[tr_mask], y.loc[tr_mask], df.loc[tr_mask, "era"],
@@ -909,10 +907,87 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         self.assertEqual(len(_EXTRACTION_CACHE), 0)
 
         # Verify candidate_score clears _wf_train_X_ on the scored estimator
-        cv_est = BinSnappingEstimator(top_k=4, walk_forward_step_eras=2, target_horizon_eras=1).fit(X.loc[tr_mask], y.loc[tr_mask])
+        cv_est = BestBinLookup(top_k=4, walk_forward_step_eras=2, target_horizon_eras=1).fit(X.loc[tr_mask], y.loc[tr_mask])
         self.assertIsNotNone(cv_est._wf_train_X_)
         _ = candidate_score(cv_est, X.loc[va_mask], y.loc[va_mask])
         self.assertIsNone(cv_est._wf_train_X_)
+
+    def test_new_baselines_cv_sliding_and_v2_diagnostics_10_points(self) -> None:
+        from afml_utils import build_era_cv_splits
+        from baseline_utils import (
+            AutoCorrFlip,
+            BestBinLookup,
+            GlobalTickerTarget,
+            LocalTickerTarget,
+            RidgeBaseline,
+            SingleBestFeature,
+        )
+        from utils import (
+            compute_diebold_mariano_against_baseline,
+            compute_pinball_loss,
+            compute_residual_acf_ljungbox,
+            get_distinct_model_colors,
+            get_distinct_model_styles,
+        )
+
+        # Minimal 10-point synthetic dataset across 5 eras (2 tickers per era)
+        rng = np.random.default_rng(7)
+        eras = np.repeat(np.arange(1, 6, dtype=np.int32), 2)
+        f_sig = np.linspace(0.0, 1.0, 10, dtype=np.float32)
+        f_noise = rng.uniform(0.0, 1.0, size=10).astype(np.float32)
+        X = pd.DataFrame({
+            "era": eras,
+            "numerai_ticker": ["A", "B"] * 5,
+            "feature_sig": f_sig,
+            "feature_noise": f_noise,
+        })
+        y = pd.Series(f_sig, dtype=np.float32)
+
+        # 1) Sliding-window timeseries CV & strict allow_unpurged_fallback=False
+        sliding_splits = build_era_cv_splits(
+            eras, cv_strategy="timeseries", n_splits=2, target_horizon_eras=1, window_mode="sliding", sliding_eras=2
+        )
+        self.assertGreaterEqual(len(sliding_splits), 1)
+        with self.assertRaises(ValueError):
+            build_era_cv_splits(
+                eras, cv_strategy="purged_kfold", n_splits=2, target_horizon_eras=20, allow_unpurged_fallback=False
+            )
+
+        # 2) Renamed aliases + new baselines on 10 points
+        for est in (
+            BestBinLookup(top_k=2, n_bins=2),
+            AutoCorrFlip(lag=1, top_k=2),
+            LocalTickerTarget(persistence_mode="last", persistence_lag=1),
+            GlobalTickerTarget(),
+            SingleBestFeature(),
+            RidgeBaseline(alpha=1.0),
+        ):
+            est.fit(X, y)
+            preds = est.predict(X)
+            self.assertEqual(len(preds), 10)
+            self.assertTrue(np.all(np.isfinite(preds)))
+
+        # 3) Distinct colors/styles for >6 overlaid models + v2 metrics on 10 points
+        names = [f"Model_{i}" for i in range(10)]
+        colors = get_distinct_model_colors(names, winner_name="Model_0")
+        styles = get_distinct_model_styles(names, winner_name="Model_0")
+        self.assertEqual(colors["Model_0"], "#1d4ed8")
+        self.assertEqual(len(set(colors.values())), 10)
+        self.assertEqual(styles["Model_0"], "-")
+
+        pb = compute_pinball_loss(y.to_numpy(), f_sig * 0.9)
+        self.assertIn("pinball_q10", pb)
+        self.assertIn("pinball_q90", pb)
+
+        era_s = pd.Series(np.linspace(0.01, 0.10, 10), index=np.arange(1, 11))
+        base_s = pd.Series(np.zeros(10), index=np.arange(1, 11))
+        dm_df = compute_diebold_mariano_against_baseline({"cand": era_s, "base": base_s}, "base")
+        self.assertEqual(len(dm_df), 1)
+        self.assertGreater(float(dm_df["dm_stat"].to_numpy()[0]), 0.0)
+
+        lb = compute_residual_acf_ljungbox(era_s, max_lag=2)
+        self.assertEqual(lb["n_eras"], 10)
+        self.assertTrue(np.isfinite(lb["ljungbox_pvalue"]))
 
 
 if __name__ == "__main__":

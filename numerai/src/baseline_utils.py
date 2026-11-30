@@ -1,4 +1,4 @@
-"""baseline_utils.py — BaseNumeraiEstimator parent class and BinSnappingEstimator / LagReversalEstimator child classes.
+"""baseline_utils.py — BaseNumeraiEstimator parent class and BestBinLookup / AutoCorrFlip child classes.
 
 Shared feature extraction (`NumeraiExtractions`), correlation calculation (`compute_feature_target_correlations`),
 search space helpers, and Numerai evaluation functions live in `utils.py`.
@@ -76,7 +76,12 @@ def _build_extraction_cache_key(
     era_values: Optional[np.ndarray],
     target_values: np.ndarray,
 ) -> str:
-    """Compute a fold-safe cache key from canonicalized extractor params, era bytes, and target bytes."""
+    """Compute a fold-safe cache key from canonicalized extractor params, era bytes, and target bytes.
+
+    Note: `target_horizon_eras` is an estimator-level parameter (not part of `extractor.get_params()`),
+    so it is intentionally excluded from `canon_params`. If this key is ever extended to cache
+    downstream horizon-dependent artifacts, include `target_horizon_eras` in the payload.
+    """
     canon_params = sorted(
         (str(key), repr(_decode_structured(val)))
         for key, val in extractor.get_params(deep=True).items()
@@ -121,7 +126,7 @@ def _build_extraction_cache_key(
 
 
 class BaseNumeraiEstimator(RegressorMixin, BaseEstimator):
-    """Shared Parent Class for `BinSnappingEstimator` (Baseline A), `LagReversalEstimator` (Baseline E), and `PersistenceEstimator`."""
+    """Shared Parent Class for `BestBinLookup` (Baseline A), `AutoCorrFlip` (Baseline E), and `LocalTickerTarget`."""
 
     def __init__(
         self,
@@ -135,7 +140,7 @@ class BaseNumeraiEstimator(RegressorMixin, BaseEstimator):
         bias_correction: Optional[str] = None,
         walk_forward_step_eras: Optional[int] = None,
         walk_forward_window: str = "expanding",
-        target_horizon_eras: int = 4,
+        target_horizon_eras: int = 12,
         era_stride: int = 1,
         era_col: str = "era",
         target_col: str = "target",
@@ -204,7 +209,7 @@ class BaseNumeraiEstimator(RegressorMixin, BaseEstimator):
         if mode in ("uniqueness", "uniqueness_decay"):
             era_int = np.asarray(era_values, dtype=np.int64).ravel()
             u_eras = np.unique(era_int)
-            horizon = max(1, int(getattr(self, "target_horizon_eras", 4) or 4))
+            horizon = max(1, int(getattr(self, "target_horizon_eras", 12) or 12))
             min_e = int(u_eras[0])
             span = int(u_eras[-1] - min_e) + horizon + 1
             diff = np.zeros(span + 1, dtype=np.int64)
@@ -558,7 +563,7 @@ class BaseNumeraiEstimator(RegressorMixin, BaseEstimator):
             return self._mark_aborted_fit(exc, y=y, context=context or f"{type(self).__name__}.fit")
 
 
-class BinSnappingEstimator(BaseNumeraiEstimator):
+class BestBinLookup(BaseNumeraiEstimator):
     """Child Class — Baseline A: Deterministic Bin-Snapping ("Map Matching") lookup-table estimator."""
 
     def __init__(
@@ -576,7 +581,7 @@ class BinSnappingEstimator(BaseNumeraiEstimator):
         bias_correction: Optional[str] = None,
         walk_forward_step_eras: Optional[int] = None,
         walk_forward_window: str = "expanding",
-        target_horizon_eras: int = 4,
+        target_horizon_eras: int = 12,
         era_stride: int = 1,
         era_col: str = "era",
         target_col: str = "target",
@@ -697,14 +702,14 @@ class BinSnappingEstimator(BaseNumeraiEstimator):
         y: Any,
         sample_weight: Optional[Any] = None,
         eras: Optional[Any] = None,
-    ) -> "BinSnappingEstimator":
+    ) -> "BestBinLookup":
         return self._fit_with_fail_safe(
             self._fit_impl,
             X,
             y,
             sample_weight=sample_weight,
             eras=eras,
-            context="BinSnappingEstimator.fit",
+            context="BestBinLookup.fit",
         )
 
     def _fit_impl(
@@ -713,7 +718,7 @@ class BinSnappingEstimator(BaseNumeraiEstimator):
         y: Any,
         sample_weight: Optional[Any] = None,
         eras: Optional[Any] = None,
-    ) -> "BinSnappingEstimator":
+    ) -> "BestBinLookup":
         features_df, _, target_values, _, sample_weights, era_values = self._prepare_fit_inputs(
             X, y, sample_weight=sample_weight, eras=eras, return_matrix=False
         )
@@ -815,7 +820,7 @@ class BinSnappingEstimator(BaseNumeraiEstimator):
         bin_table = getattr(self, "bin_table_", None)
         names = getattr(self, "selected_feature_names_", None)
         if bin_table is None or names is None:
-            raise AttributeError("BinSnappingEstimator must be fitted before accessing lookup_table_.")
+            raise AttributeError("BestBinLookup must be fitted before accessing lookup_table_.")
         n_bins = int(bin_table.shape[1])
         built = {
             names[feature_pos]: {bin_index: float(bin_table[feature_pos, bin_index]) for bin_index in range(n_bins)}
@@ -829,7 +834,7 @@ class BinSnappingEstimator(BaseNumeraiEstimator):
         if aborted is not None:
             return aborted
         if not hasattr(self, "bin_table_"):
-            raise ValueError("BinSnappingEstimator must be fitted before calling predict.")
+            raise ValueError("BestBinLookup must be fitted before calling predict.")
         features_df, era_values = self._prepare_predict_df(X)
         selected_cols = list(self.selected_feature_names_)
         sub_df = features_df[selected_cols]
@@ -852,7 +857,7 @@ class BinSnappingEstimator(BaseNumeraiEstimator):
         return self._apply_prediction_transform(raw_pred, era_values)
 
 
-class LagReversalEstimator(BaseNumeraiEstimator):
+class AutoCorrFlip(BaseNumeraiEstimator):
     """Child Class — Baseline E: Era lag-autocorrelation/PACF sign-inversion & shrinkage weighted feature sum estimator."""
 
     def __init__(
@@ -874,7 +879,7 @@ class LagReversalEstimator(BaseNumeraiEstimator):
         bias_correction: Optional[str] = None,
         walk_forward_step_eras: Optional[int] = None,
         walk_forward_window: str = "expanding",
-        target_horizon_eras: int = 4,
+        target_horizon_eras: int = 12,
         era_stride: int = 1,
         era_col: str = "era",
         target_col: str = "target",
@@ -913,14 +918,14 @@ class LagReversalEstimator(BaseNumeraiEstimator):
         y: Any,
         sample_weight: Optional[Any] = None,
         eras: Optional[Any] = None,
-    ) -> "LagReversalEstimator":
+    ) -> "AutoCorrFlip":
         return self._fit_with_fail_safe(
             self._fit_impl,
             X,
             y,
             sample_weight=sample_weight,
             eras=eras,
-            context="LagReversalEstimator.fit",
+            context="AutoCorrFlip.fit",
         )
 
     def _fit_impl(
@@ -929,14 +934,14 @@ class LagReversalEstimator(BaseNumeraiEstimator):
         y: Any,
         sample_weight: Optional[Any] = None,
         eras: Optional[Any] = None,
-    ) -> "LagReversalEstimator":
+    ) -> "AutoCorrFlip":
         _, raw_features, target_values, feature_names, sample_weights, era_values = self._prepare_fit_inputs(
             X, y, sample_weight=sample_weight, eras=eras
         )
         n_features = len(feature_names)
         check_memory_budget(
             len(raw_features) * n_features * 8,
-            context="LagReversalEstimator.fit",
+            context="AutoCorrFlip.fit",
         )
         finite_mask = np.isfinite(raw_features)
         if sample_weights is not None:
@@ -1121,7 +1126,7 @@ class LagReversalEstimator(BaseNumeraiEstimator):
         if aborted is not None:
             return aborted
         if not hasattr(self, "weights_"):
-            raise ValueError("LagReversalEstimator must be fitted before calling predict.")
+            raise ValueError("AutoCorrFlip must be fitted before calling predict.")
         features_df, era_values = self._prepare_predict_df(X)
         n_rows = len(features_df)
         active_idx = np.flatnonzero(np.abs(self.weights_) > 0.0)
@@ -1156,7 +1161,7 @@ class LagReversalEstimator(BaseNumeraiEstimator):
         return self._apply_prediction_transform(raw_pred, era_values)
 
 
-class PersistenceEstimator(BaseNumeraiEstimator):
+class LocalTickerTarget(BaseNumeraiEstimator):
     """Child Class — Brownlee Persistence Baseline: predicts each ticker's last settled target, trailing rolling target mean, expanding mean, or Zero-Rule global mean.
 
     Decoupled from `NumeraiExtractions` when `extractor=None` so CV search does not waste trials on feature extraction parameters.
@@ -1179,7 +1184,7 @@ class PersistenceEstimator(BaseNumeraiEstimator):
         bias_correction: Optional[str] = None,
         walk_forward_step_eras: Optional[int] = None,
         walk_forward_window: str = "expanding",
-        target_horizon_eras: int = 4,
+        target_horizon_eras: int = 12,
         era_stride: int = 1,
         era_col: str = "era",
         target_col: str = "target",
@@ -1289,14 +1294,14 @@ class PersistenceEstimator(BaseNumeraiEstimator):
         y: Any,
         sample_weight: Optional[Any] = None,
         eras: Optional[Any] = None,
-    ) -> "PersistenceEstimator":
+    ) -> "LocalTickerTarget":
         return self._fit_with_fail_safe(
             self._fit_impl,
             X,
             y,
             sample_weight=sample_weight,
             eras=eras,
-            context="PersistenceEstimator.fit",
+            context="LocalTickerTarget.fit",
         )
 
     def _fit_impl(
@@ -1305,7 +1310,7 @@ class PersistenceEstimator(BaseNumeraiEstimator):
         y: Any,
         sample_weight: Optional[Any] = None,
         eras: Optional[Any] = None,
-    ) -> "PersistenceEstimator":
+    ) -> "LocalTickerTarget":
         X_df = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
         if self.target_col and self.target_col in X_df.columns:
             target_values = pd.to_numeric(X_df[self.target_col], errors="coerce").fillna(0.5).to_numpy(dtype=np.float64)
@@ -1350,7 +1355,7 @@ class PersistenceEstimator(BaseNumeraiEstimator):
         mode = "none" if self.persistence_mode is None else str(self.persistence_mode).strip().lower()
         self.active_persistence_mode_ = mode
         raw_lag = int(self.persistence_lag) if self.persistence_lag not in (None, "none", "None", "", 0) else 0
-        horizon_lag = max(1, int(self.target_horizon_eras or 4))
+        horizon_lag = max(1, int(self.target_horizon_eras or 12))
         self.effective_lag_eras_ = max(horizon_lag, raw_lag)
         self.effective_window_eras_ = max(
             1, int(self.persistence_window if self.persistence_window not in (None, "none", "None", "", 0) else 4)
@@ -1444,7 +1449,7 @@ class PersistenceEstimator(BaseNumeraiEstimator):
         if aborted is not None:
             return aborted
         if not hasattr(self, "global_mean_"):
-            raise ValueError("PersistenceEstimator must be fitted before calling predict.")
+            raise ValueError("LocalTickerTarget must be fitted before calling predict.")
         X_df = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
         era_values = (
             pd.to_numeric(X_df[self.era_col], errors="coerce").fillna(1).to_numpy(dtype=np.int32)
@@ -1455,10 +1460,414 @@ class PersistenceEstimator(BaseNumeraiEstimator):
         return self._apply_prediction_transform(raw_pred, era_values)
 
 
-BaseNumeraiBaseline = BaseNumeraiEstimator
-BinSnappingBaseline = BinSnappingEstimator
-LagReversalBaseline = LagReversalEstimator
-PersistenceBaseline = PersistenceEstimator
+class RandomNoiseFloor(BaseNumeraiEstimator):
+    """Child Class — Zero-Skill Baseline: random uniform or target-permuted rankings for noise-floor sanity checks."""
+
+    VALID_SHUFFLE_MODES = ("uniform", "permute_target")
+
+    def __init__(
+        self,
+        shuffle_mode: str = "uniform",
+        prediction_transform: Optional[str] = None,
+        bias_correction: Optional[str] = None,
+        era_stride: int = 1,
+        era_col: str = "era",
+        target_col: str = "target",
+        verbose: int = 0,
+        random_state: int = 42,
+    ):
+        super().__init__(
+            extractor=None,
+            top_k=None,
+            correlation_method=None,
+            abs_corr=False,
+            era_weighting=None,
+            recency_decay=None,
+            prediction_transform=prediction_transform,
+            bias_correction=bias_correction,
+            walk_forward_step_eras=None,
+            walk_forward_window="expanding",
+            target_horizon_eras=12,
+            era_stride=era_stride,
+            era_col=era_col,
+            target_col=target_col,
+            verbose=verbose,
+            random_state=random_state,
+        )
+        self.shuffle_mode = shuffle_mode
+
+    def _generate_random_predictions(self, n_samples: int, *, seed_offset: int = 0) -> np.ndarray:
+        """Draw reproducible zero-skill predictions according to `shuffle_mode`."""
+        if n_samples <= 0:
+            return np.zeros(0, dtype=np.float64)
+        mode = str(self.shuffle_mode or "uniform").strip().lower()
+        if mode not in self.VALID_SHUFFLE_MODES:
+            raise ValueError(
+                f"Unsupported shuffle_mode {self.shuffle_mode!r}; expected one of {self.VALID_SHUFFLE_MODES}."
+            )
+        seed = None if self.random_state is None else int(self.random_state) + int(seed_offset)
+        rng = np.random.default_rng(seed)
+        if mode == "uniform":
+            return rng.uniform(0.0, 1.0, size=n_samples).astype(np.float64)
+        pool = getattr(self, "target_pool_", None)
+        if pool is None or len(pool) == 0:
+            return rng.uniform(0.0, 1.0, size=n_samples).astype(np.float64)
+        replace = n_samples > len(pool)
+        return rng.choice(pool, size=n_samples, replace=replace).astype(np.float64)
+
+    def fit(self, X: Any, y: Any, **fit_params: Any) -> "RandomNoiseFloor":
+        """Record target distribution (for `permute_target` mode) and fit optional bias correction."""
+        mode = str(self.shuffle_mode or "uniform").strip().lower()
+        if mode not in self.VALID_SHUFFLE_MODES:
+            raise ValueError(
+                f"Unsupported shuffle_mode {self.shuffle_mode!r}; expected one of {self.VALID_SHUFFLE_MODES}."
+            )
+        X_df = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        y_arr = np.asarray(y, dtype=np.float64).ravel()
+        finite_y = y_arr[np.isfinite(y_arr)]
+        self.global_mean_ = float(np.mean(finite_y)) if len(finite_y) > 0 else 0.5
+        self.target_pool_ = finite_y.astype(np.float32) if len(finite_y) > 0 else np.array([0.5], dtype=np.float32)
+        era_values = (
+            pd.to_numeric(X_df[self.era_col], errors="coerce").fillna(1).to_numpy(dtype=np.int32)
+            if self.era_col in X_df.columns
+            else None
+        )
+        raw_train_pred = self._generate_random_predictions(len(X_df), seed_offset=0)
+        self._fit_bias_correction(y_arr, raw_train_pred, era_values)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        """Generate reproducible random predictions for `X`."""
+        aborted = self._aborted_predict(X)
+        if aborted is not None:
+            return aborted
+        if not hasattr(self, "global_mean_"):
+            raise ValueError("RandomNoiseFloor must be fitted before calling predict.")
+        X_df = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
+        era_values = (
+            pd.to_numeric(X_df[self.era_col], errors="coerce").fillna(1).to_numpy(dtype=np.int32)
+            if self.era_col in X_df.columns
+            else None
+        )
+        raw_pred = self._generate_random_predictions(len(X_df), seed_offset=1)
+        return self._apply_prediction_transform(raw_pred, era_values)
+
+
+class GlobalTickerTarget(BaseNumeraiEstimator):
+    """Child Class — Global Target Mean (Zero-Rule) baseline predicting the training target mean."""
+
+    def __init__(
+        self,
+        era_weighting: Optional[str] = None,
+        recency_decay: Optional[float] = 0.005,
+        prediction_transform: Optional[str] = None,
+        bias_correction: Optional[str] = None,
+        walk_forward_step_eras: Optional[int] = None,
+        walk_forward_window: str = "expanding",
+        target_horizon_eras: int = 12,
+        era_stride: int = 1,
+        era_col: str = "era",
+        target_col: str = "target",
+        verbose: int = 0,
+        random_state: int = 42,
+    ):
+        super().__init__(
+            extractor=None,
+            top_k=None,
+            correlation_method=None,
+            abs_corr=False,
+            era_weighting=era_weighting,
+            recency_decay=recency_decay,
+            prediction_transform=prediction_transform,
+            bias_correction=bias_correction,
+            walk_forward_step_eras=walk_forward_step_eras,
+            walk_forward_window=walk_forward_window,
+            target_horizon_eras=target_horizon_eras,
+            era_stride=era_stride,
+            era_col=era_col,
+            target_col=target_col,
+            verbose=verbose,
+            random_state=random_state,
+        )
+
+    def get_params(self, deep: bool = True) -> Dict[str, Any]:
+        return BaseEstimator.get_params(self, deep=deep)
+
+    def fit(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "GlobalTickerTarget":
+        return self._fit_with_fail_safe(
+            self._fit_impl,
+            X,
+            y,
+            sample_weight=sample_weight,
+            eras=eras,
+            context="GlobalTickerTarget.fit",
+        )
+
+    def _fit_impl(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "GlobalTickerTarget":
+        X_df, _, target_values, _, weights, era_values = self._prepare_fit_inputs(
+            X, y, sample_weight=sample_weight, eras=eras, return_matrix=False
+        )
+        finite_mask = np.isfinite(target_values)
+        if np.any(finite_mask):
+            if weights is not None and float(np.sum(weights[finite_mask])) > 1e-12:
+                self.global_mean_ = float(np.average(target_values[finite_mask], weights=weights[finite_mask]))
+            else:
+                self.global_mean_ = float(np.mean(target_values[finite_mask]))
+        else:
+            self.global_mean_ = 0.5
+        raw_train_pred = np.full(len(X_df), self.global_mean_, dtype=np.float64)
+        self._fit_bias_correction(target_values, raw_train_pred, era_values)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        aborted = self._aborted_predict(X)
+        if aborted is not None:
+            return aborted
+        if not hasattr(self, "global_mean_"):
+            raise ValueError("GlobalTickerTarget must be fitted before calling predict.")
+        X_df, era_values = self._prepare_predict_df(X)
+        raw_pred = np.full(len(X_df), self.global_mean_, dtype=np.float64)
+        return self._apply_prediction_transform(raw_pred, era_values)
+
+
+class SingleBestFeature(BaseNumeraiEstimator):
+    """Child Class — Single Best Feature baseline: selects the highest-correlation feature on train and predicts its signed value."""
+
+    def __init__(
+        self,
+        extractor: Optional[NumeraiExtractions] = None,
+        correlation_method: Optional[str] = "pandas_mean",
+        abs_corr: bool = True,
+        era_weighting: Optional[str] = None,
+        recency_decay: Optional[float] = 0.005,
+        prediction_transform: Optional[str] = None,
+        bias_correction: Optional[str] = None,
+        walk_forward_step_eras: Optional[int] = None,
+        walk_forward_window: str = "expanding",
+        target_horizon_eras: int = 12,
+        era_stride: int = 1,
+        era_col: str = "era",
+        target_col: str = "target",
+        verbose: int = 0,
+        random_state: int = 42,
+    ):
+        super().__init__(
+            extractor=extractor,
+            top_k=1,
+            correlation_method=correlation_method,
+            abs_corr=abs_corr,
+            era_weighting=era_weighting,
+            recency_decay=recency_decay,
+            prediction_transform=prediction_transform,
+            bias_correction=bias_correction,
+            walk_forward_step_eras=walk_forward_step_eras,
+            walk_forward_window=walk_forward_window,
+            target_horizon_eras=target_horizon_eras,
+            era_stride=era_stride,
+            era_col=era_col,
+            target_col=target_col,
+            verbose=verbose,
+            random_state=random_state,
+        )
+
+    def fit(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "SingleBestFeature":
+        return self._fit_with_fail_safe(
+            self._fit_impl,
+            X,
+            y,
+            sample_weight=sample_weight,
+            eras=eras,
+            context="SingleBestFeature.fit",
+        )
+
+    def _fit_impl(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "SingleBestFeature":
+        features_df, X_mat, target_values, feature_cols, _, era_values = self._prepare_fit_inputs(
+            X, y, sample_weight=sample_weight, eras=eras, return_matrix=True, matrix_dtype=np.float32
+        )
+        if not feature_cols or X_mat is None:
+            raise ValueError("SingleBestFeature requires at least one numeric feature column.")
+        best_feat = str(self.selected_feature_names_[0])
+        best_idx = feature_cols.index(best_feat)
+        self.best_feature_idx_ = best_idx
+        self.best_feature_ = best_feat
+        self.best_corr_ = float(self.selected_corrs_[0])
+        self.best_sign_ = -1.0 if (self.abs_corr and self.best_corr_ < 0.0) else 1.0
+        raw_train_pred = self.best_sign_ * np.nan_to_num(X_mat[:, best_idx].astype(np.float64), nan=0.0)
+        self._fit_bias_correction(target_values, raw_train_pred, era_values)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        aborted = self._aborted_predict(X)
+        if aborted is not None:
+            return aborted
+        if not hasattr(self, "best_feature_idx_"):
+            raise ValueError("SingleBestFeature must be fitted before calling predict.")
+        X_mat, era_values = self._prepare_predict_matrix(X, matrix_dtype=np.float32)
+        raw_pred = self.best_sign_ * X_mat[:, self.best_feature_idx_].astype(np.float64)
+        return self._apply_prediction_transform(raw_pred, era_values)
+
+
+class RidgeBaseline(BaseNumeraiEstimator):
+    """Child Class — L2-Regularized Linear Baseline (`sklearn.linear_model.Ridge`) with fold-safe standardization."""
+
+    def __init__(
+        self,
+        extractor: Optional[NumeraiExtractions] = None,
+        alpha: float = 100.0,
+        top_k: Optional[int] = None,
+        correlation_method: Optional[str] = "pandas_mean",
+        abs_corr: bool = True,
+        era_weighting: Optional[str] = None,
+        recency_decay: Optional[float] = 0.005,
+        prediction_transform: Optional[str] = None,
+        bias_correction: Optional[str] = None,
+        walk_forward_step_eras: Optional[int] = None,
+        walk_forward_window: str = "expanding",
+        target_horizon_eras: int = 12,
+        era_stride: int = 1,
+        era_col: str = "era",
+        target_col: str = "target",
+        verbose: int = 0,
+        random_state: int = 42,
+    ):
+        super().__init__(
+            extractor=extractor,
+            top_k=top_k,
+            correlation_method=correlation_method,
+            abs_corr=abs_corr,
+            era_weighting=era_weighting,
+            recency_decay=recency_decay,
+            prediction_transform=prediction_transform,
+            bias_correction=bias_correction,
+            walk_forward_step_eras=walk_forward_step_eras,
+            walk_forward_window=walk_forward_window,
+            target_horizon_eras=target_horizon_eras,
+            era_stride=era_stride,
+            era_col=era_col,
+            target_col=target_col,
+            verbose=verbose,
+            random_state=random_state,
+        )
+        self.alpha = float(alpha)
+
+    def fit(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "RidgeBaseline":
+        return self._fit_with_fail_safe(
+            self._fit_impl,
+            X,
+            y,
+            sample_weight=sample_weight,
+            eras=eras,
+            context="RidgeBaseline.fit",
+        )
+
+    def _fit_impl(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "RidgeBaseline":
+        _, X_mat, target_values, feature_cols, weights, era_values = self._prepare_fit_inputs(
+            X, y, sample_weight=sample_weight, eras=eras, return_matrix=True, matrix_dtype=np.float32
+        )
+        if not feature_cols or X_mat is None:
+            raise ValueError("RidgeBaseline requires at least one numeric feature column.")
+
+        col_pos = {str(c): i for i, c in enumerate(feature_cols)}
+        sel_names = [str(c) for c in self.selected_feature_names_ if str(c) in col_pos]
+        sel_idx = np.asarray([col_pos[c] for c in sel_names], dtype=np.int64)
+
+        self.selected_indices_ = sel_idx
+        self.selected_features_ = sel_names
+
+        X_sel = np.nan_to_num(X_mat[:, sel_idx].astype(np.float64), nan=0.0)
+        y_arr = target_values.astype(np.float64)
+        w = np.ones(len(y_arr), dtype=np.float64) if weights is None else np.maximum(np.asarray(weights, dtype=np.float64).ravel(), 0.0)
+        w_sum = float(np.sum(w))
+        if w_sum <= 1e-12:
+            w = np.ones(len(y_arr), dtype=np.float64)
+            w_sum = float(len(y_arr))
+        w_norm = w / w_sum
+
+        self.feature_mean_ = np.sum(X_sel * w_norm[:, None], axis=0)
+        X_c = X_sel - self.feature_mean_
+        self.feature_scale_ = np.sqrt(np.sum((X_c * X_c) * w_norm[:, None], axis=0))
+        self.feature_scale_ = np.where(self.feature_scale_ > 1e-12, self.feature_scale_, 1.0)
+        X_scaled = X_c / self.feature_scale_
+
+        self.intercept_ = float(np.sum(y_arr * w_norm))
+        y_c = y_arr - self.intercept_
+        sqrt_w = np.sqrt(w)
+        Xw = X_scaled * sqrt_w[:, None]
+        yw = y_c * sqrt_w
+        n_feat = Xw.shape[1]
+        gram = Xw.T @ Xw + max(1e-6, float(self.alpha)) * np.eye(n_feat, dtype=np.float64)
+        self.coef_ = np.linalg.solve(gram, Xw.T @ yw)
+
+        self.feature_summary_df_ = (
+            pd.DataFrame({"feature": self.selected_features_, "coef": self.coef_, "abs_coef": np.abs(self.coef_)})
+            .sort_values("abs_coef", ascending=False)
+            .reset_index(drop=True)
+        )
+        raw_train_pred = self.intercept_ + X_scaled @ self.coef_
+        self._fit_bias_correction(target_values, raw_train_pred, era_values)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        aborted = self._aborted_predict(X)
+        if aborted is not None:
+            return aborted
+        if not hasattr(self, "coef_"):
+            raise ValueError("RidgeBaseline must be fitted before calling predict.")
+        X_mat, era_values = self._prepare_predict_matrix(X, matrix_dtype=np.float32)
+        X_sel = np.nan_to_num(X_mat[:, self.selected_indices_].astype(np.float64), nan=0.0)
+        X_scaled = (X_sel - self.feature_mean_) / self.feature_scale_
+        raw_pred = self.intercept_ + X_scaled @ self.coef_
+        return self._apply_prediction_transform(raw_pred, era_values)
+
+
+
+
+def evaluate_oracle_sanity_bounds(
+    y_validation: pd.Series,
+    validation_eras: pd.Series,
+    *,
+    X_validation: Optional[pd.DataFrame] = None,
+    feature_columns: Optional[List[str]] = None,
+    val_era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    score_version: str = "v1_skepta",
+    random_state: int = 42,
+    verbose: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Compute theoretical Oracle (+1.0 CORR) and Anti-Oracle (-1.0 CORR) upper/lower sanity bounds."""
+    from utils import compute_deflated_sharpe_ratio, evaluate_numerai_predictions, simulate_stake_pnl
+
+    y_arr = np.asarray(y_validation, dtype=np.float64).ravel()
+    bounds: Dict[str, Dict[str, Any]] = {}
+    for label, preds in (
+        ("Oracle Ceiling [Upper Bound]", y_arr),
+        ("Anti-Oracle [Lower Bound]", -y_arr),
+    ):
+        eval_res = evaluate_numerai_predictions(
+            y_validation,
+            preds,
+            eras=validation_eras,
+            features_df=X_validation,
+            feature_columns=feature_columns,
+            label=label,
+            verbose=verbose,
+        )
+        pnl_res = simulate_stake_pnl(eval_res["numerai_era_corrs"], era_dates=val_era_dates)
+        dsr_info = compute_deflated_sharpe_ratio(
+            eval_res["numerai_era_corrs"],
+            np.array([eval_res["numerai_sharpe"]], dtype=np.float64),
+            random_state=random_state,
+        )
+        bounds[label] = _build_baseline_result_entry(
+            variant_name=label,
+            train_eval=eval_res,
+            val_eval=eval_res,
+            val_preds=preds,
+            val_pnl=pnl_res,
+            val_dsr_info=dsr_info,
+            score_version=str(score_version),
+            estimator_params={"sanity_bound": True},
+        )
+    return bounds
 
 
 def _build_baseline_result_entry(
@@ -1665,7 +2074,7 @@ def run_baseline(
     n_jobs: int = 1,
     walk_forward_step_eras: int = 52,
     walk_forward_window: str = "expanding",
-    target_horizon_eras: int = 4,
+    target_horizon_eras: int = 12,
     era_stride: int = 4,
     error_bin_config: Optional[Dict[str, Any]] = None,
     extraction_cache_config: Optional[Dict[str, Any]] = None,
@@ -1720,15 +2129,6 @@ def run_baseline(
     )
     del default_model, train_preds
 
-    if eval_mode in ("static", "both"):
-        default_variant_name = f"{baseline_name} [Default]"
-        results_entries[default_variant_name] = _build_baseline_result_entry(
-            variant_name=default_variant_name, train_eval=train_eval, val_eval=val_eval, val_preds=val_preds,
-            val_pnl=simulate_stake_pnl(val_eval["numerai_era_corrs"], era_dates=val_era_dates),
-            val_dsr_info=compute_deflated_sharpe_ratio(val_eval["numerai_era_corrs"], [val_eval["numerai_sharpe"]]),
-            score_version=str(score_version), estimator_params=default_params,
-        )
-
     cv_results_df, best_params, search_summary_row, effective_ver = _run_baseline_cv_phase(
         baseline_name, pipeline, param_space, X_train, y_train, train_eras,
         search_mode=search_mode, score_version=score_version, cv_object=cv_object,
@@ -1755,6 +2155,15 @@ def run_baseline(
         else np.array([tuned_val_eval["numerai_sharpe"]], dtype=np.float64)
     )
     trials_matrix = cv_results_df.attrs.get("trials_era_corrs_df")
+
+    if eval_mode in ("static", "both"):
+        default_variant_name = f"{baseline_name} [Default]"
+        results_entries[default_variant_name] = _build_baseline_result_entry(
+            variant_name=default_variant_name, train_eval=train_eval, val_eval=val_eval, val_preds=val_preds,
+            val_pnl=simulate_stake_pnl(val_eval["numerai_era_corrs"], era_dates=val_era_dates),
+            val_dsr_info=compute_deflated_sharpe_ratio(val_eval["numerai_era_corrs"], trial_srs, trials_matrix=trials_matrix, random_state=random_state),
+            score_version=str(score_version), estimator_params=default_params,
+        )
 
     if eval_mode in ("static", "both"):
         tuned_variant_name = f"{baseline_name} [Tuned]"
@@ -1818,7 +2227,10 @@ def extract_baseline_interpretability(
     artifacts: Dict[str, Any] = {}
     cap = max(1, int(top_n))
 
-    key_bin = _resolve_baseline_artifact_key(fitted_models, ("Bin-Snapping", "Baseline A (Bin-Snapping)"))
+    key_bin = _resolve_baseline_artifact_key(
+        fitted_models,
+        ("BestBinLookup",),
+    )
     if key_bin is not None:
         est_a = fitted_models[key_bin].named_steps["estimator"]
         lookup_df = pd.DataFrame(est_a.lookup_table_).T
@@ -1840,7 +2252,10 @@ def extract_baseline_interpretability(
             ),
         }
 
-    key_lag = _resolve_baseline_artifact_key(fitted_models, ("Lag-Reversal", "Baseline E (Lag-Reversal)"))
+    key_lag = _resolve_baseline_artifact_key(
+        fitted_models,
+        ("AutoCorrFlip",),
+    )
     if key_lag is not None:
         est_e = fitted_models[key_lag].named_steps["estimator"]
         artifacts[key_lag] = {
@@ -1856,7 +2271,10 @@ def extract_baseline_interpretability(
             ),
         }
 
-    key_pers = _resolve_baseline_artifact_key(fitted_models, ("Persistence", "Baseline P (Persistence)"))
+    key_pers = _resolve_baseline_artifact_key(
+        fitted_models,
+        ("LocalTickerTarget",),
+    )
     if key_pers is not None:
         est_p = fitted_models[key_pers].named_steps["estimator"]
         artifacts[key_pers] = {
@@ -1866,6 +2284,36 @@ def extract_baseline_interpretability(
             "tracked_tickers": int(len(est_p.ticker_lookup_)),
             "persistence_table_df": est_p.persistence_table_.head(min(15, cap)).copy(),
         }
+
+    key_sbf = _resolve_baseline_artifact_key(fitted_models, ("SingleBestFeature",))
+    if key_sbf is not None:
+        est_sbf = fitted_models[key_sbf].named_steps["estimator"]
+        artifacts[key_sbf] = {
+            "best_feature": str(est_sbf.best_feature_),
+            "best_corr": float(est_sbf.best_corr_),
+            "best_sign": float(est_sbf.best_sign_),
+        }
+
+    key_ridge = _resolve_baseline_artifact_key(fitted_models, ("RidgeBaseline",))
+    if key_ridge is not None:
+        est_r = fitted_models[key_ridge].named_steps["estimator"]
+        artifacts[key_ridge] = {
+            "alpha": float(est_r.alpha),
+            "n_features": int(len(est_r.selected_features_)),
+            "feature_summary_df": est_r.feature_summary_df_.head(cap).copy(),
+            "share_summary": build_feature_importance_share_and_group_summary(
+                est_r.feature_summary_df_,
+                feature_col="feature",
+                importance_col="coef",
+                feature_groups=feature_groups,
+                top_n=cap,
+            ),
+        }
+
+    key_global = _resolve_baseline_artifact_key(fitted_models, ("GlobalTickerTarget",))
+    if key_global is not None:
+        est_g = fitted_models[key_global].named_steps["estimator"]
+        artifacts[key_global] = {"global_mean": float(est_g.global_mean_)}
 
     return artifacts
 
@@ -1886,33 +2334,60 @@ def display_baseline_interpretability(
     except ImportError:
         plt = None
 
-    key_bin = _resolve_baseline_artifact_key(interpretability, ("Bin-Snapping", "Baseline A (Bin-Snapping)"))
+    key_bin = _resolve_baseline_artifact_key(
+        interpretability,
+        ("BestBinLookup",),
+    )
     if key_bin is not None:
         info_a = interpretability[key_bin]
         lookup_table_df = info_a["lookup_table_df"]
         display_compact_dataframe(
             lookup_table_df.head(15),
-            title=f"Bin-Snapping Learned Lookup Table (top {info_a['total_features']} features):",
+            title=f"{key_bin} Learned Lookup Table (top {info_a['total_features']} features):",
         )
 
-    key_lag = _resolve_baseline_artifact_key(interpretability, ("Lag-Reversal", "Baseline E (Lag-Reversal)"))
+    key_lag = _resolve_baseline_artifact_key(
+        interpretability,
+        ("AutoCorrFlip",),
+    )
     if key_lag is not None:
         info_e = interpretability[key_lag]
         print(
-            f"Lag-Reversal Signal Rules | kept (+1)={info_e['n_kept_signals']} | "
+            f"{key_lag} Signal Rules | kept (+1)={info_e['n_kept_signals']} | "
             f"inverted (-1)={info_e['n_inverted_signals']}"
         )
         display_compact_dataframe(info_e["rule_summary_df"].head(20))
 
-    key_pers = _resolve_baseline_artifact_key(interpretability, ("Persistence", "Baseline P (Persistence)"))
+    key_pers = _resolve_baseline_artifact_key(
+        interpretability,
+        ("LocalTickerTarget",),
+    )
     if key_pers is not None:
         info_p = interpretability[key_pers]
         print(
-            f"Persistence | mode={info_p['persistence_mode']} | "
+            f"{key_pers} | mode={info_p['persistence_mode']} | "
             f"lag={info_p['persistence_lag']} | global_mean={info_p['global_mean']:.4f} | "
             f"tracked_tickers={info_p['tracked_tickers']}"
         )
         display_compact_dataframe(info_p["persistence_table_df"].head(15))
+
+    key_sbf = _resolve_baseline_artifact_key(interpretability, ("SingleBestFeature",))
+    if key_sbf is not None:
+        info_sbf = interpretability[key_sbf]
+        print(
+            f"{key_sbf} | best_feature={info_sbf['best_feature']} | "
+            f"train_corr={info_sbf['best_corr']:+.5f} | sign={info_sbf['best_sign']:+.0f}"
+        )
+
+    key_ridge = _resolve_baseline_artifact_key(interpretability, ("RidgeBaseline",))
+    if key_ridge is not None:
+        info_r = interpretability[key_ridge]
+        print(f"{key_ridge} | alpha={info_r['alpha']:.4g} | features={info_r['n_features']}")
+        display_compact_dataframe(info_r["feature_summary_df"].head(20))
+
+    key_global = _resolve_baseline_artifact_key(interpretability, ("GlobalTickerTarget",))
+    if key_global is not None:
+        print(f"{key_global} | global_mean={interpretability[key_global]['global_mean']:.4f}")
 
     if plt is not None:
         out_dir = Path(results_dir) if results_dir is not None else None

@@ -37,7 +37,7 @@ from afml_utils import (
     purge_train_before_validation,
     summarize_afml_backtest_diagnostics,
 )
-from baseline_utils import BinSnappingEstimator
+from baseline_utils import BestBinLookup
 
 
 class TestPurgedCVAndPurging(unittest.TestCase):
@@ -254,7 +254,7 @@ class TestNeutralizationAndSharpeDiagnostics(unittest.TestCase):
 
         # Put the injected signal feature in cluster 0 and noise features in cluster 1
         clusters = {0: [feat_cols[0]], 1: feat_cols[1:]}
-        est = BinSnappingEstimator(top_k=6, correlation_method="pandas_mean")
+        est = BestBinLookup(top_k=6, correlation_method="pandas_mean")
         mda_df = compute_clustered_mda(
             est,
             df[["era"] + feat_cols],
@@ -343,6 +343,16 @@ class TestNeutralizationAndSharpeDiagnostics(unittest.TestCase):
             neg_meta = plot_afml_backtest_story(neg_corrs, neg_summary, title="Weak")
             self.assertFalse(neg_meta["track_record_sufficient"])
         plt.close("all")
+
+    def test_purge_fallback_emits_warning_on_tiny_panel(self) -> None:
+        import warnings
+        df = pd.DataFrame({"era": np.repeat(np.arange(1, 7), 4), "x": np.arange(24, dtype=float)})
+        cv = PurgedEraKFold(n_splits=3, purge_eras=10, embargo_eras=2)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            splits = list(cv.split(df, groups=df["era"]))
+        self.assertGreater(len(splits), 0)
+        self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
 
 
 if __name__ == "__main__":
