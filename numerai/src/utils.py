@@ -4994,8 +4994,10 @@ def plot_stake_pnl_monte_carlo_overlay(
         return
 
     start_cap = float(primary_mc.get("start_capital", 1000.0))
-    p_color, b_color = "#1d4ed8", "#64748b"
-    p_fill, b_fill = "#3b82f6", "#94a3b8"
+    p_dist_fill, p_dist_line = "#10b981", "#047857"
+    b_dist_fill, b_dist_line = "#f59e0b", "#b45309"
+    p_fan_fill, p_fan_line = "#8b5cf6", "#6d28d9"
+    b_fan_fill, b_fan_line = "#fb923c", "#ea580c"
 
     # 1) Final Wallet Distribution Overlay
     fig1, ax1 = plt.subplots(figsize=(13.5, 5.2), facecolor="white")
@@ -5004,13 +5006,13 @@ def plot_stake_pnl_monte_carlo_overlay(
     f_min, f_max = float(np.min(combined_f)), float(np.max(combined_f))
     span = max(f_max - f_min, start_cap * 0.05)
     bins = np.linspace(max(0.0, f_min - 0.04 * span), f_max + 0.04 * span, 36)
-    ax1.hist(b_finals, bins=bins, color=b_fill, alpha=0.45, edgecolor="white", label=f"{baseline_label} (P(Profit)={float(baseline_mc.get('mc_prob_profit_pct', 0.0)):.1f}%)")
-    ax1.hist(p_finals, bins=bins, color=p_fill, alpha=0.52, edgecolor="white", label=f"{primary_label} (P(Profit)={float(primary_mc.get('mc_prob_profit_pct', 0.0)):.1f}%)")
+    ax1.hist(b_finals, bins=bins, color=b_dist_fill, alpha=0.45, edgecolor="white", label=f"{baseline_label} (P(Profit)={float(baseline_mc.get('mc_prob_profit_pct', 0.0)):.1f}%)")
+    ax1.hist(p_finals, bins=bins, color=p_dist_fill, alpha=0.52, edgecolor="white", label=f"{primary_label} (P(Profit)={float(primary_mc.get('mc_prob_profit_pct', 0.0)):.1f}%)")
     p_med = float(primary_mc.get("mc_median_final_stake", np.median(p_finals)))
     b_med = float(baseline_mc.get("mc_median_final_stake", np.median(b_finals)))
     ax1.axvline(start_cap, color="#0f172a", linestyle="--", linewidth=1.6, label=f"Start (£{start_cap:,.0f})")
-    ax1.axvline(b_med, color=b_color, linestyle="-.", linewidth=2.0, label=f"{baseline_label} Median (£{b_med:,.2f})")
-    ax1.axvline(p_med, color=p_color, linestyle="-", linewidth=2.3, label=f"{primary_label} Median (£{p_med:,.2f})")
+    ax1.axvline(b_med, color=b_dist_line, linestyle="-.", linewidth=2.0, label=f"{baseline_label} Median (£{b_med:,.2f})")
+    ax1.axvline(p_med, color=p_dist_line, linestyle="-", linewidth=2.3, label=f"{primary_label} Median (£{p_med:,.2f})")
     ax1.xaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
     ax1.set_xlabel("Final One-Wallet Balance (£)")
     ax1.set_ylabel("Simulated Paths")
@@ -5029,8 +5031,8 @@ def plot_stake_pnl_monte_carlo_overlay(
     path_specs = [
         (primary_mc.get("example_winning_path"), "#059669", "-", f"{primary_label} Winning"),
         (primary_mc.get("example_losing_path"), "#dc2626", "-", f"{primary_label} Losing"),
-        (baseline_mc.get("example_winning_path"), "#64748b", "--", f"{baseline_label} Winning"),
-        (baseline_mc.get("example_losing_path"), "#94a3b8", ":", f"{baseline_label} Losing"),
+        (baseline_mc.get("example_winning_path"), "#2563eb", "--", f"{baseline_label} Winning"),
+        (baseline_mc.get("example_losing_path"), "#9333ea", ":", f"{baseline_label} Losing"),
     ]
     path_arrays: List[np.ndarray] = []
     for ex, col, ls, lbl in path_specs:
@@ -5076,10 +5078,10 @@ def plot_stake_pnl_monte_carlo_overlay(
         p_p25, p_p50, p_p75 = np.percentile(p_pnl, [25.0, 50.0, 75.0], axis=0)
 
         ax3.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.3, zorder=2, label="Break-even (£0 P&L)")
-        ax3.fill_between(steps_b, b_p25, b_p75, color=b_fill, alpha=0.22, zorder=1, label=f"{baseline_label} 25th–75th IQR")
-        ax3.plot(steps_b, b_p50, color=b_color, linestyle="-.", linewidth=2.1, zorder=3, label=f"{baseline_label} Median (£{float(b_p50[-1]):+,.2f})")
-        ax3.fill_between(steps_p, p_p25, p_p75, color=p_fill, alpha=0.25, zorder=2, label=f"{primary_label} 25th–75th IQR")
-        ax3.plot(steps_p, p_p50, color=p_color, linestyle="-", linewidth=2.5, zorder=4, label=f"{primary_label} Median (£{float(p_p50[-1]):+,.2f})")
+        ax3.fill_between(steps_b, b_p25, b_p75, color=b_fan_fill, alpha=0.24, zorder=1, label=f"{baseline_label} 25th–75th IQR")
+        ax3.plot(steps_b, b_p50, color=b_fan_line, linestyle="-.", linewidth=2.2, zorder=3, label=f"{baseline_label} Median (£{float(b_p50[-1]):+,.2f})")
+        ax3.fill_between(steps_p, p_p25, p_p75, color=p_fan_fill, alpha=0.26, zorder=2, label=f"{primary_label} 25th–75th IQR")
+        ax3.plot(steps_p, p_p50, color=p_fan_line, linestyle="-", linewidth=2.5, zorder=4, label=f"{primary_label} Median (£{float(p_p50[-1]):+,.2f})")
 
         ax3.yaxis.set_major_formatter(FuncFormatter(_format_signed_gbp_tick))
         ax3.set_xlabel("Simulated Week (Era Step)")
@@ -6772,6 +6774,28 @@ def _compute_live_round_metrics_for_row(
     }
 
 
+def _order_scorecard_with_oracles(
+    df: pd.DataFrame,
+    best_variant_name: Optional[str] = None,
+) -> pd.DataFrame:
+    """Place Oracle Ceiling at top, Anti-Oracle at bottom, and sort remaining experiments by performance."""
+    out = df.copy().reset_index(drop=True)
+    if "variant" not in out.columns or out.empty:
+        return out
+    v_str = out["variant"].astype(str)
+    is_upper = v_str == "Oracle Ceiling [Upper Bound]"
+    is_lower = v_str == "Anti-Oracle [Lower Bound]"
+    is_mid = ~(is_upper | is_lower)
+    mid_df = out.loc[is_mid].copy()
+    if best_variant_name is not None and not mid_df.empty:
+        mid_df["variant"] = np.where(
+            mid_df["variant"].astype(str) == str(best_variant_name),
+            "[WINNER] " + mid_df["variant"].astype(str),
+            mid_df["variant"].astype(str),
+        )
+    return pd.concat([out.loc[is_upper], mid_df, out.loc[is_lower]], axis=0, ignore_index=True)
+
+
 def build_executive_scorecard_tables(
     comparison_df: pd.DataFrame,
     *,
@@ -6794,7 +6818,7 @@ def build_executive_scorecard_tables(
     if comparison_df is None or comparison_df.empty:
         return pd.DataFrame(), pd.DataFrame()
 
-    base = _prioritize_and_mark_winner(comparison_df, best_variant_name=best_variant_name)
+    base = _order_scorecard_with_oracles(comparison_df, best_variant_name=best_variant_name)
     live_round_rows = [
         _compute_live_round_metrics_for_row(base.loc[idx], live_round_eras=live_round_eras)
         for idx in base.index
@@ -6880,7 +6904,7 @@ def build_diagnostics_summary_table(
     if comparison_df is None or comparison_df.empty:
         return pd.DataFrame()
 
-    base = _prioritize_and_mark_winner(comparison_df, best_variant_name=best_variant_name)
+    base = _order_scorecard_with_oracles(comparison_df, best_variant_name=best_variant_name)
     diag_cols = [
         "variant",
         "feature_exposure",
