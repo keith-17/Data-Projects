@@ -4,3 +4,10 @@
 - Never put `import` or `from ... import ...` statements anywhere outside the top imports cell (Cell 1) of any Jupyter notebook. All imports must live at the very top of the notebook.
 - Try not to reinvent the wheel and research packages that can be used for the task and if so how can they be used.
 - If running tests, use a small slice of data like 1%
+- Kaggle CLI & Deployment Targets:
+  - Always use `$env:USERPROFILE\anaconda3\envs\assess_grid_research\Scripts\kaggle.exe` (Kaggle CLI `>= 2.2.5`, OAuth via `~/.kaggle/credentials.json`) for Kaggle pushes and live log streaming (`kaggle kernels logs -f`).
+  - Push `src/*.py` updates to Kaggle dataset `keithmarange/numerai-vadym` before pushing notebooks.
+  - Push notebooks to the exact original Kaggle kernels:
+    - `notebooks/baseline_unity.ipynb` -> `keithmarange/baseline-unity` (`https://www.kaggle.com/code/keithmarange/baseline-unity`)
+    - `notebooks/lightgbm_unity.ipynb` -> `keithmarange/lightgbm-unity` (`https://www.kaggle.com/code/keithmarange/lightgbm-unity`)
+    - `notebooks/minirocket_unity.ipynb` -> `keithmarange/minirocket-is-retep` (`https://www.kaggle.com/code/keithmarange/minirocket-is-retep`)

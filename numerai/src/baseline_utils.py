@@ -414,9 +414,11 @@ class BaseNumeraiEstimator(RegressorMixin, BaseEstimator):
         weights = self._compute_era_weights(era_values, sample_weight, n_samples)
         return features_df, feature_matrix, target_values, feature_names, weights, era_values
 
-    def _prepare_predict_df(self, X: Any) -> Tuple[pd.DataFrame, Optional[np.ndarray]]:
+    def _prepare_predict_df(self, X: Any, require_features: bool = True) -> Tuple[pd.DataFrame, Optional[np.ndarray]]:
         if isinstance(X, pd.DataFrame):
             X_df = X
+        elif not require_features:
+            X_df = pd.DataFrame(index=range(len(X)))
         else:
             arr = np.asarray(X, dtype=np.float32)
             if arr.ndim == 1:
@@ -428,6 +430,8 @@ class BaseNumeraiEstimator(RegressorMixin, BaseEstimator):
             if self.era_col in X_df.columns
             else None
         )
+        if not require_features:
+            return X_df, era_values
         X_proc = self.extractor_.transform(X_df) if getattr(self, "extractor_", None) is not None else X_df
         feature_names = list(self.feature_names_in_)
         raw_df = X_proc[feature_names]
@@ -1629,7 +1633,7 @@ class GlobalTickerTarget(BaseNumeraiEstimator):
             return aborted
         if not hasattr(self, "global_mean_"):
             raise ValueError("GlobalTickerTarget must be fitted before calling predict.")
-        X_df, era_values = self._prepare_predict_df(X)
+        X_df, era_values = self._prepare_predict_df(X, require_features=False)
         raw_pred = np.full(len(X_df), self.global_mean_, dtype=np.float64)
         return self._apply_prediction_transform(raw_pred, era_values)
 

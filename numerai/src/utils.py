@@ -8442,3 +8442,23 @@ def compute_residual_acf_ljungbox(
     lb_df = acorr_ljungbox(s.to_numpy(dtype=np.float64), lags=[eff_lag], return_df=True)
     pval = float(lb_df["lb_pvalue"].to_numpy()[0])
     return {"n_eras": int(len(s)), "lag1_acf": lag1, "ljungbox_pvalue": pval}
+
+
+def estimate_chunk_memory_floor_gb(
+    n_rows: int,
+    n_features: int,
+    input_dtype_bytes: int = 1,
+    work_dtype_bytes: int = 4,
+    copy_multiplier: float = 2.0,
+    overhead_gb: float = 1.5,
+) -> Dict[str, float]:
+    """Estimate resident and transient peak RAM (GB) for a chunked tabular predict step."""
+    bytes_per_gib = float(1024 ** 3)
+    resident_gb = (float(n_rows) * float(n_features) * float(input_dtype_bytes)) / bytes_per_gib
+    upcast_gb = (float(n_rows) * float(n_features) * float(work_dtype_bytes)) / bytes_per_gib
+    projected_peak_gb = resident_gb + (upcast_gb * float(copy_multiplier)) + float(overhead_gb)
+    return {
+        "resident_gb": round(resident_gb, 3),
+        "upcast_gb": round(upcast_gb, 3),
+        "projected_peak_gb": round(projected_peak_gb, 3),
+    }
