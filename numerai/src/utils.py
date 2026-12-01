@@ -8462,3 +8462,355 @@ def estimate_chunk_memory_floor_gb(
         "upcast_gb": round(upcast_gb, 3),
         "projected_peak_gb": round(projected_peak_gb, 3),
     }
+
+
+EXTREME_UNIT_TEST_BOUND_NAMES = frozenset(
+    {
+        "Oracle Ceiling [Upper Bound]",
+        "Anti-Oracle [Lower Bound]",
+    }
+)
+
+
+def is_extreme_unit_test_bound(variant_name: Any, entry: Optional[Mapping[str, Any]] = None) -> bool:
+    """Return True if a variant is a +/-0.9992 unit-test bound that should be excluded from P&L/CORR plots."""
+    if str(variant_name) in EXTREME_UNIT_TEST_BOUND_NAMES:
+        return True
+    if isinstance(entry, Mapping):
+        params = entry.get("estimator_params")
+        if isinstance(params, Mapping) and bool(params.get("extreme_unit_test", False)):
+            return True
+    return False
+
+
+def _resolve_reference_ladder_style(name: str, *, best_variant_name: str) -> Tuple[str, str, float, int]:
+    """Return (color, linestyle, linewidth, zorder) for a curve on the 5-rung reference ladder."""
+    low = name.lower()
+    if name == best_variant_name:
+        return ("#1d4ed8", "-", 2.8, 6)
+    if "calibrated noisy oracle" in low:
+        return ("#059669", "-.", 2.1, 5)
+    if "v6 benchmark ceiling" in low:
+        return ("#0d9488", ":", 2.1, 5)
+    if "randomshuffle" in low:
+        return ("#64748b", "--", 1.8, 3)
+    if "calibrated slow-bleed" in low:
+        return ("#d97706", "--", 2.0, 4)
+    if "v6 regime-inverted" in low:
+        return ("#dc2626", ":", 2.0, 4)
+    return ("#7c3aed", "-", 1.6, 3)
+
+
+def plot_reference_ladder_pnl_overlay(
+    stake_pnl_by_variant: Mapping[str, Mapping[str, Any]],
+    *,
+    best_variant_name: str,
+    title: str = "5-Rung Reference Ladder — Staking P&L (£1,000 Start, Realistic Live)",
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    save_path: Optional[Any] = None,
+    include_variants: Optional[Sequence[str]] = None,
+) -> pd.DataFrame:
+    """Plot a clean-scale £ equity-curve overlay comparing plural elite ceilings, singular winner, noise floor, and slow-bleed floors."""
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter
+
+    if not stake_pnl_by_variant:
+        raise ValueError("stake_pnl_by_variant must contain at least one variant.")
+
+    if include_variants is not None:
+        ordered_names = [
+            v for v in include_variants
+            if v in stake_pnl_by_variant and not is_extreme_unit_test_bound(v)
+        ]
+    else:
+        ordered_names = [
+            v for v in stake_pnl_by_variant.keys()
+            if not is_extreme_unit_test_bound(v)
+        ]
+
+    if not ordered_names:
+        return pd.DataFrame()
+
+    fig, ax = plt.subplots(figsize=(14.5, 5.6), facecolor="white")
+    ax.set_facecolor("white")
+
+    eq_cols: Dict[str, pd.Series] = {}
+    first_eq = None
+    for name in ordered_names:
+        pnl = stake_pnl_by_variant[name]
+        eq = pnl.get("equity_curve")
+        if eq is None or len(eq) == 0:
+            continue
+        eq_s = pd.Series(eq, dtype=np.float64)
+        eq_cols[name] = eq_s
+        if first_eq is None:
+            first_eq = eq_s
+
+    if not eq_cols or first_eq is None:
+        plt.close(fig)
+        return pd.DataFrame()
+
+    eq_df = pd.DataFrame(eq_cols)
+    x_pos = np.arange(len(eq_df), dtype=np.int64)
+    era_labels = eq_df.index.astype(str).to_numpy()
+    tick_step = max(1, len(x_pos) // 10)
+    start_cap = float(stake_pnl_by_variant[ordered_names[0]].get("start_capital", 1000.0))
+    ax.axhline(start_cap, color="#0f172a", linestyle=":", linewidth=1.1, alpha=0.7, zorder=2)
+
+    for name in eq_df.columns:
+        color, linestyle, lw, zord = _resolve_reference_ladder_style(name, best_variant_name=best_variant_name)
+        y_vals = eq_df[name].to_numpy(dtype=np.float64)
+        end_val = float(y_vals[-1]) if len(y_vals) else start_cap
+        ret_pct = ((end_val / max(start_cap, 1e-9)) - 1.0) * 100.0
+        prefix = "[MODEL] " if name == best_variant_name else ""
+        ax.plot(
+            x_pos,
+            y_vals,
+            color=color,
+            linestyle=linestyle,
+            linewidth=lw,
+            alpha=0.95 if name == best_variant_name else 0.88,
+            zorder=zord,
+            label=f"{prefix}{name} (£{end_val:,.0f}, {ret_pct:+.1f}%)",
+        )
+        if name == best_variant_name and len(x_pos) > 0:
+            ax.scatter([x_pos[-1]], [end_val], color=color, edgecolors="white", s=65, zorder=7)
+
+    ax.set_xticks(x_pos[::tick_step])
+    ax.set_xticklabels(era_labels[::tick_step], rotation=40, ha="right", fontsize=8.5)
+    ax.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
+    ax.set_xlabel("Validation Era")
+    ax.set_ylabel("Wallet Equity (£)")
+    ax.set_title(title, fontsize=12.5, fontweight="bold", pad=10)
+    _shade_financial_quarters(ax, x_pos, era_dates=era_dates, era_ids=eq_df.index.to_numpy())
+    ax.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.93, fontsize=8.5)
+
+    fig.tight_layout()
+    if save_path is not None:
+        fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+    return eq_df
+
+
+def compute_walk_forward_yearly_performance(
+    era_corrs: pd.Series,
+    *,
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    pnl_result: Optional[Mapping[str, Any]] = None,
+    total_capital: float = 1000.0,
+) -> pd.DataFrame:
+    """Aggregate walk-forward per-era CORR and staking equity into calendar-year performance metrics."""
+    clean_corrs = pd.Series(era_corrs, dtype=np.float64).dropna()
+    if clean_corrs.empty:
+        return pd.DataFrame()
+
+    if pnl_result is None or pnl_result.get("equity_curve") is None:
+        pnl_result = simulate_stake_pnl(
+            clean_corrs,
+            total_capital=total_capital,
+            concurrent_rounds=12,
+            settlement_rounds=12,
+            payout_factor=0.5,
+            payout_rule="auto",
+            staking_mode="compound",
+            era_dates=era_dates,
+        )
+
+    eq_series = pd.Series(pnl_result["equity_curve"], dtype=np.float64).reindex(clean_corrs.index).ffill()
+    if eq_series.isna().all():
+        eq_series = pd.Series(float(total_capital), index=clean_corrs.index, dtype=np.float64)
+
+    year_labels: List[Any] = []
+    if era_dates is not None:
+        date_map = era_dates.to_dict() if isinstance(era_dates, pd.Series) else dict(era_dates)
+        parsed = pd.to_datetime([date_map.get(idx, pd.NaT) for idx in clean_corrs.index], errors="coerce")
+        if not parsed.isna().all():
+            year_labels = [int(dt.year) if pd.notna(dt) else "Unknown" for dt in parsed]
+
+    if not year_labels:
+        year_labels = [f"Yr {(i // 52) + 1}" for i in range(len(clean_corrs))]
+
+    work_df = pd.DataFrame(
+        {
+            "year": year_labels,
+            "corr": clean_corrs.to_numpy(dtype=np.float64),
+            "equity": eq_series.to_numpy(dtype=np.float64),
+        },
+        index=clean_corrs.index,
+    )
+
+    rows: List[Dict[str, Any]] = []
+    prev_end_eq = float(pnl_result.get("start_capital", total_capital))
+    for yr, grp in work_df.groupby("year", sort=False):
+        c_vals = grp["corr"].to_numpy(dtype=np.float64)
+        e_vals = grp["equity"].to_numpy(dtype=np.float64)
+        n_eras = int(len(c_vals))
+        mean_c = float(np.mean(c_vals))
+        std_c = float(np.std(c_vals, ddof=1)) if n_eras > 1 else 0.0
+        sr = float(mean_c / std_c) if std_c > 1e-12 else 0.0
+        pos_pct = float(np.mean(c_vals > 0.0) * 100.0)
+        cum_c = float(np.sum(c_vals))
+
+        end_eq = float(e_vals[-1])
+        yr_ret_pct = ((end_eq / max(prev_end_eq, 1e-9)) - 1.0) * 100.0
+        running_peak = np.maximum.accumulate(np.concatenate([[prev_end_eq], e_vals]))
+        dd_arr = (np.concatenate([[prev_end_eq], e_vals]) / np.maximum(running_peak, 1e-9) - 1.0) * 100.0
+        yr_max_dd_pct = float(np.min(dd_arr)) if len(dd_arr) else 0.0
+        prev_end_eq = end_eq
+
+        rows.append(
+            {
+                "year": yr,
+                "n_eras": n_eras,
+                "mean_corr": round(mean_c, 4),
+                "corr_std": round(std_c, 4),
+                "sharpe": round(sr, 3),
+                "positive_era_pct": round(pos_pct, 1),
+                "cum_corr": round(cum_c, 3),
+                "year_return_pct": round(yr_ret_pct, 2),
+                "year_max_drawdown_pct": round(yr_max_dd_pct, 2),
+                "year_end_capital_gbp": round(end_eq, 2),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def plot_walk_forward_yearly_performance(
+    era_corrs: pd.Series,
+    *,
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    pnl_result: Optional[Mapping[str, Any]] = None,
+    variant_name: str = "Walk-Forward Model",
+    title: Optional[str] = None,
+    total_capital: float = 1000.0,
+    save_path: Optional[Any] = None,
+) -> pd.DataFrame:
+    """Plot a 4-panel walk-forward performance breakdown by year (Mean CORR, Sharpe, Annual Return vs DD, Positive Era %)."""
+    import matplotlib.pyplot as plt
+
+    yearly_df = compute_walk_forward_yearly_performance(
+        era_corrs,
+        era_dates=era_dates,
+        pnl_result=pnl_result,
+        total_capital=total_capital,
+    )
+    if yearly_df.empty:
+        return yearly_df
+
+    years_str = [str(y) for y in yearly_df["year"].tolist()]
+    x_pos = np.arange(len(years_str), dtype=np.float64)
+
+    fig, axes = plt.subplots(2, 2, figsize=(14.5, 8.5), facecolor="white")
+    fig.suptitle(
+        title or f"Walk-Forward Performance by Year — {variant_name}",
+        fontsize=13.5,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    # Panel A: Mean CORR by Year
+    ax = axes[0, 0]
+    ax.set_facecolor("white")
+    corr_vals = yearly_df["mean_corr"].to_numpy(dtype=np.float64)
+    corr_colors = ["#059669" if v >= 0 else "#dc2626" for v in corr_vals]
+    bars = ax.bar(x_pos, corr_vals, color=corr_colors, alpha=0.88, width=0.62, zorder=3)
+    ax.axhline(0.0, color="#0f172a", linewidth=1.0, zorder=2)
+    ax.axhline(float(np.mean(corr_vals)), color="#2563eb", linestyle="--", linewidth=1.2, label=f"Avg ({np.mean(corr_vals):+.4f})")
+    for bar, val in zip(bars, corr_vals):
+        va = "bottom" if val >= 0 else "top"
+        offset = 0.0005 if val >= 0 else -0.0005
+        ax.text(bar.get_x() + bar.get_width() / 2.0, val + offset, f"{val:+.4f}", ha="center", va=va, fontsize=8.0)
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(years_str, fontsize=9.0)
+    ax.set_ylabel("Mean Numerai CORR")
+    ax.set_title("A. Mean Validation CORR by Year", fontsize=11.0, fontweight="bold")
+    ax.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="upper right", fontsize=8.5, frameon=True, facecolor="white")
+
+    # Panel B: Sharpe Ratio by Year
+    ax = axes[0, 1]
+    ax.set_facecolor("white")
+    sr_vals = yearly_df["sharpe"].to_numpy(dtype=np.float64)
+    sr_colors = ["#2563eb" if v >= 0 else "#e11d48" for v in sr_vals]
+    bars = ax.bar(x_pos, sr_vals, color=sr_colors, alpha=0.88, width=0.62, zorder=3)
+    ax.axhline(0.0, color="#0f172a", linewidth=1.0, zorder=2)
+    for bar, val in zip(bars, sr_vals):
+        va = "bottom" if val >= 0 else "top"
+        offset = 0.04 if val >= 0 else -0.04
+        ax.text(bar.get_x() + bar.get_width() / 2.0, val + offset, f"{val:+.2f}", ha="center", va=va, fontsize=8.0)
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(years_str, fontsize=9.0)
+    ax.set_ylabel("Numerai Sharpe Ratio")
+    ax.set_title("B. Era Sharpe Ratio by Year", fontsize=11.0, fontweight="bold")
+    ax.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    # Panel C: Annual Staking Return % vs Max Drawdown %
+    ax = axes[1, 0]
+    ax.set_facecolor("white")
+    ret_vals = yearly_df["year_return_pct"].to_numpy(dtype=np.float64)
+    dd_vals = yearly_df["year_max_drawdown_pct"].to_numpy(dtype=np.float64)
+    w = 0.36
+    ret_colors = ["#0d9488" if v >= 0 else "#dc2626" for v in ret_vals]
+    b1 = ax.bar(x_pos - w / 2.0, ret_vals, width=w, color=ret_colors, alpha=0.90, label="Annual Return (%)", zorder=3)
+    b2 = ax.bar(x_pos + w / 2.0, dd_vals, width=w, color="#f59e0b", alpha=0.85, label="Intra-Year Max DD (%)", zorder=3)
+    ax.axhline(0.0, color="#0f172a", linewidth=1.0, zorder=2)
+    for bar, val in zip(b1, ret_vals):
+        va = "bottom" if val >= 0 else "top"
+        ax.text(bar.get_x() + bar.get_width() / 2.0, val, f"{val:+.1f}%", ha="center", va=va, fontsize=7.5)
+    for bar, val in zip(b2, dd_vals):
+        ax.text(bar.get_x() + bar.get_width() / 2.0, val, f"{val:.1f}%", ha="center", va="top", fontsize=7.5)
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(years_str, fontsize=9.0)
+    ax.set_ylabel("Percentage (%)")
+    ax.set_title("C. Annual Staking Return vs. Max Drawdown (%)", fontsize=11.0, fontweight="bold")
+    ax.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="upper left", fontsize=8.5, frameon=True, facecolor="white")
+
+    # Panel D: Positive Era Win Rate (%) by Year
+    ax = axes[1, 1]
+    ax.set_facecolor("white")
+    pos_vals = yearly_df["positive_era_pct"].to_numpy(dtype=np.float64)
+    n_eras_vals = yearly_df["n_eras"].to_numpy(dtype=np.int64)
+    pos_colors = ["#4f46e5" if v >= 50.0 else "#94a3b8" for v in pos_vals]
+    bars = ax.bar(x_pos, pos_vals, color=pos_colors, alpha=0.88, width=0.62, zorder=3)
+    ax.axhline(50.0, color="#0f172a", linestyle="--", linewidth=1.1, label="50% Breakeven", zorder=2)
+    for bar, val, n_e in zip(bars, pos_vals, n_eras_vals):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            val + 1.0,
+            f"{val:.1f}%\n(n={n_e})",
+            ha="center",
+            va="bottom",
+            fontsize=7.6,
+        )
+    ax.set_ylim(0.0, 108.0)
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(years_str, fontsize=9.0)
+    ax.set_ylabel("Positive Eras (%)")
+    ax.set_title("D. Positive Era Win Rate by Year", fontsize=11.0, fontweight="bold")
+    ax.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(loc="upper right", fontsize=8.5, frameon=True, facecolor="white")
+
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.95])
+    if save_path is not None:
+        fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+    return yearly_df

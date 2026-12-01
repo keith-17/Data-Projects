@@ -457,6 +457,99 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertIn("Anti-Oracle [Lower Bound]", bounds)
         self.assertGreater(float(bounds["Oracle Ceiling [Upper Bound]"]["validation_corr"]), 0.99)
         self.assertLess(float(bounds["Anti-Oracle [Lower Bound]"]["validation_corr"]), -0.99)
+        self.assertTrue(utils.is_extreme_unit_test_bound("Oracle Ceiling [Upper Bound]", bounds["Oracle Ceiling [Upper Bound]"]))
+
+    def test_evaluate_calibrated_sanity_bounds(self) -> None:
+        from baseline_utils import _generate_ar1_era_corrs, evaluate_calibrated_sanity_bounds
+
+        ar1_seq = _generate_ar1_era_corrs(120, target_mean=0.040, target_std=0.018, phi=0.78, random_state=42)
+        self.assertAlmostEqual(float(np.mean(ar1_seq)), 0.040, delta=0.002)
+        self.assertGreater(float(pd.Series(ar1_seq).autocorr(lag=1)), 0.45)
+
+        rng = np.random.default_rng(7)
+        n_eras, per_era = 60, 80
+        eras = pd.Series(np.repeat(np.arange(1000, 1000 + n_eras), per_era))
+        y_val = pd.Series(rng.uniform(0.0, 1.0, size=n_eras * per_era))
+        bounds = evaluate_calibrated_sanity_bounds(
+            y_val,
+            eras,
+            upper_target_corr=0.040,
+            lower_target_corr=-0.015,
+            era_corr_std=0.018,
+            era_corr_phi=0.78,
+            random_state=42,
+            verbose=False,
+        )
+        up_key = "Calibrated Noisy Oracle [Elite +0.040]"
+        lo_key = "Calibrated Slow-Bleed [Floor -0.015]"
+        self.assertIn(up_key, bounds)
+        self.assertIn(lo_key, bounds)
+        self.assertFalse(utils.is_extreme_unit_test_bound(up_key, bounds[up_key]))
+        self.assertAlmostEqual(float(bounds[up_key]["validation_corr"]), 0.040, delta=0.025)
+        self.assertAlmostEqual(float(bounds[lo_key]["validation_corr"]), -0.015, delta=0.025)
+
+    def test_evaluate_v6_benchmark_bounds(self) -> None:
+        import tempfile
+        from baseline_utils import evaluate_v6_benchmark_bounds
+
+        rng = np.random.default_rng(11)
+        n_eras, per_era = 10, 40
+        eras = pd.Series(np.repeat(np.arange(1000, 1000 + n_eras), per_era))
+        y_val = pd.Series(rng.uniform(0.0, 1.0, size=n_eras * per_era))
+        dates = pd.to_datetime("2020-01-03") + pd.to_timedelta(np.repeat(np.arange(n_eras) * 7, per_era), unit="D")
+        tickers = [f"T{i % per_era}" for i in range(n_eras * per_era)]
+        meta_df = pd.DataFrame({"date": dates, "numerai_ticker": tickers})
+
+        sig = np.clip(0.5 + 0.12 * (y_val.to_numpy() - 0.5) + rng.normal(0.0, 0.15, size=len(y_val)), 0.01, 0.99)
+        bench_df = pd.DataFrame({"date": dates, "numerai_ticker": tickers, "lgbm_jupiter_60": sig})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bench_path = Path(tmpdir) / "validation_benchmark_models.parquet"
+            bench_df.to_parquet(bench_path, index=False)
+            bounds = evaluate_v6_benchmark_bounds(
+                y_val,
+                eras,
+                val_meta_df=meta_df,
+                benchmark_path=bench_path,
+                verbose=False,
+            )
+        self.assertIn("v6 Benchmark Ceiling [Empirical]", bounds)
+        self.assertIn("v6 Regime-Inverted [Empirical Floor]", bounds)
+        self.assertGreater(float(bounds["v6 Benchmark Ceiling [Empirical]"]["validation_corr"]), 0.0)
+        self.assertLess(float(bounds["v6 Regime-Inverted [Empirical Floor]"]["validation_corr"]), 0.0)
+
+    def test_yearly_walk_forward_and_ladder_overlay(self) -> None:
+        idx = pd.arange(1000, 1104) if hasattr(pd, "arange") else np.arange(1000, 1104)
+        era_dates = pd.Series(pd.date_range("2020-01-03", periods=len(idx), freq="7D"), index=idx)
+        rng = np.random.default_rng(9)
+        wf_corrs = pd.Series(rng.normal(0.015, 0.02, size=len(idx)), index=idx)
+        yearly_df = utils.plot_walk_forward_yearly_performance(
+            wf_corrs,
+            era_dates=era_dates,
+            variant_name="Test [Tuned Walk-Forward]",
+        )
+        self.assertFalse(yearly_df.empty)
+        self.assertIn("year", yearly_df.columns)
+        self.assertIn("mean_corr", yearly_df.columns)
+        self.assertIn("sharpe", yearly_df.columns)
+        self.assertIn("year_return_pct", yearly_df.columns)
+        self.assertIn("year_max_drawdown_pct", yearly_df.columns)
+
+        pnl_winner = simulate_stake_pnl(wf_corrs, era_dates=era_dates)
+        pnl_oracle = simulate_stake_pnl(pd.Series(0.99, index=idx), era_dates=era_dates)
+        pnl_noise = simulate_stake_pnl(pd.Series(rng.normal(0.0, 0.01, size=len(idx)), index=idx), era_dates=era_dates)
+        eq_df = utils.plot_reference_ladder_pnl_overlay(
+            {
+                "Oracle Ceiling [Upper Bound]": pnl_oracle,
+                "Test [Tuned Walk-Forward]": pnl_winner,
+                "RandomShuffle [Noise Floor]": pnl_noise,
+            },
+            best_variant_name="Test [Tuned Walk-Forward]",
+            era_dates=era_dates,
+        )
+        self.assertIn("Test [Tuned Walk-Forward]", eq_df.columns)
+        self.assertIn("RandomShuffle [Noise Floor]", eq_df.columns)
+        self.assertNotIn("Oracle Ceiling [Upper Bound]", eq_df.columns)
 
 
 if __name__ == "__main__":

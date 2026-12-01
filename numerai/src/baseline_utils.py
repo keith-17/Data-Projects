@@ -1873,7 +1873,297 @@ def evaluate_oracle_sanity_bounds(
             val_pnl=pnl_res,
             val_dsr_info=dsr_info,
             score_version=str(score_version),
-            estimator_params={"sanity_bound": True},
+            estimator_params={"sanity_bound": True, "extreme_unit_test": True},
+        )
+    return bounds
+
+
+def _evaluate_bound_entry(
+    *,
+    label: str,
+    preds: np.ndarray,
+    y_validation: pd.Series,
+    validation_eras: pd.Series,
+    X_validation: Optional[pd.DataFrame] = None,
+    feature_columns: Optional[List[str]] = None,
+    val_era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    score_version: str = "v1_skepta",
+    random_state: int = 42,
+    estimator_params: Optional[Dict[str, Any]] = None,
+    verbose: bool = False,
+) -> Dict[str, Any]:
+    """Evaluate a single reference/sanity bound through Numerai scoring, staking P&L, and DSR."""
+    from utils import compute_deflated_sharpe_ratio, evaluate_numerai_predictions, simulate_stake_pnl
+
+    eval_res = evaluate_numerai_predictions(
+        y_validation,
+        preds,
+        eras=validation_eras,
+        features_df=X_validation,
+        feature_columns=feature_columns,
+        label=label,
+        verbose=verbose,
+    )
+    pnl_res = simulate_stake_pnl(eval_res["numerai_era_corrs"], era_dates=val_era_dates)
+    dsr_info = compute_deflated_sharpe_ratio(
+        eval_res["numerai_era_corrs"],
+        np.array([eval_res["numerai_sharpe"]], dtype=np.float64),
+        random_state=random_state,
+    )
+    return _build_baseline_result_entry(
+        variant_name=label,
+        train_eval=eval_res,
+        val_eval=eval_res,
+        val_preds=preds,
+        val_pnl=pnl_res,
+        val_dsr_info=dsr_info,
+        score_version=str(score_version),
+        estimator_params=dict(estimator_params or {"sanity_bound": True}),
+    )
+
+
+def _generate_ar1_era_corrs(
+    n_eras: int,
+    *,
+    target_mean: float,
+    target_std: float = 0.018,
+    phi: float = 0.78,
+    clip_bound: float = 0.15,
+    random_state: int = 42,
+) -> np.ndarray:
+    """Generate a stationary AR(1) per-era correlation series matched to Numerai overlapping-era dynamics."""
+    if n_eras <= 0:
+        return np.empty(0, dtype=np.float64)
+    rng = np.random.default_rng(int(random_state))
+    phi_clamped = float(np.clip(phi, -0.98, 0.98))
+    sigma_eps = float(target_std) * float(np.sqrt(max(1.0 - phi_clamped ** 2, 1e-6)))
+    series = np.empty(n_eras, dtype=np.float64)
+    series[0] = float(target_mean) + rng.normal(0.0, float(target_std))
+    for idx in range(1, n_eras):
+        innov = rng.normal(0.0, sigma_eps)
+        series[idx] = float(target_mean) + phi_clamped * (series[idx - 1] - float(target_mean)) + innov
+    series = np.clip(series, -abs(float(clip_bound)), abs(float(clip_bound)))
+    if n_eras > 1:
+        series = np.clip(
+            series + (float(target_mean) - float(np.mean(series))),
+            -abs(float(clip_bound)),
+            abs(float(clip_bound)),
+        )
+    return series
+
+
+def evaluate_calibrated_sanity_bounds(
+    y_validation: pd.Series,
+    validation_eras: pd.Series,
+    *,
+    X_validation: Optional[pd.DataFrame] = None,
+    feature_columns: Optional[List[str]] = None,
+    val_era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    score_version: str = "v1_skepta",
+    upper_target_corr: float = 0.040,
+    lower_target_corr: float = -0.015,
+    era_corr_std: float = 0.018,
+    era_corr_phi: float = 0.78,
+    clip_bound: float = 0.15,
+    random_state: int = 42,
+    verbose: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Build realistic AR(1)-calibrated Noisy Oracle (+0.040) and Slow-Bleed (-0.015) bounds."""
+    y_arr = np.asarray(y_validation, dtype=np.float64).ravel()
+    era_arr = np.asarray(validation_eras).ravel()
+    if len(y_arr) != len(era_arr):
+        raise ValueError(f"y_validation ({len(y_arr)}) and validation_eras ({len(era_arr)}) must have equal length.")
+
+    era_series = pd.Series(era_arr)
+    unique_eras = list(pd.unique(era_series))
+    era_index_groups = [np.flatnonzero(era_arr == e_val) for e_val in unique_eras]
+
+    bounds: Dict[str, Dict[str, Any]] = {}
+    configs = (
+        (f"Calibrated Noisy Oracle [Elite {upper_target_corr:+.3f}]", float(upper_target_corr), int(random_state)),
+        (f"Calibrated Slow-Bleed [Floor {lower_target_corr:+.3f}]", float(lower_target_corr), int(random_state) + 101),
+    )
+    for label, target_mean, seed in configs:
+        r_by_era = _generate_ar1_era_corrs(
+            len(unique_eras),
+            target_mean=target_mean,
+            target_std=era_corr_std,
+            phi=era_corr_phi,
+            clip_bound=clip_bound,
+            random_state=seed,
+        )
+        rng = np.random.default_rng(seed + 1009)
+        preds = np.full(len(y_arr), 0.5, dtype=np.float64)
+        for era_idx, row_idx in enumerate(era_index_groups):
+            if len(row_idx) < 3:
+                continue
+            y_e = y_arr[row_idx]
+            y_std = float(np.std(y_e))
+            if not np.isfinite(y_std) or y_std <= 1e-12:
+                continue
+            z_y = (y_e - float(np.mean(y_e))) / y_std
+            z_eps = rng.normal(0.0, 1.0, size=len(row_idx))
+            z_eps = z_eps - float(np.mean(z_eps))
+            proj = float(np.dot(z_eps, z_y)) / max(float(np.dot(z_y, z_y)), 1e-12)
+            z_perp = z_eps - proj * z_y
+            perp_std = float(np.std(z_perp))
+            if not np.isfinite(perp_std) or perp_std <= 1e-12:
+                z_perp = z_eps
+                perp_std = max(float(np.std(z_perp)), 1e-12)
+            z_perp = (z_perp - float(np.mean(z_perp))) / perp_std
+            r_e = float(np.clip(r_by_era[era_idx], -0.99, 0.99))
+            raw_hat = r_e * z_y + float(np.sqrt(max(1.0 - r_e ** 2, 0.0))) * z_perp
+            ranks = pd.Series(raw_hat).rank(method="average").to_numpy(dtype=np.float64)
+            preds[row_idx] = (ranks - 0.5) / float(len(row_idx))
+
+        bounds[label] = _evaluate_bound_entry(
+            label=label,
+            preds=preds,
+            y_validation=y_validation,
+            validation_eras=validation_eras,
+            X_validation=X_validation,
+            feature_columns=feature_columns,
+            val_era_dates=val_era_dates,
+            score_version=score_version,
+            random_state=seed,
+            estimator_params={
+                "sanity_bound": True,
+                "calibrated_ar1": True,
+                "target_corr": target_mean,
+                "era_corr_std": float(era_corr_std),
+                "era_corr_phi": float(era_corr_phi),
+            },
+            verbose=verbose,
+        )
+    return bounds
+
+
+def evaluate_v6_benchmark_bounds(
+    y_validation: pd.Series,
+    validation_eras: pd.Series,
+    *,
+    val_meta_df: Optional[pd.DataFrame] = None,
+    benchmark_path: Optional[Union[str, Path]] = None,
+    example_preds_path: Optional[Union[str, Path]] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+    X_validation: Optional[pd.DataFrame] = None,
+    feature_columns: Optional[List[str]] = None,
+    val_era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    score_version: str = "v1_skepta",
+    random_state: int = 42,
+    verbose: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Evaluate empirical v6 benchmark ceiling and its regime-inverted (1 - pred) floor."""
+    if val_meta_df is None or len(val_meta_df) != len(y_validation):
+        return {}
+
+    candidate_paths: List[Path] = []
+    if benchmark_path is not None:
+        candidate_paths.append(Path(benchmark_path))
+    if example_preds_path is not None:
+        candidate_paths.append(Path(example_preds_path))
+    if data_dir is not None:
+        base_dir = Path(data_dir)
+        candidate_paths.extend(
+            [
+                base_dir / "v6.0" / "validation_benchmark_models.parquet",
+                base_dir / "validation_benchmark_models.parquet",
+                base_dir / "v6.0" / "validation_example_preds.parquet",
+                base_dir / "validation_example_preds.parquet",
+            ]
+        )
+
+    chosen_path = next((p for p in candidate_paths if p.exists()), None)
+    if chosen_path is None:
+        return {}
+
+    ref_df = pd.read_parquet(chosen_path)
+    if ref_df.empty:
+        return {}
+
+    meta_ignore = {"id", "era", "date", "data_type", "numerai_ticker"}
+    numeric_cols = [
+        str(c) for c in ref_df.columns if str(c) not in meta_ignore and pd.api.types.is_numeric_dtype(ref_df[c])
+    ]
+    if not numeric_cols:
+        return {}
+
+    if "lgbm_jupiter_60" in numeric_cols:
+        ref_signal = pd.to_numeric(ref_df["lgbm_jupiter_60"], errors="coerce")
+        src_desc = "lgbm_jupiter_60"
+    elif "signal" in numeric_cols:
+        ref_signal = pd.to_numeric(ref_df["signal"], errors="coerce")
+        src_desc = "signal"
+    elif "prediction" in numeric_cols:
+        ref_signal = pd.to_numeric(ref_df["prediction"], errors="coerce")
+        src_desc = "prediction"
+    elif len(numeric_cols) == 1:
+        ref_signal = pd.to_numeric(ref_df[numeric_cols[0]], errors="coerce")
+        src_desc = numeric_cols[0]
+    else:
+        ref_signal = ref_df[numeric_cols].apply(pd.to_numeric, errors="coerce").mean(axis=1)
+        src_desc = f"mean({len(numeric_cols)}_benchmarks)"
+
+    work_meta = val_meta_df.reset_index(drop=True).copy()
+    work_meta["_row_pos_"] = np.arange(len(work_meta), dtype=np.int64)
+    aligned_signal: Optional[np.ndarray] = None
+
+    if "id" in work_meta.columns and "id" in ref_df.columns:
+        ref_join = pd.DataFrame({"id": ref_df["id"], "_ref_sig_": ref_signal.to_numpy(dtype=np.float64)})
+        merged = work_meta[["_row_pos_", "id"]].merge(ref_join, on="id", how="left")
+        aligned_signal = merged.sort_values("_row_pos_")["_ref_sig_"].to_numpy(dtype=np.float64)
+    elif (
+        "date" in work_meta.columns
+        and "numerai_ticker" in work_meta.columns
+        and "date" in ref_df.columns
+        and "numerai_ticker" in ref_df.columns
+    ):
+        work_meta["_jdate_"] = pd.to_datetime(work_meta["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        work_meta["_jtick_"] = work_meta["numerai_ticker"].astype(str)
+        ref_join = pd.DataFrame(
+            {
+                "_jdate_": pd.to_datetime(ref_df["date"], errors="coerce").dt.strftime("%Y-%m-%d"),
+                "_jtick_": ref_df["numerai_ticker"].astype(str),
+                "_ref_sig_": ref_signal.to_numpy(dtype=np.float64),
+            }
+        ).drop_duplicates(subset=["_jdate_", "_jtick_"], keep="last")
+        merged = work_meta[["_row_pos_", "_jdate_", "_jtick_"]].merge(
+            ref_join, on=["_jdate_", "_jtick_"], how="left"
+        )
+        aligned_signal = merged.sort_values("_row_pos_")["_ref_sig_"].to_numpy(dtype=np.float64)
+
+    if aligned_signal is None or float(np.isfinite(aligned_signal).mean()) < 0.10:
+        return {}
+
+    valid_mask = np.isfinite(aligned_signal)
+    if not np.all(valid_mask):
+        fill_val = float(np.nanmedian(aligned_signal[valid_mask]))
+        aligned_signal = np.where(valid_mask, aligned_signal, fill_val)
+
+    inverted_signal = 1.0 - aligned_signal
+    bounds: Dict[str, Dict[str, Any]] = {}
+    for label, preds, is_inv in (
+        ("v6 Benchmark Ceiling [Empirical]", aligned_signal, False),
+        ("v6 Regime-Inverted [Empirical Floor]", inverted_signal, True),
+    ):
+        bounds[label] = _evaluate_bound_entry(
+            label=label,
+            preds=preds,
+            y_validation=y_validation,
+            validation_eras=validation_eras,
+            X_validation=X_validation,
+            feature_columns=feature_columns,
+            val_era_dates=val_era_dates,
+            score_version=score_version,
+            random_state=random_state,
+            estimator_params={
+                "sanity_bound": True,
+                "empirical_v6_benchmark": True,
+                "source": str(chosen_path.name),
+                "column": src_desc,
+                "inverted": is_inv,
+            },
+            verbose=verbose,
         )
     return bounds
 
