@@ -4955,6 +4955,25 @@ def plot_stake_pnl_monte_carlo(
     return mc
 
 
+def _save_and_show_mc_overlay_fig(
+    fig: Any,
+    save_dir: Optional[Any],
+    save_stem: Optional[str],
+    suffix: str,
+) -> None:
+    """Save (when requested), show, and close a single Monte Carlo overlay figure."""
+    import matplotlib.pyplot as plt
+
+    if save_dir is not None and save_stem is not None:
+        out_path = Path(save_dir) / f"{save_stem}_{suffix}.png"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=140)
+    plt.show()
+    plt.close(fig)
+    del fig
+    gc.collect()
+
+
 def plot_stake_pnl_monte_carlo_overlay(
     primary_mc: Mapping[str, Any],
     baseline_mc: Mapping[str, Any],
@@ -4977,16 +4996,6 @@ def plot_stake_pnl_monte_carlo_overlay(
     start_cap = float(primary_mc.get("start_capital", 1000.0))
     p_color, b_color = "#1d4ed8", "#64748b"
     p_fill, b_fill = "#3b82f6", "#94a3b8"
-
-    def _save_and_show(fig: Any, suffix: str) -> None:
-        if save_dir is not None and save_stem is not None:
-            out_path = Path(save_dir) / f"{save_stem}_{suffix}.png"
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            fig.savefig(out_path, dpi=140)
-        plt.show()
-        plt.close(fig)
-        del fig
-        gc.collect()
 
     # 1) Final Wallet Distribution Overlay
     fig1, ax1 = plt.subplots(figsize=(13.5, 5.2), facecolor="white")
@@ -5011,7 +5020,7 @@ def plot_stake_pnl_monte_carlo_overlay(
     ax1.spines["right"].set_visible(False)
     ax1.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.8)
     fig1.tight_layout()
-    _save_and_show(fig1, "mc_overlay_1_distribution")
+    _save_and_show_mc_overlay_fig(fig1, save_dir, save_stem, "mc_overlay_1_distribution")
 
     # 2) Example Paths Overlay (Winning & Losing Example Paths)
     fig2, ax2 = plt.subplots(figsize=(13.5, 5.2), facecolor="white")
@@ -5050,7 +5059,7 @@ def plot_stake_pnl_monte_carlo_overlay(
     ax2.spines["right"].set_visible(False)
     ax2.legend(loc="best", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.5)
     fig2.tight_layout()
-    _save_and_show(fig2, "mc_overlay_2_example_paths")
+    _save_and_show_mc_overlay_fig(fig2, save_dir, save_stem, "mc_overlay_2_example_paths")
 
     # 3) Simulated P&L Fan Chart Overlay (25th–75th IQR + Median)
     p_sim = np.asarray(primary_mc.get("sim_equity_paths", np.empty((0, 0))), dtype=np.float64)
@@ -5081,7 +5090,7 @@ def plot_stake_pnl_monte_carlo_overlay(
         ax3.spines["right"].set_visible(False)
         ax3.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.8)
         fig3.tight_layout()
-        _save_and_show(fig3, "mc_overlay_3_fan_chart")
+        _save_and_show_mc_overlay_fig(fig3, save_dir, save_stem, "mc_overlay_3_fan_chart")
 
 
 def _plot_monte_carlo_example_path(
@@ -7115,7 +7124,7 @@ def plot_model_diagnostics_summary(
     df = diagnostics_df.copy()
     if exclude_variants:
         excl = set(exclude_variants)
-        mask = ~df["variant"].astype(str).apply(lambda s: any(ex in s for ex in excl))
+        mask = pd.Series([not any(ex in str(s) for ex in excl) for s in df["variant"]], index=df.index)
         if mask.any():
             df = df.loc[mask].copy()
     df = df.reset_index(drop=True)
@@ -7245,8 +7254,13 @@ def plot_numerai_residual_diagnostics(
         if isinstance(entry, Mapping) and "validation_era_corrs" in entry:
             era_corrs_map[name] = _extract_variant_era_corrs(entry)
         else:
-            era_corrs_map[name] = df_m.groupby("era", sort=True).apply(
-                lambda g: float(np.corrcoef(g["pred"], g["actual"])[0, 1]) if len(g) > 2 else np.nan
+            era_corrs_map[name] = pd.Series(
+                {
+                    era_key: float(np.corrcoef(grp["pred"], grp["actual"])[0, 1])
+                    for era_key, grp in df_m.groupby("era", sort=True)
+                    if len(grp) > 2
+                },
+                dtype=np.float64,
             ).dropna()
 
         # 3) Per-era High-Conviction Tail Buckets (Top 10% & Bottom 10% ranked predictions)
