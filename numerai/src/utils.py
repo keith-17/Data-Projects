@@ -4490,6 +4490,7 @@ def plot_stake_pnl_dashboard(
     nmr_gbp_rate: Optional[float] = None,
     nmr_gbp_prices: Optional[pd.Series] = None,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    overlay_curves: Optional[Mapping[str, Any]] = None,
     save_path: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Plot a clean ONE-WALLET staking equity curve over the full validation period (optionally overlaying Conservative Floor)."""
@@ -4559,11 +4560,58 @@ def plot_stake_pnl_dashboard(
     y_series_list = [y_vals]
     if has_cons and conservative_pnl is not None:
         y_series_list.append(conservative_pnl["equity_curve"].to_numpy(dtype=np.float64))
-    ylim = _compute_wallet_ylim(y_series_list, start_cap)
-    if ylim is not None:
-        ax.set_ylim(*ylim)
+
+    model_y_max = float(np.nanmax(np.concatenate(y_series_list))) if y_series_list else start_cap
+    overlay_y_arrays: List[np.ndarray] = []
+    if overlay_curves:
+        default_overlay_styles = {
+            "Oracle Ceiling [Upper Bound]": ("#d97706", ":"),
+            "Anti-Oracle [Lower Bound]": ("#991b1b", ":"),
+            "RandomShuffle [Noise Floor]": ("#64748b", "--"),
+        }
+        for ov_name, ov_spec in overlay_curves.items():
+            if isinstance(ov_spec, Mapping):
+                ov_series = ov_spec.get("equity_curve")
+                ov_color = str(ov_spec.get("color", default_overlay_styles.get(ov_name, ("#475569", ":"))[0]))
+                ov_ls = str(ov_spec.get("linestyle", default_overlay_styles.get(ov_name, ("#475569", ":"))[1]))
+                ov_label = str(ov_spec.get("label", ov_name))
+            else:
+                ov_series = ov_spec
+                ov_color, ov_ls = default_overlay_styles.get(ov_name, ("#475569", ":"))
+                ov_label = str(ov_name)
+            if isinstance(ov_series, pd.Series) and len(ov_series) > 0:
+                ov_y = ov_series.to_numpy(dtype=np.float64)
+                ov_end = float(ov_y[-1]) if np.isfinite(ov_y[-1]) else np.nan
+                ov_tag = f"{ov_label} (£{ov_end:,.0f})" if np.isfinite(ov_end) else ov_label
+                ax.plot(
+                    ov_series.index.to_numpy(),
+                    ov_y,
+                    color=ov_color,
+                    linestyle=ov_ls,
+                    linewidth=1.65,
+                    alpha=0.82,
+                    zorder=2,
+                    label=ov_tag,
+                )
+                overlay_y_arrays.append(ov_y)
+
+    all_y_list = y_series_list + overlay_y_arrays
+    all_finite = np.concatenate([a[np.isfinite(a)] for a in all_y_list if len(a) > 0]) if all_y_list else np.array([start_cap])
+    overall_max = float(np.max(all_finite)) if len(all_finite) > 0 else start_cap
+    overall_min = float(np.min(all_finite)) if len(all_finite) > 0 else start_cap
+    if overlay_y_arrays and overall_max > max(model_y_max, start_cap) * 2.5 and overall_min > 0.0:
+        from matplotlib.ticker import FuncFormatter, NullFormatter
+
+        ax.set_yscale("log")
+        ax.set_ylim(max(1.0, overall_min * 0.85), overall_max * 1.25)
+        ax.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
+        ax.yaxis.set_minor_formatter(NullFormatter())
     else:
-        ax.set_ylim(bottom=0.7 * start_cap)
+        ylim = _compute_wallet_ylim(all_y_list, start_cap)
+        if ylim is not None:
+            ax.set_ylim(*ylim)
+        else:
+            ax.set_ylim(bottom=0.7 * start_cap)
     ax.set_xlabel("Time (Validation Era / Week)")
     ax.set_ylabel("Wallet Balance (£)")
     _shade_financial_quarters(ax, x_vals, era_dates=era_dates)
@@ -4905,6 +4953,135 @@ def plot_stake_pnl_monte_carlo(
     del sim_eq_paths
     gc.collect()
     return mc
+
+
+def plot_stake_pnl_monte_carlo_overlay(
+    primary_mc: Mapping[str, Any],
+    baseline_mc: Mapping[str, Any],
+    *,
+    primary_label: str = "Best Model [Walk-Forward]",
+    baseline_label: str = "RandomShuffle [Noise Floor]",
+    title_prefix: str = "2B",
+    save_dir: Optional[Any] = None,
+    save_stem: Optional[str] = None,
+) -> None:
+    """Plot 3 separate Monte Carlo overlay figures (Distribution, Example Paths, P&L Fan) comparing primary vs baseline."""
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter
+
+    p_finals = np.asarray(primary_mc.get("final_stakes", np.empty(0)), dtype=np.float64)
+    b_finals = np.asarray(baseline_mc.get("final_stakes", np.empty(0)), dtype=np.float64)
+    if len(p_finals) == 0 or len(b_finals) == 0:
+        return
+
+    start_cap = float(primary_mc.get("start_capital", 1000.0))
+    p_color, b_color = "#1d4ed8", "#64748b"
+    p_fill, b_fill = "#3b82f6", "#94a3b8"
+
+    def _save_and_show(fig: Any, suffix: str) -> None:
+        if save_dir is not None and save_stem is not None:
+            out_path = Path(save_dir) / f"{save_stem}_{suffix}.png"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(out_path, dpi=140)
+        plt.show()
+        plt.close(fig)
+        del fig
+        gc.collect()
+
+    # 1) Final Wallet Distribution Overlay
+    fig1, ax1 = plt.subplots(figsize=(13.5, 5.2), facecolor="white")
+    ax1.set_facecolor("white")
+    combined_f = np.concatenate([p_finals, b_finals])
+    f_min, f_max = float(np.min(combined_f)), float(np.max(combined_f))
+    span = max(f_max - f_min, start_cap * 0.05)
+    bins = np.linspace(max(0.0, f_min - 0.04 * span), f_max + 0.04 * span, 36)
+    ax1.hist(b_finals, bins=bins, color=b_fill, alpha=0.45, edgecolor="white", label=f"{baseline_label} (P(Profit)={float(baseline_mc.get('mc_prob_profit_pct', 0.0)):.1f}%)")
+    ax1.hist(p_finals, bins=bins, color=p_fill, alpha=0.52, edgecolor="white", label=f"{primary_label} (P(Profit)={float(primary_mc.get('mc_prob_profit_pct', 0.0)):.1f}%)")
+    p_med = float(primary_mc.get("mc_median_final_stake", np.median(p_finals)))
+    b_med = float(baseline_mc.get("mc_median_final_stake", np.median(b_finals)))
+    ax1.axvline(start_cap, color="#0f172a", linestyle="--", linewidth=1.6, label=f"Start (£{start_cap:,.0f})")
+    ax1.axvline(b_med, color=b_color, linestyle="-.", linewidth=2.0, label=f"{baseline_label} Median (£{b_med:,.2f})")
+    ax1.axvline(p_med, color=p_color, linestyle="-", linewidth=2.3, label=f"{primary_label} Median (£{p_med:,.2f})")
+    ax1.xaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
+    ax1.set_xlabel("Final One-Wallet Balance (£)")
+    ax1.set_ylabel("Simulated Paths")
+    ax1.set_title(f"{title_prefix}-Overlay (1/3). Final Wallet Distribution — {primary_label} vs {baseline_label}", fontsize=12.5, fontweight="bold", pad=10)
+    ax1.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+    ax1.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.8)
+    fig1.tight_layout()
+    _save_and_show(fig1, "mc_overlay_1_distribution")
+
+    # 2) Example Paths Overlay (Winning & Losing Example Paths)
+    fig2, ax2 = plt.subplots(figsize=(13.5, 5.2), facecolor="white")
+    ax2.set_facecolor("white")
+    ax2.axhline(start_cap, color="#0f172a", linestyle="--", linewidth=1.4, label=f"Start (£{start_cap:,.0f})")
+    path_specs = [
+        (primary_mc.get("example_winning_path"), "#059669", "-", f"{primary_label} Winning"),
+        (primary_mc.get("example_losing_path"), "#dc2626", "-", f"{primary_label} Losing"),
+        (baseline_mc.get("example_winning_path"), "#64748b", "--", f"{baseline_label} Winning"),
+        (baseline_mc.get("example_losing_path"), "#94a3b8", ":", f"{baseline_label} Losing"),
+    ]
+    path_arrays: List[np.ndarray] = []
+    for ex, col, ls, lbl in path_specs:
+        if ex is not None and ex.get("equity_path") is not None:
+            arr = np.asarray(ex["equity_path"], dtype=np.float64)
+            steps = np.arange(len(arr))
+            ax2.plot(
+                steps,
+                arr,
+                color=col,
+                linestyle=ls,
+                linewidth=2.0 if ls == "-" else 1.6,
+                alpha=0.90 if ls == "-" else 0.78,
+                label=f"{lbl}: End £{float(ex['final_val']):,.0f} (Dip {float(ex['max_drawdown_pct']):.1f}%)",
+            )
+            path_arrays.append(arr)
+    paths_ylim = _compute_wallet_ylim(path_arrays, start_cap)
+    if paths_ylim is not None:
+        ax2.set_ylim(*paths_ylim)
+    ax2.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
+    ax2.set_xlabel("Simulated Week (Era Step)")
+    ax2.set_ylabel("One-Wallet Balance (£)")
+    ax2.set_title(f"{title_prefix}-Overlay (2/3). Example Paths — {primary_label} vs {baseline_label}", fontsize=12.5, fontweight="bold", pad=10)
+    ax2.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+    ax2.legend(loc="best", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.5)
+    fig2.tight_layout()
+    _save_and_show(fig2, "mc_overlay_2_example_paths")
+
+    # 3) Simulated P&L Fan Chart Overlay (25th–75th IQR + Median)
+    p_sim = np.asarray(primary_mc.get("sim_equity_paths", np.empty((0, 0))), dtype=np.float64)
+    b_sim = np.asarray(baseline_mc.get("sim_equity_paths", np.empty((0, 0))), dtype=np.float64)
+    if p_sim.ndim == 2 and p_sim.shape[0] > 0 and b_sim.ndim == 2 and b_sim.shape[0] > 0:
+        fig3, ax3 = plt.subplots(figsize=(13.5, 5.4), facecolor="white")
+        ax3.set_facecolor("white")
+        p_pnl = np.hstack([np.zeros((p_sim.shape[0], 1), dtype=np.float64), p_sim - start_cap])
+        b_pnl = np.hstack([np.zeros((b_sim.shape[0], 1), dtype=np.float64), b_sim - start_cap])
+        steps_p = np.arange(p_pnl.shape[1], dtype=np.int64)
+        steps_b = np.arange(b_pnl.shape[1], dtype=np.int64)
+
+        b_p25, b_p50, b_p75 = np.percentile(b_pnl, [25.0, 50.0, 75.0], axis=0)
+        p_p25, p_p50, p_p75 = np.percentile(p_pnl, [25.0, 50.0, 75.0], axis=0)
+
+        ax3.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.3, zorder=2, label="Break-even (£0 P&L)")
+        ax3.fill_between(steps_b, b_p25, b_p75, color=b_fill, alpha=0.22, zorder=1, label=f"{baseline_label} 25th–75th IQR")
+        ax3.plot(steps_b, b_p50, color=b_color, linestyle="-.", linewidth=2.1, zorder=3, label=f"{baseline_label} Median (£{float(b_p50[-1]):+,.2f})")
+        ax3.fill_between(steps_p, p_p25, p_p75, color=p_fill, alpha=0.25, zorder=2, label=f"{primary_label} 25th–75th IQR")
+        ax3.plot(steps_p, p_p50, color=p_color, linestyle="-", linewidth=2.5, zorder=4, label=f"{primary_label} Median (£{float(p_p50[-1]):+,.2f})")
+
+        ax3.yaxis.set_major_formatter(FuncFormatter(_format_signed_gbp_tick))
+        ax3.set_xlabel("Simulated Week (Era Step)")
+        ax3.set_ylabel("Cumulative P&L (£)")
+        ax3.set_title(f"{title_prefix}-Overlay (3/3). Simulated P&L Fan Chart (IQR & Median) — {primary_label} vs {baseline_label}", fontsize=12.5, fontweight="bold", pad=10)
+        ax3.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+        ax3.spines["top"].set_visible(False)
+        ax3.spines["right"].set_visible(False)
+        ax3.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.8)
+        fig3.tight_layout()
+        _save_and_show(fig3, "mc_overlay_3_fan_chart")
 
 
 def _plot_monte_carlo_example_path(
@@ -6920,6 +7097,248 @@ def plot_residuals_vs_actual_scatter(
     plt.close(fig)
     del fig
     gc.collect()
+
+
+def plot_model_diagnostics_summary(
+    diagnostics_df: pd.DataFrame,
+    *,
+    title: str = "3A. Model Diagnostics Visual Summary (NaN-Safe)",
+    exclude_variants: Sequence[str] = ("Oracle Ceiling [Upper Bound]", "Anti-Oracle [Lower Bound]"),
+    save_path: Optional[Any] = None,
+) -> None:
+    """Plot a NaN-safe 2x2 horizontal diagnostic dashboard from the Layer 3 diagnostics table."""
+    import matplotlib.pyplot as plt
+
+    if diagnostics_df is None or diagnostics_df.empty:
+        return
+
+    df = diagnostics_df.copy()
+    if exclude_variants:
+        excl = set(exclude_variants)
+        mask = ~df["variant"].astype(str).apply(lambda s: any(ex in s for ex in excl))
+        if mask.any():
+            df = df.loc[mask].copy()
+    df = df.reset_index(drop=True)
+    if df.empty:
+        return
+
+    variants = df["variant"].astype(str).tolist()
+    y_pos = np.arange(len(variants))
+    colors = ["#059669" if "[BEST]" in v else "#3b82f6" for v in variants]
+
+    panels = [
+        ("validation_fnc", "Feature-Neutralized CORR (FNC)", 0.0, "Higher is better"),
+        ("feature_exposure", "Max Feature Exposure", None, "Lower = less factor risk"),
+        ("directional_hit_rate", "Directional Hit Rate (%)", 50.0, "Above 50% = directional edge"),
+        ("validation_mae", "Validation MAE", None, "Lower = tighter calibration"),
+    ]
+
+    fig, axes = plt.subplots(2, 2, figsize=(15.5, max(5.8, 0.75 * len(variants) + 3.0)), facecolor="white", sharey=True)
+    for ax, (col, col_title, ref_val, subtitle) in zip(axes.flatten(), panels):
+        ax.set_facecolor("white")
+        vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=np.float64) if col in df.columns else np.full(len(df), np.nan)
+        finite_mask = np.isfinite(vals)
+
+        if finite_mask.any():
+            plot_vals = np.where(finite_mask, vals, 0.0)
+            bars = ax.barh(y_pos, plot_vals, color=colors, alpha=0.85, edgecolor="white", height=0.62)
+            for idx, (bar, v, is_ok) in enumerate(zip(bars, vals, finite_mask)):
+                if not is_ok:
+                    bar.set_alpha(0.0)
+                    ax.text(0.02, idx, "N/A (missing)", va="center", ha="left", fontsize=8.5, color="#94a3b8", style="italic", transform=ax.get_yaxis_transform())
+                else:
+                    fmt = f"{v:.4f}" if abs(v) < 10.0 else f"{v:.2f}%"
+                    x_anchor = v
+                    ha_align = "left" if v >= 0 else "right"
+                    x_off = 4 if v >= 0 else -4
+                    ax.annotate(fmt, xy=(x_anchor, idx), xytext=(x_off, 0), textcoords="offset points", va="center", ha=ha_align, fontsize=8.4, fontweight="bold", color="#1e293b")
+            f_min, f_max = float(np.min(vals[finite_mask])), float(np.max(vals[finite_mask]))
+            span = max(f_max - f_min, abs(f_max) * 0.15, 0.01)
+            lo = min(0.0, f_min - 0.18 * span) if f_min < 0 else (min(ref_val * 0.9, f_min * 0.9) if ref_val is not None and ref_val > 0 else 0.0)
+            hi = f_max + 0.24 * span
+            ax.set_xlim(lo, hi)
+        else:
+            ax.text(0.5, 0.5, f"All values NaN for {col}", transform=ax.transAxes, ha="center", va="center", fontsize=10, color="#94a3b8", style="italic")
+
+        if ref_val is not None:
+            ax.axvline(ref_val, color="#0f172a", linestyle="--", linewidth=1.1, alpha=0.7)
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(variants, fontsize=9.0)
+        ax.invert_yaxis()
+        ax.set_title(f"{col_title}\n({subtitle})", fontsize=10.5, fontweight="bold", pad=6)
+        ax.grid(axis="x", color="#e2e8f0", linewidth=0.8)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    fig.suptitle(title, fontsize=13.0, fontweight="bold", y=0.98)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=140)
+    plt.show()
+    plt.close(fig)
+    del fig
+    gc.collect()
+
+
+def plot_numerai_residual_diagnostics(
+    y_true: Any,
+    predictions_by_model: Mapping[str, Any],
+    eras: Any,
+    *,
+    max_models: int = 2,
+    exclude_variants: Sequence[str] = ("Oracle Ceiling [Upper Bound]", "Anti-Oracle [Lower Bound]"),
+    title: str = "3C. Numerai Residual & Tail-Conviction Diagnostics (Per-Era)",
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    save_path: Optional[Any] = None,
+) -> pd.DataFrame:
+    """Numerai-adapted residual & tail diagnostics computed strictly per-era (Decile Calibration, Era CORR Timeline, Tail Conviction Buckets)."""
+    import matplotlib.pyplot as plt
+
+    if not predictions_by_model:
+        return pd.DataFrame()
+
+    excl = set(exclude_variants)
+    candidates = [
+        (name, entry)
+        for name, entry in predictions_by_model.items()
+        if name not in excl and "oracle" not in str(name).lower()
+    ]
+    if not candidates:
+        return pd.DataFrame()
+
+    # Prioritize non-shuffle models first, up to max_models (or include RandomShuffle as 2nd if only 1 model)
+    non_shuffle = [(n, e) for n, e in candidates if "randomshuffle" not in str(n).lower()]
+    shuffle_items = [(n, e) for n, e in candidates if "randomshuffle" in str(n).lower()]
+    selected = non_shuffle[:max_models]
+    if len(selected) < max_models and shuffle_items:
+        selected.extend(shuffle_items[: max_models - len(selected)])
+    if not selected:
+        selected = candidates[:max_models]
+
+    actual_s = pd.Series(np.asarray(y_true, dtype=np.float64).ravel())
+    era_s = pd.Series(np.asarray(eras).ravel())
+    model_names = [n for n, _ in selected]
+    model_colors = get_distinct_model_colors(model_names, winner_name=model_names[0] if model_names else None)
+
+    decile_stats: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+    era_corrs_map: Dict[str, pd.Series] = {}
+    tail_buckets_rows: List[Dict[str, Any]] = []
+
+    for name, entry in selected:
+        pred_arr = _extract_variant_predictions(entry)
+        df_m = pd.DataFrame({"era": era_s, "actual": actual_s, "pred": pred_arr}).dropna()
+        if df_m.empty:
+            continue
+
+        # 1) Per-era predicted decile calibration (mean actual - 0.50 per decile per era)
+        df_m["pct_rank"] = df_m.groupby("era", sort=False)["pred"].rank(pct=True, method="first")
+        df_m["decile"] = np.clip(np.ceil(df_m["pct_rank"] * 10.0).astype(int), 1, 10)
+        df_m["actual_centered"] = df_m["actual"] - 0.50
+        era_dec = df_m.groupby(["era", "decile"], sort=False)["actual_centered"].mean().unstack("decile")
+        dec_mean = era_dec.mean(axis=0).reindex(range(1, 11)).to_numpy(dtype=np.float64)
+        dec_se = (era_dec.std(axis=0, ddof=1) / np.sqrt(np.maximum(era_dec.count(axis=0), 1))).reindex(range(1, 11)).to_numpy(dtype=np.float64)
+        decile_stats[name] = (dec_mean, dec_se)
+
+        # 2) Era-level CORR
+        if isinstance(entry, Mapping) and "validation_era_corrs" in entry:
+            era_corrs_map[name] = _extract_variant_era_corrs(entry)
+        else:
+            era_corrs_map[name] = df_m.groupby("era", sort=True).apply(
+                lambda g: float(np.corrcoef(g["pred"], g["actual"])[0, 1]) if len(g) > 2 else np.nan
+            ).dropna()
+
+        # 3) Per-era High-Conviction Tail Buckets (Top 10% & Bottom 10% ranked predictions)
+        top_mask = df_m["pct_rank"] >= 0.90
+        bot_mask = df_m["pct_rank"] <= 0.10
+        hc_df = df_m.loc[top_mask | bot_mask].copy()
+        n_hc = len(hc_df)
+        if n_hc > 0:
+            is_top = hc_df["pct_rank"] >= 0.90
+            tail_hit = ((is_top & (hc_df["actual"] >= 0.75)) | (~is_top & (hc_df["actual"] <= 0.25))).mean() * 100.0
+            false_conv = ((is_top & (hc_df["actual"] <= 0.25)) | (~is_top & (hc_df["actual"] >= 0.75))).mean() * 100.0
+            neutral_mid = max(0.0, 100.0 - tail_hit - false_conv)
+        else:
+            tail_hit, neutral_mid, false_conv = 0.0, 100.0, 0.0
+
+        d_spread = float(dec_mean[-1] - dec_mean[0]) if np.isfinite(dec_mean[-1]) and np.isfinite(dec_mean[0]) else np.nan
+        tail_buckets_rows.append({
+            "variant": name,
+            "tail_hit_pct": round(float(tail_hit), 2),
+            "neutral_mid_pct": round(float(neutral_mid), 2),
+            "false_conviction_pct": round(float(false_conv), 2),
+            "decile_10_minus_1_spread": round(d_spread, 5) if np.isfinite(d_spread) else np.nan,
+        })
+
+    if not decile_stats:
+        return pd.DataFrame()
+
+    fig, (ax_dec, ax_era, ax_tail) = plt.subplots(1, 3, figsize=(18.5, 5.4), facecolor="white")
+    for ax in (ax_dec, ax_era, ax_tail):
+        ax.set_facecolor("white")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    # Panel 1: Predicted Decile Calibration
+    deciles = np.arange(1, 11)
+    ax_dec.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.1, alpha=0.75)
+    for name, (d_mean, d_se) in decile_stats.items():
+        col = model_colors[name]
+        ax_dec.plot(deciles, d_mean, marker="o", linewidth=2.2, color=col, label=f"{name} (D10-D1: {d_mean[-1]-d_mean[0]:+.4f})")
+        ax_dec.fill_between(deciles, d_mean - d_se, d_mean + d_se, color=col, alpha=0.16)
+    ax_dec.set_xticks(deciles)
+    ax_dec.set_xlabel("Within-Era Predicted Decile (1 = Lowest, 10 = Highest)")
+    ax_dec.set_ylabel("Mean (Actual Target − 0.50) ± 1 SE")
+    ax_dec.set_title("Per-Era Predicted Decile Calibration\n(Steeper Tail Slope = Stronger 1.5-Power CORR)", fontsize=10.8, fontweight="bold")
+    ax_dec.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax_dec.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.9, fontsize=8.3)
+
+    # Panel 2: Era-Level CORR Rolling Timeline
+    ax_era.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.1, alpha=0.75)
+    for name, e_corr in era_corrs_map.items():
+        if len(e_corr) == 0:
+            continue
+        roll_w = min(20, max(2, len(e_corr) // 3))
+        roll_s = e_corr.rolling(window=roll_w, min_periods=1).mean()
+        x_idx = np.arange(len(roll_s))
+        ax_era.plot(x_idx, roll_s.to_numpy(dtype=np.float64), linewidth=2.1, color=model_colors[name], label=f"{name} ({roll_w}-era roll, mean {e_corr.mean():+.4f})")
+    ax_era.set_xlabel("Validation Era Step")
+    ax_era.set_ylabel("Rolling Era CORR")
+    ax_era.set_title("Era-Level CORR Spread & Regime Stability\n(Exposes Regime Drawdowns Hidden by Pooling)", fontsize=10.8, fontweight="bold")
+    ax_era.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax_era.legend(loc="best", frameon=True, facecolor="white", framealpha=0.9, fontsize=8.3)
+
+    # Panel 3: High-Conviction Tail Buckets
+    summary_df = pd.DataFrame(tail_buckets_rows)
+    x_bar = np.arange(len(summary_df))
+    hits = summary_df["tail_hit_pct"].to_numpy()
+    mids = summary_df["neutral_mid_pct"].to_numpy()
+    blowups = summary_df["false_conviction_pct"].to_numpy()
+    ax_tail.bar(x_bar, hits, width=0.52, color="#10b981", label="Tail Hit (Extreme Right)")
+    ax_tail.bar(x_bar, mids, width=0.52, bottom=hits, color="#cbd5e1", label="Neutral (Actual = 0.50)")
+    ax_tail.bar(x_bar, blowups, width=0.52, bottom=hits + mids, color="#ef4444", label="False Conviction (Blowup)")
+    for i, (h, m, b) in enumerate(zip(hits, mids, blowups)):
+        ax_tail.text(i, h / 2.0, f"{h:.1f}%", ha="center", va="center", fontsize=8.8, fontweight="bold", color="white")
+        ax_tail.text(i, h + m + b / 2.0, f"{b:.1f}%", ha="center", va="center", fontsize=8.8, fontweight="bold", color="white")
+    ax_tail.set_xticks(x_bar)
+    ax_tail.set_xticklabels([v.replace(" [", "\n[") for v in summary_df["variant"]], fontsize=8.8)
+    ax_tail.set_ylim(0, 105)
+    ax_tail.set_ylabel("Share of High-Conviction Rows (%)")
+    ax_tail.set_title("High-Conviction Tail Buckets (Top & Bottom 10%)\n(Tail Hits vs False Conviction Blowups)", fontsize=10.8, fontweight="bold")
+    ax_tail.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.9, fontsize=8.0)
+
+    fig.suptitle(title, fontsize=13.0, fontweight="bold", y=0.98)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=140)
+    plt.show()
+    plt.close(fig)
+    del fig
+    gc.collect()
+    return summary_df
 
 
 def plot_cumulative_validation_corr(

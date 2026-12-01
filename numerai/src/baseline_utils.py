@@ -243,6 +243,7 @@ class BaseNumeraiEstimator(RegressorMixin, BaseEstimator):
         eras: Optional[Any] = None,
         return_matrix: bool = True,
         matrix_dtype: Any = np.float32,
+        require_features: bool = True,
     ) -> Tuple[pd.DataFrame, Optional[np.ndarray], np.ndarray, List[str], Optional[np.ndarray], Optional[np.ndarray]]:
         if isinstance(X, pd.DataFrame):
             X_df = X
@@ -324,7 +325,10 @@ class BaseNumeraiEstimator(RegressorMixin, BaseEstimator):
             and not str(col).startswith("target")
         ]
         if not feature_names:
-            raise ValueError("No valid feature columns remain after removing forbidden metadata columns.")
+            if require_features:
+                raise ValueError("No valid feature columns remain after removing forbidden metadata columns.")
+            weights = self._compute_era_weights(era_values, sample_weight, n_samples)
+            return X_proc, None, target_values, [], weights, era_values
 
         raw_features_df = X_proc[feature_names]
         if _all_numeric_dtypes(raw_features_df):
@@ -1605,7 +1609,7 @@ class GlobalTickerTarget(BaseNumeraiEstimator):
 
     def _fit_impl(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "GlobalTickerTarget":
         X_df, _, target_values, _, weights, era_values = self._prepare_fit_inputs(
-            X, y, sample_weight=sample_weight, eras=eras, return_matrix=False
+            X, y, sample_weight=sample_weight, eras=eras, return_matrix=False, require_features=False
         )
         finite_mask = np.isfinite(target_values)
         if np.any(finite_mask):
