@@ -12,6 +12,7 @@ import json
 import threading
 import warnings
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -21,15 +22,18 @@ from scipy.signal import detrend as scipy_detrend
 from sklearn.base import BaseEstimator, RegressorMixin, clone
 from statsmodels.tsa.stattools import pacf as statsmodels_pacf
 
+from afml_utils import _gauss_rank_1d
 from utils import (
     FORBIDDEN_FEATURE_COLS,
     NumeraiExtractions,
+    STAKING_BASIS_SCORE_ONLY,
     _all_numeric_dtypes,
     _decode_structured,
     _reclaim_cached_memory,
     _safe_autocorr,
     check_memory_budget,
     compute_feature_target_correlations,
+    simulate_variant_pnl,
 )
 
 _EXTRACTION_CACHE: "OrderedDict[str, Tuple[NumeraiExtractions, pd.DataFrame]]" = OrderedDict()
@@ -39,6 +43,11 @@ _EXTRACTION_CACHE_CONFIG: Dict[str, Any] = {
     "max_entries": 4,
 }
 _EXTRACTION_CACHE_SUSPENDED: bool = False
+
+
+def _gauss_rank_era_series(series: pd.Series) -> np.ndarray:
+    """Transform one era's predictions into standard-normal Gaussian rank scores (PIT; Joshi Q3.38)."""
+    return _gauss_rank_1d(series.to_numpy(dtype=np.float64, copy=False))
 
 
 def set_extraction_cache_suspended(suspended: bool) -> bool:
@@ -463,6 +472,8 @@ class BaseNumeraiEstimator(RegressorMixin, BaseEstimator):
             return ((pred_series - means) / stds).to_numpy(dtype=np.float64, copy=False)
         if mode == "era_rank":
             return pred_series.groupby(eras).rank(pct=True).to_numpy(dtype=np.float64, copy=False)
+        if mode == "era_gauss":
+            return pred_series.groupby(eras, sort=False).transform(_gauss_rank_era_series).to_numpy(dtype=np.float64, copy=False)
         return raw_pred.astype(np.float64, copy=False)
 
     def _fit_bias_correction(
@@ -1638,6 +1649,21 @@ class GlobalTickerTarget(BaseNumeraiEstimator):
         return self._apply_prediction_transform(raw_pred, era_values)
 
 
+def _slice_cols_float64(
+    col_arrs: Sequence[np.ndarray],
+    start: int,
+    end: int,
+) -> np.ndarray:
+    """Materialize a `(end - start, len(col_arrs))` float64 chunk with NaNs replaced by 0.0."""
+    n_rows = end - start
+    n_cols = len(col_arrs)
+    buf = np.empty((n_rows, n_cols), dtype=np.float64)
+    for j, arr in enumerate(col_arrs):
+        buf[:, j] = arr[start:end]
+    np.nan_to_num(buf, copy=False, nan=0.0)
+    return buf
+
+
 class SingleBestFeature(BaseNumeraiEstimator):
     """Child Class — Single Best Feature baseline: selects the highest-correlation feature on train and predicts its signed value."""
 
@@ -1689,10 +1715,10 @@ class SingleBestFeature(BaseNumeraiEstimator):
         )
 
     def _fit_impl(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "SingleBestFeature":
-        features_df, X_mat, target_values, feature_cols, _, era_values = self._prepare_fit_inputs(
-            X, y, sample_weight=sample_weight, eras=eras, return_matrix=True, matrix_dtype=np.float32
+        features_df, _, target_values, feature_cols, _, era_values = self._prepare_fit_inputs(
+            X, y, sample_weight=sample_weight, eras=eras, return_matrix=False
         )
-        if not feature_cols or X_mat is None:
+        if not feature_cols:
             raise ValueError("SingleBestFeature requires at least one numeric feature column.")
         best_feat = str(self.selected_feature_names_[0])
         best_idx = feature_cols.index(best_feat)
@@ -1700,18 +1726,37 @@ class SingleBestFeature(BaseNumeraiEstimator):
         self.best_feature_ = best_feat
         self.best_corr_ = float(self.selected_corrs_[0])
         self.best_sign_ = -1.0 if (self.abs_corr and self.best_corr_ < 0.0) else 1.0
-        raw_train_pred = self.best_sign_ * np.nan_to_num(X_mat[:, best_idx].astype(np.float64), nan=0.0)
+        col_vals = np.nan_to_num(features_df[best_feat].to_numpy(dtype=np.float64, copy=True), nan=0.0)
+        raw_train_pred = self.best_sign_ * col_vals
         self._fit_bias_correction(target_values, raw_train_pred, era_values)
+        del col_vals, raw_train_pred, features_df
+        gc.collect()
         return self
 
     def predict(self, X: Any) -> np.ndarray:
         aborted = self._aborted_predict(X)
         if aborted is not None:
             return aborted
-        if not hasattr(self, "best_feature_idx_"):
+        if not hasattr(self, "best_feature_"):
             raise ValueError("SingleBestFeature must be fitted before calling predict.")
-        X_mat, era_values = self._prepare_predict_matrix(X, matrix_dtype=np.float32)
-        raw_pred = self.best_sign_ * X_mat[:, self.best_feature_idx_].astype(np.float64)
+        if (
+            getattr(self, "extractor_", None) is None
+            and isinstance(X, pd.DataFrame)
+            and self.best_feature_ in X.columns
+        ):
+            era_values = (
+                pd.to_numeric(X[self.era_col], errors="coerce").fillna(1).to_numpy(dtype=np.int32)
+                if self.era_col in X.columns
+                else None
+            )
+            col_vals = np.nan_to_num(
+                pd.to_numeric(X[self.best_feature_], errors="coerce").to_numpy(dtype=np.float64, copy=False),
+                nan=0.0,
+            )
+        else:
+            features_df, era_values = self._prepare_predict_df(X)
+            col_vals = np.nan_to_num(features_df[self.best_feature_].to_numpy(dtype=np.float64, copy=False), nan=0.0)
+        raw_pred = self.best_sign_ * col_vals
         return self._apply_prediction_transform(raw_pred, era_values)
 
 
@@ -1769,10 +1814,10 @@ class RidgeBaseline(BaseNumeraiEstimator):
         )
 
     def _fit_impl(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "RidgeBaseline":
-        _, X_mat, target_values, feature_cols, weights, era_values = self._prepare_fit_inputs(
-            X, y, sample_weight=sample_weight, eras=eras, return_matrix=True, matrix_dtype=np.float32
+        features_df, _, target_values, feature_cols, weights, era_values = self._prepare_fit_inputs(
+            X, y, sample_weight=sample_weight, eras=eras, return_matrix=False
         )
-        if not feature_cols or X_mat is None:
+        if not feature_cols:
             raise ValueError("RidgeBaseline requires at least one numeric feature column.")
 
         col_pos = {str(c): i for i, c in enumerate(feature_cols)}
@@ -1781,9 +1826,229 @@ class RidgeBaseline(BaseNumeraiEstimator):
 
         self.selected_indices_ = sel_idx
         self.selected_features_ = sel_names
-
-        X_sel = np.nan_to_num(X_mat[:, sel_idx].astype(np.float64), nan=0.0)
+        n_feat = len(sel_names)
         y_arr = target_values.astype(np.float64)
+        valid_y = np.isfinite(y_arr)
+        n_total = len(y_arr)
+        if not np.any(valid_y):
+            self.feature_mean_ = np.zeros(n_feat, dtype=np.float64)
+            self.feature_scale_ = np.ones(n_feat, dtype=np.float64)
+            self.intercept_ = 0.5
+            self.coef_ = np.zeros(n_feat, dtype=np.float64)
+            self.learned_bias_offset_ = 0.0
+            return self
+
+        w_full = (
+            np.ones(n_total, dtype=np.float64)
+            if weights is None
+            else np.maximum(np.asarray(weights, dtype=np.float64).ravel(), 0.0)
+        )
+        w_valid = np.where(valid_y, w_full, 0.0)
+        w_sum = float(np.sum(w_valid))
+        if w_sum <= 1e-12:
+            w_valid = valid_y.astype(np.float64)
+            w_sum = float(np.sum(w_valid))
+        w_norm = w_valid / w_sum
+
+        batch_rows = 32_768
+        check_memory_budget(batch_rows * n_feat * 8 * 3, context="RidgeBaseline.fit")
+        col_arrs = [features_df[c].to_numpy(copy=False) for c in sel_names]
+
+        # Pass 1: weighted mean & variance in O(batch_rows * P) RAM
+        sum_x = np.zeros(n_feat, dtype=np.float64)
+        sum_x2 = np.zeros(n_feat, dtype=np.float64)
+        for s in range(0, n_total, batch_rows):
+            e = min(s + batch_rows, n_total)
+            wn_c = w_norm[s:e]
+            if not np.any(wn_c > 0.0):
+                continue
+            X_c = _slice_cols_float64(col_arrs, s, e)
+            sum_x += wn_c @ X_c
+            sum_x2 += wn_c @ (X_c * X_c)
+
+        self.feature_mean_ = sum_x
+        var_x = np.maximum(sum_x2 - sum_x * sum_x, 0.0)
+        scale_raw = np.sqrt(var_x)
+        self.feature_scale_ = np.where(scale_raw > 1e-12, scale_raw, 1.0)
+
+        y_clean = np.where(valid_y, y_arr, 0.0)
+        self.intercept_ = float(np.sum(y_clean * w_norm))
+        y_c_full = np.where(valid_y, y_clean - self.intercept_, 0.0)
+        sqrt_w_full = np.sqrt(w_valid)
+
+        # Pass 2: accumulate P x P Gram matrix & P-vector in O(batch_rows * P) RAM
+        xtx = np.zeros((n_feat, n_feat), dtype=np.float64)
+        xty = np.zeros(n_feat, dtype=np.float64)
+        for s in range(0, n_total, batch_rows):
+            e = min(s + batch_rows, n_total)
+            sw_c = sqrt_w_full[s:e]
+            if not np.any(sw_c > 0.0):
+                continue
+            X_c = _slice_cols_float64(col_arrs, s, e)
+            X_c -= self.feature_mean_
+            X_c /= self.feature_scale_
+            X_c *= sw_c[:, None]
+            yw_c = y_c_full[s:e] * sw_c
+            xtx += X_c.T @ X_c
+            xty += X_c.T @ yw_c
+
+        gram = xtx + max(1e-6, float(self.alpha)) * np.eye(n_feat, dtype=np.float64)
+        self.coef_ = np.linalg.solve(gram, xty)
+
+        self.feature_summary_df_ = (
+            pd.DataFrame({"feature": self.selected_features_, "coef": self.coef_, "abs_coef": np.abs(self.coef_)})
+            .sort_values("abs_coef", ascending=False)
+            .reset_index(drop=True)
+        )
+        if self.bias_correction in (None, False, "None", "none", ""):
+            self.learned_bias_offset_ = 0.0
+        else:
+            raw_train_pred = np.empty(n_total, dtype=np.float64)
+            for s in range(0, n_total, batch_rows):
+                e = min(s + batch_rows, n_total)
+                X_c = _slice_cols_float64(col_arrs, s, e)
+                X_c -= self.feature_mean_
+                X_c /= self.feature_scale_
+                raw_train_pred[s:e] = self.intercept_ + X_c @ self.coef_
+            if np.all(valid_y):
+                self._fit_bias_correction(target_values, raw_train_pred, era_values)
+            else:
+                ev_valid = None if era_values is None else np.asarray(era_values).ravel()[valid_y]
+                self._fit_bias_correction(target_values[valid_y], raw_train_pred[valid_y], ev_valid)
+            del raw_train_pred
+        del col_arrs, features_df
+        gc.collect()
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        aborted = self._aborted_predict(X)
+        if aborted is not None:
+            return aborted
+        if not hasattr(self, "coef_"):
+            raise ValueError("RidgeBaseline must be fitted before calling predict.")
+        if (
+            getattr(self, "extractor_", None) is None
+            and isinstance(X, pd.DataFrame)
+            and all(c in X.columns for c in self.selected_features_)
+        ):
+            features_df = X
+            era_values = (
+                pd.to_numeric(X[self.era_col], errors="coerce").fillna(1).to_numpy(dtype=np.int32)
+                if self.era_col in X.columns
+                else None
+            )
+        else:
+            features_df, era_values = self._prepare_predict_df(X)
+        col_arrs = [features_df[c].to_numpy(copy=False) for c in self.selected_features_]
+        n_rows = len(features_df)
+        batch_rows = 32_768
+        raw_pred = np.empty(n_rows, dtype=np.float64)
+        for s in range(0, n_rows, batch_rows):
+            e = min(s + batch_rows, n_rows)
+            X_c = _slice_cols_float64(col_arrs, s, e)
+            X_c -= self.feature_mean_
+            X_c /= self.feature_scale_
+            raw_pred[s:e] = self.intercept_ + X_c @ self.coef_
+        return self._apply_prediction_transform(raw_pred, era_values)
+
+
+class KalmanFilter(BaseNumeraiEstimator):
+    """Child Class — Factor-Weight Dynamic Linear Model (Kalman Filter across eras, Tsay §11.4.1)."""
+
+    def __init__(
+        self,
+        extractor: Optional[NumeraiExtractions] = None,
+        process_noise: float = 1e-4,
+        obs_noise: float = 1.0,
+        prior_variance: float = 0.05,
+        uncertainty_weighting: str = "inverse_std",
+        uncertainty_strength: float = 1.0,
+        top_k: Optional[int] = 40,
+        correlation_method: Optional[str] = "pandas_mean",
+        abs_corr: bool = True,
+        era_weighting: Optional[str] = None,
+        recency_decay: Optional[float] = 0.005,
+        prediction_transform: Optional[str] = "era_rank",
+        bias_correction: Optional[str] = None,
+        walk_forward_step_eras: Optional[int] = None,
+        walk_forward_window: str = "expanding",
+        target_horizon_eras: int = 12,
+        era_stride: int = 1,
+        era_col: str = "era",
+        target_col: str = "target",
+        verbose: int = 0,
+        random_state: int = 42,
+    ):
+        super().__init__(
+            extractor=extractor,
+            top_k=top_k,
+            correlation_method=correlation_method,
+            abs_corr=abs_corr,
+            era_weighting=era_weighting,
+            recency_decay=recency_decay,
+            prediction_transform=prediction_transform,
+            bias_correction=bias_correction,
+            walk_forward_step_eras=walk_forward_step_eras,
+            walk_forward_window=walk_forward_window,
+            target_horizon_eras=target_horizon_eras,
+            era_stride=era_stride,
+            era_col=era_col,
+            target_col=target_col,
+            verbose=verbose,
+            random_state=random_state,
+        )
+        self.process_noise = float(process_noise)
+        self.obs_noise = float(obs_noise)
+        self.prior_variance = float(prior_variance)
+        self.uncertainty_weighting = str(uncertainty_weighting)
+        self.uncertainty_strength = float(uncertainty_strength)
+
+    def fit(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "KalmanFilter":
+        return self._fit_with_fail_safe(
+            self._fit_impl,
+            X,
+            y,
+            sample_weight=sample_weight,
+            eras=eras,
+            context="KalmanFilter.fit",
+        )
+
+    def _fit_impl(
+        self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None
+    ) -> "KalmanFilter":
+        features_df, _, target_values, feature_cols, weights, era_values = self._prepare_fit_inputs(
+            X, y, sample_weight=sample_weight, eras=eras, return_matrix=False
+        )
+        if not feature_cols:
+            raise ValueError("KalmanFilter requires at least one numeric feature column.")
+
+        col_pos = {str(c): i for i, c in enumerate(feature_cols)}
+        sel_names = [str(c) for c in self.selected_feature_names_ if str(c) in col_pos]
+        sel_idx = np.asarray([col_pos[c] for c in sel_names], dtype=np.int64)
+
+        self.selected_indices_ = sel_idx
+        self.selected_features_ = sel_names
+
+        col_arrs = [features_df[c].to_numpy(copy=False) for c in sel_names]
+        X_sel = _slice_cols_float64(col_arrs, 0, len(features_df))
+        del col_arrs, features_df
+        y_arr = target_values.astype(np.float64)
+        valid_y = np.isfinite(y_arr)
+        if not np.all(valid_y):
+            if not np.any(valid_y):
+                self.feature_mean_ = np.zeros(len(sel_idx), dtype=np.float64)
+                self.feature_scale_ = np.ones(len(sel_idx), dtype=np.float64)
+                self.intercept_ = 0.5
+                self.coef_ = np.zeros(len(sel_idx), dtype=np.float64)
+                self.posterior_cov_ = max(1e-6, float(self.prior_variance)) * np.eye(len(sel_idx), dtype=np.float64)
+                return self
+            X_sel = X_sel[valid_y]
+            y_arr = y_arr[valid_y]
+            if weights is not None:
+                weights = np.asarray(weights, dtype=np.float64).ravel()[valid_y]
+            if era_values is not None:
+                era_values = np.asarray(era_values).ravel()[valid_y]
+            target_values = target_values[valid_y]
         w = np.ones(len(y_arr), dtype=np.float64) if weights is None else np.maximum(np.asarray(weights, dtype=np.float64).ravel(), 0.0)
         w_sum = float(np.sum(w))
         if w_sum <= 1e-12:
@@ -1799,41 +2064,243 @@ class RidgeBaseline(BaseNumeraiEstimator):
 
         self.intercept_ = float(np.sum(y_arr * w_norm))
         y_c = y_arr - self.intercept_
-        sqrt_w = np.sqrt(w)
-        Xw = X_scaled * sqrt_w[:, None]
-        yw = y_c * sqrt_w
-        n_feat = Xw.shape[1]
-        gram = Xw.T @ Xw + max(1e-6, float(self.alpha)) * np.eye(n_feat, dtype=np.float64)
-        self.coef_ = np.linalg.solve(gram, Xw.T @ yw)
 
+        n_feat = X_scaled.shape[1]
+        q_val = max(1e-9, float(self.process_noise))
+        r_obs = max(1e-6, float(self.obs_noise))
+        p0_val = max(1e-6, float(self.prior_variance))
+        eye_d = np.eye(n_feat, dtype=np.float64)
+
+        beta = np.zeros(n_feat, dtype=np.float64)
+        P_cov = p0_val * eye_d.copy()
+        Q_mat = q_val * eye_d
+
+        era_arr = np.ones(len(y_c), dtype=np.int64) if era_values is None else np.asarray(era_values).ravel()
+        unique_eras = np.sort(np.unique(era_arr))
+        era_weights = []
+        era_groups = []
+        for e_val in unique_eras:
+            idx = np.flatnonzero(era_arr == e_val)
+            era_groups.append(idx)
+            era_weights.append(float(np.mean(w[idx])) if len(idx) else 1.0)
+        mean_ew = max(float(np.mean(era_weights)) if era_weights else 1.0, 1e-12)
+
+        for idx, ew in zip(era_groups, era_weights):
+            # 1. State prediction step (random walk drift: T_t = I, R_t = I)
+            P_prior = P_cov + Q_mat
+            P_prior_inv = np.linalg.solve(0.5 * (P_prior + P_prior.T) + 1e-8 * eye_d, eye_d)
+
+            # 2. Information / Woodbury measurement update in R^{d x d}
+            X_e = X_scaled[idx]
+            y_e = y_c[idx]
+            eff_inv_r = (ew / mean_ew) / r_obs
+            P_post_inv = P_prior_inv + eff_inv_r * (X_e.T @ X_e) + 1e-8 * eye_d
+            P_cov = np.linalg.solve(0.5 * (P_post_inv + P_post_inv.T), eye_d)
+            P_cov = 0.5 * (P_cov + P_cov.T)
+
+            innov = y_e - (X_e @ beta)
+            beta = beta + P_cov @ (eff_inv_r * (X_e.T @ innov))
+
+        self.coef_ = beta
+        self.posterior_cov_ = P_cov
+        std_err = np.sqrt(np.maximum(np.diag(P_cov), 1e-12))
         self.feature_summary_df_ = (
-            pd.DataFrame({"feature": self.selected_features_, "coef": self.coef_, "abs_coef": np.abs(self.coef_)})
+            pd.DataFrame(
+                {
+                    "feature": self.selected_features_,
+                    "coef": self.coef_,
+                    "abs_coef": np.abs(self.coef_),
+                    "posterior_std": std_err,
+                    "t_stat": self.coef_ / std_err,
+                }
+            )
             .sort_values("abs_coef", ascending=False)
             .reset_index(drop=True)
         )
-        raw_train_pred = self.intercept_ + X_scaled @ self.coef_
+        raw_train_pred = self._predict_with_uncertainty(X_scaled)
         self._fit_bias_correction(target_values, raw_train_pred, era_values)
         return self
+
+    def _predict_with_uncertainty(self, X_scaled: np.ndarray) -> np.ndarray:
+        """Compute posterior mean predictions down-weighted by epistemic variance x^T P x."""
+        signal = X_scaled @ self.coef_
+        mode = str(self.uncertainty_weighting).strip().lower()
+        strength = max(0.0, float(self.uncertainty_strength))
+        if mode != "none" and strength > 0.0 and hasattr(self, "posterior_cov_"):
+            ep_var = np.maximum(np.einsum("ij,jk,ik->i", X_scaled, self.posterior_cov_, X_scaled), 0.0)
+            if mode == "inverse_var":
+                signal = signal / (1.0 + strength * ep_var)
+            elif mode == "inverse_std":
+                signal = signal / np.sqrt(1.0 + strength * ep_var)
+        return self.intercept_ + signal
 
     def predict(self, X: Any) -> np.ndarray:
         aborted = self._aborted_predict(X)
         if aborted is not None:
             return aborted
         if not hasattr(self, "coef_"):
-            raise ValueError("RidgeBaseline must be fitted before calling predict.")
-        X_mat, era_values = self._prepare_predict_matrix(X, matrix_dtype=np.float32)
-        X_sel = np.nan_to_num(X_mat[:, self.selected_indices_].astype(np.float64), nan=0.0)
-        X_scaled = (X_sel - self.feature_mean_) / self.feature_scale_
-        raw_pred = self.intercept_ + X_scaled @ self.coef_
+            raise ValueError("KalmanFilter must be fitted before calling predict.")
+        if (
+            getattr(self, "extractor_", None) is None
+            and isinstance(X, pd.DataFrame)
+            and all(c in X.columns for c in self.selected_features_)
+        ):
+            features_df = X
+            era_values = (
+                pd.to_numeric(X[self.era_col], errors="coerce").fillna(1).to_numpy(dtype=np.int32)
+                if self.era_col in X.columns
+                else None
+            )
+        else:
+            features_df, era_values = self._prepare_predict_df(X)
+        col_arrs = [features_df[c].to_numpy(copy=False) for c in self.selected_features_]
+        n_rows = len(features_df)
+        batch_rows = 32_768
+        raw_pred = np.empty(n_rows, dtype=np.float64)
+        for s in range(0, n_rows, batch_rows):
+            e = min(s + batch_rows, n_rows)
+            X_c = _slice_cols_float64(col_arrs, s, e)
+            X_c -= self.feature_mean_
+            X_c /= self.feature_scale_
+            raw_pred[s:e] = self._predict_with_uncertainty(X_c)
         return self._apply_prediction_transform(raw_pred, era_values)
 
 
+
+
+@dataclass(frozen=True)
+class BenchmarkAlignment:
+    """Aligned v6 benchmark/example predictions and metadata."""
+
+    path: Optional[Path]
+    df: Optional[pd.DataFrame]
+    columns: List[str]
+
+
+def _load_and_align_v6_benchmark_df(
+    val_meta_df: Optional[pd.DataFrame],
+    n_rows: int,
+    *,
+    benchmark_path: Optional[Union[str, Path]] = None,
+    example_preds_path: Optional[Union[str, Path]] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+    data_version: str = "v6.0",
+    workspace_root: Optional[Any] = None,
+    auto_download: bool = False,
+) -> BenchmarkAlignment:
+    """Load v6 benchmark/example predictions and align numeric model columns to `val_meta_df` row order."""
+    if val_meta_df is None or len(val_meta_df) != int(n_rows):
+        return BenchmarkAlignment(None, None, [])
+
+    candidate_paths: List[Path] = []
+    if benchmark_path is not None:
+        candidate_paths.append(Path(benchmark_path))
+    if example_preds_path is not None:
+        candidate_paths.append(Path(example_preds_path))
+    if data_dir is not None:
+        base_dir = Path(data_dir)
+        candidate_paths.extend(
+            [
+                base_dir / data_version / "validation_benchmark_models.parquet",
+                base_dir / "validation_benchmark_models.parquet",
+                base_dir / data_version / "validation_example_preds.parquet",
+                base_dir / "validation_example_preds.parquet",
+            ]
+        )
+
+    chosen_path = next((p for p in candidate_paths if p.exists()), None)
+    if chosen_path is None:
+        try:
+            from data_utils import discover_and_fetch_v6_meta_or_benchmark
+
+            info = discover_and_fetch_v6_meta_or_benchmark(
+                data_version=str(data_version),
+                data_folder=str(data_dir) if data_dir is not None else "data_folder",
+                workspace_root=workspace_root,
+                auto_download=bool(auto_download),
+                verbose=False,
+            )
+            b_path = info.get("benchmark_path") or info.get("contribution_path")
+            if b_path is not None and Path(b_path).exists():
+                chosen_path = Path(b_path)
+        except (ImportError, OSError, ValueError) as exc:
+            warnings.warn(f"v6 benchmark discovery fallback failed: {exc}", RuntimeWarning, stacklevel=2)
+            chosen_path = None
+
+    if chosen_path is None or not chosen_path.exists():
+        return BenchmarkAlignment(None, None, [])
+
+    ref_df = pd.read_parquet(chosen_path)
+    if ref_df.empty:
+        return BenchmarkAlignment(None, None, [])
+
+    meta_ignore = {"id", "era", "date", "data_type", "numerai_ticker"}
+    numeric_cols = [
+        str(c) for c in ref_df.columns if str(c) not in meta_ignore and pd.api.types.is_numeric_dtype(ref_df[c])
+    ]
+    if not numeric_cols:
+        return BenchmarkAlignment(None, None, [])
+
+    work_meta = val_meta_df.reset_index(drop=True).copy()
+    work_meta["_row_pos_"] = np.arange(len(work_meta), dtype=np.int64)
+    aligned_df: Optional[pd.DataFrame] = None
+
+    if "id" in work_meta.columns and "id" in ref_df.columns:
+        ref_join = ref_df[["id", *numeric_cols]].drop_duplicates(subset=["id"], keep="last").copy()
+        for col in numeric_cols:
+            ref_join[col] = pd.to_numeric(ref_join[col], errors="coerce").astype(np.float64)
+        merged = work_meta[["_row_pos_", "id"]].merge(ref_join, on="id", how="left").sort_values("_row_pos_")
+        aligned_df = merged[numeric_cols].reset_index(drop=True)
+    elif (
+        "date" in work_meta.columns
+        and "numerai_ticker" in work_meta.columns
+        and "date" in ref_df.columns
+        and "numerai_ticker" in ref_df.columns
+    ):
+        work_meta["_jdate_"] = pd.to_datetime(work_meta["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        work_meta["_jtick_"] = work_meta["numerai_ticker"].astype(str)
+        ref_join = pd.DataFrame(
+            {
+                "_jdate_": pd.to_datetime(ref_df["date"], errors="coerce").dt.strftime("%Y-%m-%d"),
+                "_jtick_": ref_df["numerai_ticker"].astype(str),
+            }
+        )
+        for col in numeric_cols:
+            ref_join[col] = pd.to_numeric(ref_df[col], errors="coerce").to_numpy(dtype=np.float64)
+        ref_join = ref_join.drop_duplicates(subset=["_jdate_", "_jtick_"], keep="last")
+        merged = work_meta[["_row_pos_", "_jdate_", "_jtick_"]].merge(
+            ref_join, on=["_jdate_", "_jtick_"], how="left"
+        ).sort_values("_row_pos_")
+        aligned_df = merged[numeric_cols].reset_index(drop=True)
+
+    if aligned_df is None or aligned_df.empty:
+        return BenchmarkAlignment(None, None, [])
+
+    keep_cols: List[str] = []
+    for col in numeric_cols:
+        arr = aligned_df[col].to_numpy(dtype=np.float64)
+        valid_mask = np.isfinite(arr)
+        if float(valid_mask.mean()) >= 0.10:
+            if not np.all(valid_mask):
+                fill_val = float(np.nanmedian(arr[valid_mask]))
+                aligned_df[col] = np.where(valid_mask, arr, fill_val)
+            keep_cols.append(col)
+
+    if not keep_cols:
+        return BenchmarkAlignment(None, None, [])
+    return BenchmarkAlignment(chosen_path, aligned_df[keep_cols], keep_cols)
 
 
 def evaluate_oracle_sanity_bounds(
     y_validation: pd.Series,
     validation_eras: pd.Series,
     *,
+    val_meta_df: Optional[pd.DataFrame] = None,
+    benchmark_path: Optional[Union[str, Path]] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+    data_version: str = "v6.0",
+    workspace_root: Optional[Any] = None,
+    auto_download: bool = False,
     X_validation: Optional[pd.DataFrame] = None,
     feature_columns: Optional[List[str]] = None,
     val_era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
@@ -1841,40 +2308,75 @@ def evaluate_oracle_sanity_bounds(
     random_state: int = 42,
     verbose: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
-    """Compute theoretical Oracle (+1.0 CORR) and Anti-Oracle (-1.0 CORR) upper/lower sanity bounds."""
-    from utils import compute_deflated_sharpe_ratio, evaluate_numerai_predictions, simulate_stake_pnl
+    """Compute empirical SOTA Benchmark Ceiling [Upper Bound] from v6 benchmarks plus Anti-Oracle [Lower Bound]."""
+    from utils import evaluate_numerai_predictions
 
     y_arr = np.asarray(y_validation, dtype=np.float64).ravel()
     bounds: Dict[str, Dict[str, Any]] = {}
-    for label, preds in (
-        ("Oracle Ceiling [Upper Bound]", y_arr),
-        ("Anti-Oracle [Lower Bound]", -y_arr),
-    ):
-        eval_res = evaluate_numerai_predictions(
-            y_validation,
-            preds,
-            eras=validation_eras,
-            features_df=X_validation,
+
+    bench = _load_and_align_v6_benchmark_df(
+        val_meta_df,
+        len(y_arr),
+        benchmark_path=benchmark_path,
+        data_dir=data_dir,
+        data_version=data_version,
+        workspace_root=workspace_root,
+        auto_download=auto_download,
+    )
+    if bench.path is not None and bench.df is not None and bench.columns:
+        best_col = bench.columns[0]
+        best_corr = -np.inf
+        for col in bench.columns:
+            col_eval = evaluate_numerai_predictions(
+                y_validation,
+                bench.df[col].to_numpy(dtype=np.float64),
+                eras=validation_eras,
+                features_df=None,
+                feature_columns=None,
+                label=col,
+                verbose=False,
+            )
+            col_corr = float(col_eval["numerai_corr"])
+            if np.isfinite(col_corr) and col_corr > best_corr:
+                best_corr = col_corr
+                best_col = col
+
+        sota_entry = _evaluate_bound_entry(
+            label="SOTA Benchmark Ceiling [Upper Bound]",
+            preds=bench.df[best_col].to_numpy(dtype=np.float64),
+            y_validation=y_validation,
+            validation_eras=validation_eras,
+            X_validation=X_validation,
             feature_columns=feature_columns,
-            label=label,
+            val_era_dates=val_era_dates,
+            score_version=score_version,
+            random_state=random_state,
+            estimator_params={
+                "sanity_bound": True,
+                "empirical_v6_benchmark": True,
+                "benchmark_model": str(best_col),
+                "source": str(bench.path.name),
+            },
             verbose=verbose,
         )
-        pnl_res = simulate_stake_pnl(eval_res["numerai_era_corrs"], era_dates=val_era_dates)
-        dsr_info = compute_deflated_sharpe_ratio(
-            eval_res["numerai_era_corrs"],
-            np.array([eval_res["numerai_sharpe"]], dtype=np.float64),
-            random_state=random_state,
-        )
-        bounds[label] = _build_baseline_result_entry(
-            variant_name=label,
-            train_eval=eval_res,
-            val_eval=eval_res,
-            val_preds=preds,
-            val_pnl=pnl_res,
-            val_dsr_info=dsr_info,
-            score_version=str(score_version),
-            estimator_params={"sanity_bound": True, "extreme_unit_test": True},
-        )
+        sota_entry["train_corr"] = np.nan
+        sota_entry["corr_gap"] = np.nan
+        sota_entry["sanity_status"] = "OK"
+        bounds["SOTA Benchmark Ceiling [Upper Bound]"] = sota_entry
+
+    bounds["Anti-Oracle [Lower Bound]"] = _evaluate_bound_entry(
+        label="Anti-Oracle [Lower Bound]",
+        preds=-y_arr,
+        y_validation=y_validation,
+        validation_eras=validation_eras,
+        X_validation=X_validation,
+        feature_columns=feature_columns,
+        val_era_dates=val_era_dates,
+        score_version=score_version,
+        random_state=random_state,
+        estimator_params={"sanity_bound": True, "extreme_unit_test": True},
+        verbose=verbose,
+    )
     return bounds
 
 
@@ -1904,7 +2406,11 @@ def _evaluate_bound_entry(
         label=label,
         verbose=verbose,
     )
-    pnl_res = simulate_stake_pnl(eval_res["numerai_era_corrs"], era_dates=val_era_dates)
+    pnl_res = simulate_variant_pnl(
+        eval_res["numerai_era_corrs"],
+        basis=STAKING_BASIS_SCORE_ONLY,
+        era_dates=val_era_dates,
+    )
     dsr_info = compute_deflated_sharpe_ratio(
         eval_res["numerai_era_corrs"],
         np.array([eval_res["numerai_sharpe"]], dtype=np.float64),
@@ -2054,91 +2560,33 @@ def evaluate_v6_benchmark_bounds(
     verbose: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """Evaluate empirical v6 benchmark ceiling and its regime-inverted (1 - pred) floor."""
-    if val_meta_df is None or len(val_meta_df) != len(y_validation):
+    bench = _load_and_align_v6_benchmark_df(
+        val_meta_df,
+        len(y_validation),
+        benchmark_path=benchmark_path,
+        example_preds_path=example_preds_path,
+        data_dir=data_dir,
+        auto_download=False,
+    )
+    if bench.path is None or bench.df is None or not bench.columns:
         return {}
-
-    candidate_paths: List[Path] = []
-    if benchmark_path is not None:
-        candidate_paths.append(Path(benchmark_path))
-    if example_preds_path is not None:
-        candidate_paths.append(Path(example_preds_path))
-    if data_dir is not None:
-        base_dir = Path(data_dir)
-        candidate_paths.extend(
-            [
-                base_dir / "v6.0" / "validation_benchmark_models.parquet",
-                base_dir / "validation_benchmark_models.parquet",
-                base_dir / "v6.0" / "validation_example_preds.parquet",
-                base_dir / "validation_example_preds.parquet",
-            ]
-        )
-
-    chosen_path = next((p for p in candidate_paths if p.exists()), None)
-    if chosen_path is None:
-        return {}
-
-    ref_df = pd.read_parquet(chosen_path)
-    if ref_df.empty:
-        return {}
-
-    meta_ignore = {"id", "era", "date", "data_type", "numerai_ticker"}
-    numeric_cols = [
-        str(c) for c in ref_df.columns if str(c) not in meta_ignore and pd.api.types.is_numeric_dtype(ref_df[c])
-    ]
-    if not numeric_cols:
-        return {}
+    chosen_path, aligned_df, numeric_cols = bench.path, bench.df, bench.columns
 
     if "lgbm_jupiter_60" in numeric_cols:
-        ref_signal = pd.to_numeric(ref_df["lgbm_jupiter_60"], errors="coerce")
+        aligned_signal = aligned_df["lgbm_jupiter_60"].to_numpy(dtype=np.float64)
         src_desc = "lgbm_jupiter_60"
     elif "signal" in numeric_cols:
-        ref_signal = pd.to_numeric(ref_df["signal"], errors="coerce")
+        aligned_signal = aligned_df["signal"].to_numpy(dtype=np.float64)
         src_desc = "signal"
     elif "prediction" in numeric_cols:
-        ref_signal = pd.to_numeric(ref_df["prediction"], errors="coerce")
+        aligned_signal = aligned_df["prediction"].to_numpy(dtype=np.float64)
         src_desc = "prediction"
     elif len(numeric_cols) == 1:
-        ref_signal = pd.to_numeric(ref_df[numeric_cols[0]], errors="coerce")
+        aligned_signal = aligned_df[numeric_cols[0]].to_numpy(dtype=np.float64)
         src_desc = numeric_cols[0]
     else:
-        ref_signal = ref_df[numeric_cols].apply(pd.to_numeric, errors="coerce").mean(axis=1)
+        aligned_signal = aligned_df[numeric_cols].mean(axis=1).to_numpy(dtype=np.float64)
         src_desc = f"mean({len(numeric_cols)}_benchmarks)"
-
-    work_meta = val_meta_df.reset_index(drop=True).copy()
-    work_meta["_row_pos_"] = np.arange(len(work_meta), dtype=np.int64)
-    aligned_signal: Optional[np.ndarray] = None
-
-    if "id" in work_meta.columns and "id" in ref_df.columns:
-        ref_join = pd.DataFrame({"id": ref_df["id"], "_ref_sig_": ref_signal.to_numpy(dtype=np.float64)})
-        merged = work_meta[["_row_pos_", "id"]].merge(ref_join, on="id", how="left")
-        aligned_signal = merged.sort_values("_row_pos_")["_ref_sig_"].to_numpy(dtype=np.float64)
-    elif (
-        "date" in work_meta.columns
-        and "numerai_ticker" in work_meta.columns
-        and "date" in ref_df.columns
-        and "numerai_ticker" in ref_df.columns
-    ):
-        work_meta["_jdate_"] = pd.to_datetime(work_meta["date"], errors="coerce").dt.strftime("%Y-%m-%d")
-        work_meta["_jtick_"] = work_meta["numerai_ticker"].astype(str)
-        ref_join = pd.DataFrame(
-            {
-                "_jdate_": pd.to_datetime(ref_df["date"], errors="coerce").dt.strftime("%Y-%m-%d"),
-                "_jtick_": ref_df["numerai_ticker"].astype(str),
-                "_ref_sig_": ref_signal.to_numpy(dtype=np.float64),
-            }
-        ).drop_duplicates(subset=["_jdate_", "_jtick_"], keep="last")
-        merged = work_meta[["_row_pos_", "_jdate_", "_jtick_"]].merge(
-            ref_join, on=["_jdate_", "_jtick_"], how="left"
-        )
-        aligned_signal = merged.sort_values("_row_pos_")["_ref_sig_"].to_numpy(dtype=np.float64)
-
-    if aligned_signal is None or float(np.isfinite(aligned_signal).mean()) < 0.10:
-        return {}
-
-    valid_mask = np.isfinite(aligned_signal)
-    if not np.all(valid_mask):
-        fill_val = float(np.nanmedian(aligned_signal[valid_mask]))
-        aligned_signal = np.where(valid_mask, aligned_signal, fill_val)
 
     inverted_signal = 1.0 - aligned_signal
     bounds: Dict[str, Dict[str, Any]] = {}
@@ -2193,7 +2641,11 @@ def evaluate_random_shuffle_sanity_bound(
         label=label,
         verbose=verbose,
     )
-    pnl_res = simulate_stake_pnl(eval_res["numerai_era_corrs"], era_dates=val_era_dates)
+    pnl_res = simulate_variant_pnl(
+        eval_res["numerai_era_corrs"],
+        basis=STAKING_BASIS_SCORE_ONLY,
+        era_dates=val_era_dates,
+    )
     dsr_info = compute_deflated_sharpe_ratio(
         eval_res["numerai_era_corrs"],
         np.array([eval_res["numerai_sharpe"]], dtype=np.float64),
@@ -2265,6 +2717,7 @@ def _build_baseline_result_entry(
         "money_drawdown_pct": round(float(val_pnl["money_drawdown_pct"]), 2),
         "max_drawdown_gbp": round(float(val_pnl["max_drawdown_gbp"]), 2),
         "worst_round_gbp": round(float(val_pnl["worst_round_gbp"]), 2),
+        "pnl_basis": str(val_pnl.get("pnl_basis", STAKING_BASIS_SCORE_ONLY.label)),
         "score_version": str(score_version),
         "corr_gap": train_eval["numerai_corr"] - val_eval["numerai_corr"],
         "sanity_status": val_eval["sanity_status"],
@@ -2468,7 +2921,7 @@ def run_baseline(
     )
     val_eval = evaluate_numerai_predictions(
         y_validation, val_preds, eras=validation_eras, features_df=X_validation,
-        feature_columns=feature_columns, label=f"{baseline_name} — Final Validation Scores", verbose=True,
+        feature_columns=feature_columns, compute_fnc=True, label=f"{baseline_name} — Final Validation Scores", verbose=True,
     )
     del default_model, train_preds
 
@@ -2489,7 +2942,7 @@ def run_baseline(
     )
     tuned_val_eval = evaluate_numerai_predictions(
         y_validation, tuned_val_preds, eras=validation_eras, features_df=X_validation,
-        feature_columns=feature_columns, label=f"{baseline_name} [Tuned] — Final Validation Scores", verbose=True,
+        feature_columns=feature_columns, compute_fnc=True, label=f"{baseline_name} [Tuned] — Final Validation Scores", verbose=True,
     )
 
     trial_srs = (
@@ -2503,7 +2956,7 @@ def run_baseline(
         default_variant_name = f"{baseline_name} [Default]"
         results_entries[default_variant_name] = _build_baseline_result_entry(
             variant_name=default_variant_name, train_eval=train_eval, val_eval=val_eval, val_preds=val_preds,
-            val_pnl=simulate_stake_pnl(val_eval["numerai_era_corrs"], era_dates=val_era_dates),
+            val_pnl=simulate_variant_pnl(val_eval["numerai_era_corrs"], basis=STAKING_BASIS_SCORE_ONLY, era_dates=val_era_dates),
             val_dsr_info=compute_deflated_sharpe_ratio(val_eval["numerai_era_corrs"], trial_srs, trials_matrix=trials_matrix, random_state=random_state),
             score_version=str(score_version), estimator_params=default_params,
         )
@@ -2512,7 +2965,7 @@ def run_baseline(
         tuned_variant_name = f"{baseline_name} [Tuned]"
         results_entries[tuned_variant_name] = _build_baseline_result_entry(
             variant_name=tuned_variant_name, train_eval=tuned_train_eval, val_eval=tuned_val_eval, val_preds=tuned_val_preds,
-            val_pnl=simulate_stake_pnl(tuned_val_eval["numerai_era_corrs"], era_dates=val_era_dates),
+            val_pnl=simulate_variant_pnl(tuned_val_eval["numerai_era_corrs"], basis=STAKING_BASIS_SCORE_ONLY, era_dates=val_era_dates),
             val_dsr_info=compute_deflated_sharpe_ratio(tuned_val_eval["numerai_era_corrs"], trial_srs, trials_matrix=trials_matrix, random_state=random_state),
             score_version=effective_ver, estimator_params=tuned_params,
         )
@@ -2524,12 +2977,12 @@ def run_baseline(
         )
         tuned_wf_eval = evaluate_numerai_predictions(
             y_validation, tuned_wf_preds, eras=validation_eras, features_df=X_validation,
-            feature_columns=feature_columns, label=f"{baseline_name} [Tuned] — Walk-Forward Validation Scores", verbose=True,
+            feature_columns=feature_columns, compute_fnc=True, label=f"{baseline_name} [Tuned] — Walk-Forward Validation Scores", verbose=True,
         )
         tuned_wf_variant_name = f"{baseline_name} [Tuned Walk-Forward]"
         results_entries[tuned_wf_variant_name] = _build_baseline_result_entry(
             variant_name=tuned_wf_variant_name, train_eval=tuned_train_eval, val_eval=tuned_wf_eval, val_preds=tuned_wf_preds,
-            val_pnl=simulate_stake_pnl(tuned_wf_eval["numerai_era_corrs"], era_dates=val_era_dates),
+            val_pnl=simulate_variant_pnl(tuned_wf_eval["numerai_era_corrs"], basis=STAKING_BASIS_SCORE_ONLY, era_dates=val_era_dates),
             val_dsr_info=compute_deflated_sharpe_ratio(tuned_wf_eval["numerai_era_corrs"], trial_srs, trials_matrix=trials_matrix, random_state=random_state),
             score_version=effective_ver, estimator_params=tuned_params,
         )
@@ -2551,10 +3004,15 @@ def run_baseline(
 
 
 def _resolve_baseline_artifact_key(container: Mapping[str, Any], candidates: Tuple[str, ...]) -> Optional[str]:
-    """Return the first matching baseline key present in `container` (supports both new and legacy display names)."""
+    """Return the first matching baseline key present in `container` (by key or pipeline estimator class)."""
     for key in candidates:
         if key in container:
             return key
+    for key, model in container.items():
+        steps = getattr(model, "named_steps", None)
+        if isinstance(steps, Mapping) and "estimator" in steps:
+            if type(steps["estimator"]).__name__ in candidates:
+                return key
     return None
 
 

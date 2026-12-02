@@ -43,6 +43,7 @@ from numerai_tools.scoring import numerai_corr, sharpe_ratio as numerai_sharpe_r
 from scipy import stats
 from sklearn.base import clone
 from sklearn.cluster import KMeans
+from sklearn.covariance import LedoitWolf
 from sklearn.metrics import silhouette_samples
 
 
@@ -924,6 +925,135 @@ def _cluster_kmeans_base(
     return reordered_corr, clusters_dict, sil_series, float(best_q)
 
 
+def ensure_psd_correlation_matrix(
+    corr_matrix: Union[pd.DataFrame, np.ndarray],
+    *,
+    min_eigenvalue: float = 1e-8,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Verify and project a correlation matrix onto the nearest Positive Semi-Definite (PSD) correlation matrix.
+
+    Pairwise correlations computed over partially overlapping eras with `.fillna(0.0)` can violate positive
+    semi-definiteness (Joshi Q3.26, Q3.35, Q6.9), distorting angular distances and clustering. This helper
+    symmetrizes the matrix, clips negative eigenvalues to `min_eigenvalue`, and rescales the diagonal to 1.0.
+    """
+    if isinstance(corr_matrix, pd.DataFrame):
+        index_lbls = list(corr_matrix.index)
+        col_lbls = list(corr_matrix.columns)
+        raw = corr_matrix.to_numpy(dtype=np.float64, copy=True)
+    else:
+        raw = np.asarray(corr_matrix, dtype=np.float64).copy()
+        n_dim = raw.shape[0] if raw.ndim == 2 else 0
+        index_lbls = list(range(n_dim))
+        col_lbls = list(range(n_dim))
+
+    if raw.ndim != 2 or raw.shape[0] == 0 or raw.shape[0] != raw.shape[1]:
+        return pd.DataFrame(raw), {
+            "was_psd": True,
+            "min_eigenvalue_before": 0.0,
+            "min_eigenvalue_after": 0.0,
+            "frobenius_shift": 0.0,
+        }
+
+    sym = np.nan_to_num(raw, nan=0.0, posinf=1.0, neginf=-1.0)
+    sym = 0.5 * (sym + sym.T)
+    sym = np.clip(sym, -1.0, 1.0)
+    np.fill_diagonal(sym, 1.0)
+
+    eigvals, eigvecs = np.linalg.eigh(sym)
+    min_before = float(np.min(eigvals))
+    was_psd = bool(min_before >= -1e-10)
+
+    if was_psd:
+        clean_df = pd.DataFrame(sym, index=index_lbls, columns=col_lbls, dtype=np.float64)
+        return clean_df, {
+            "was_psd": True,
+            "min_eigenvalue_before": round(min_before, 8),
+            "min_eigenvalue_after": round(min_before, 8),
+            "frobenius_shift": 0.0,
+        }
+
+    floor_val = max(0.0, float(min_eigenvalue))
+    clipped_vals = np.maximum(eigvals, floor_val)
+    reconstructed = (eigvecs * clipped_vals[None, :]) @ eigvecs.T
+    reconstructed = 0.5 * (reconstructed + reconstructed.T)
+    diag = np.sqrt(np.maximum(np.diag(reconstructed), 1e-12))
+    psd_corr = reconstructed / np.outer(diag, diag)
+    psd_corr = np.clip(0.5 * (psd_corr + psd_corr.T), -1.0, 1.0)
+    np.fill_diagonal(psd_corr, 1.0)
+
+    min_after = float(np.min(np.linalg.eigvalsh(psd_corr)))
+    frob_shift = float(np.linalg.norm(psd_corr - sym, ord="fro"))
+    clean_df = pd.DataFrame(psd_corr, index=index_lbls, columns=col_lbls, dtype=np.float64)
+    return clean_df, {
+        "was_psd": False,
+        "min_eigenvalue_before": round(min_before, 8),
+        "min_eigenvalue_after": round(min_after, 8),
+        "frobenius_shift": round(frob_shift, 6),
+    }
+
+
+def estimate_shrunk_psd_covariance(
+    returns_df: Union[pd.DataFrame, np.ndarray],
+    *,
+    min_eigenvalue: float = 1e-8,
+) -> Dict[str, Any]:
+    """Estimate a Ledoit–Wolf shrunk, guaranteed-PSD covariance and correlation matrix (Joshi Q3.35, Q6.9).
+
+    Uses `sklearn.covariance.LedoitWolf` to shrink noisy sample covariances toward a scaled identity target,
+    preventing ill-conditioned matrices when the number of eras is modest relative to the number of models/features.
+    """
+    if isinstance(returns_df, pd.DataFrame):
+        cols = [str(c) for c in returns_df.columns]
+        clean_df = returns_df.apply(pd.to_numeric, errors="coerce").dropna(how="any")
+        mat = clean_df.to_numpy(dtype=np.float64, copy=False)
+    else:
+        arr = np.asarray(returns_df, dtype=np.float64)
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 2D array for returns_df, got shape {arr.shape}.")
+        valid_rows = np.all(np.isfinite(arr), axis=1)
+        mat = arr[valid_rows]
+        cols = [f"series_{i}" for i in range(mat.shape[1])]
+
+    n_obs, n_dim = mat.shape
+    if n_obs < 3 or n_dim == 0:
+        empty_df = pd.DataFrame(index=cols, columns=cols, dtype=np.float64)
+        return {
+            "cov_df": empty_df,
+            "corr_df": empty_df,
+            "shrinkage": 0.0,
+            "was_psd": True,
+            "min_eigenvalue": 0.0,
+            "n_observations": int(n_obs),
+        }
+
+    lw = LedoitWolf(assume_centered=False)
+    lw.fit(mat)
+    cov_arr = 0.5 * (lw.covariance_ + lw.covariance_.T)
+    eigvals, eigvecs = np.linalg.eigh(cov_arr)
+    min_eig = float(np.min(eigvals))
+    was_psd = bool(min_eig >= -1e-10)
+    if not was_psd:
+        cov_arr = (eigvecs * np.maximum(eigvals, max(0.0, float(min_eigenvalue)))[None, :]) @ eigvecs.T
+        cov_arr = 0.5 * (cov_arr + cov_arr.T)
+        min_eig = float(np.min(np.linalg.eigvalsh(cov_arr)))
+
+    std_vec = np.sqrt(np.maximum(np.diag(cov_arr), 1e-12))
+    corr_arr = np.clip(cov_arr / np.outer(std_vec, std_vec), -1.0, 1.0)
+    np.fill_diagonal(corr_arr, 1.0)
+    corr_df, psd_info = ensure_psd_correlation_matrix(
+        pd.DataFrame(corr_arr, index=cols, columns=cols, dtype=np.float64),
+        min_eigenvalue=min_eigenvalue,
+    )
+    return {
+        "cov_df": pd.DataFrame(cov_arr, index=cols, columns=cols, dtype=np.float64),
+        "corr_df": corr_df,
+        "shrinkage": round(float(lw.shrinkage_), 6),
+        "was_psd": bool(was_psd and psd_info["was_psd"]),
+        "min_eigenvalue": round(min_eig, 10),
+        "n_observations": int(n_obs),
+    }
+
+
 def compute_onc_clusters(
     corr_matrix: Union[pd.DataFrame, np.ndarray],
     *,
@@ -934,8 +1064,9 @@ def compute_onc_clusters(
 ) -> Dict[str, Any]:
     """Optimal Number of Clusters (ONC; López de Prado 2020, Lectures 3 & 6) with recursive refinement.
 
-    Accepts a correlation matrix (DataFrame or 2D array) and returns optimal cluster assignments,
-    cluster count `n_clusters`, silhouette quality score, and block-reordered correlation matrix.
+    Accepts a correlation matrix (DataFrame or 2D array), enforces Positive Semi-Definiteness (PSD) via
+    `ensure_psd_correlation_matrix`, and returns optimal cluster assignments, cluster count `n_clusters`,
+    silhouette quality score, PSD diagnostics, and block-reordered correlation matrix.
     """
     if isinstance(corr_matrix, pd.DataFrame):
         corr_df = corr_matrix.copy().astype(np.float64)
@@ -954,7 +1085,13 @@ def compute_onc_clusters(
             "silhouette_scores": pd.Series(np.ones(n_items, dtype=np.float64), index=cols),
             "quality_score": 1.0 if n_items > 0 else 0.0,
             "reordered_corr": corr_df,
+            "corr_was_psd": True,
+            "corr_min_eigenvalue_before": 0.0 if n_items == 0 else 1.0,
         }
+
+    psd_info: Dict[str, Any] = {"was_psd": True, "min_eigenvalue_before": 0.0}
+    if _depth == 0:
+        corr_df, psd_info = ensure_psd_correlation_matrix(corr_df)
 
     k_max = int(max_clusters) if max_clusters is not None else min(10, n_items - 1)
     k_max = max(2, min(k_max, n_items - 1))
@@ -1030,6 +1167,8 @@ def compute_onc_clusters(
         "silhouette_scores": sil_series,
         "quality_score": float(q_base),
         "reordered_corr": reordered_corr,
+        "corr_was_psd": bool(psd_info.get("was_psd", True)),
+        "corr_min_eigenvalue_before": float(psd_info.get("min_eigenvalue_before", 0.0)),
     }
 
 

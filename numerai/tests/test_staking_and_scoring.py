@@ -448,16 +448,44 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertIn("random_shuffle", utils.CANONICAL_BASELINES)
 
     def test_evaluate_oracle_sanity_bounds(self) -> None:
+        import tempfile
         from baseline_utils import evaluate_oracle_sanity_bounds
 
-        eras = pd.Series([1] * 20 + [2] * 20)
-        y_val = pd.Series(np.tile(np.linspace(0.0, 1.0, 20), 2))
-        bounds = evaluate_oracle_sanity_bounds(y_val, eras, verbose=False)
-        self.assertIn("Oracle Ceiling [Upper Bound]", bounds)
+        rng = np.random.default_rng(19)
+        eras = pd.Series([1] * 40 + [2] * 40)
+        y_val = pd.Series(np.tile(np.linspace(0.0, 1.0, 40), 2))
+        val_meta = pd.DataFrame({"id": [f"row_{i}" for i in range(80)], "era": eras})
+        weak_bench = rng.uniform(0.0, 1.0, size=80)
+        strong_bench = np.clip(0.35 * y_val.to_numpy() + 0.65 * rng.uniform(0.0, 1.0, size=80), 0.0, 1.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            b_path = Path(tmpdir) / "validation_benchmark_models.parquet"
+            pd.DataFrame(
+                {
+                    "id": val_meta["id"],
+                    "weak_bench": weak_bench,
+                    "strong_bench": strong_bench,
+                }
+            ).to_parquet(b_path, index=False)
+            bounds = evaluate_oracle_sanity_bounds(
+                y_val,
+                eras,
+                val_meta_df=val_meta,
+                benchmark_path=b_path,
+                verbose=False,
+            )
+
+        self.assertIn("SOTA Benchmark Ceiling [Upper Bound]", bounds)
+        self.assertNotIn("Oracle Ceiling [Upper Bound]", bounds)
         self.assertIn("Anti-Oracle [Lower Bound]", bounds)
-        self.assertGreater(float(bounds["Oracle Ceiling [Upper Bound]"]["validation_corr"]), 0.99)
-        self.assertLess(float(bounds["Anti-Oracle [Lower Bound]"]["validation_corr"]), -0.99)
-        self.assertTrue(utils.is_extreme_unit_test_bound("Oracle Ceiling [Upper Bound]", bounds["Oracle Ceiling [Upper Bound]"]))
+        sota = bounds["SOTA Benchmark Ceiling [Upper Bound]"]
+        self.assertEqual(sota["params"]["benchmark_model"], "strong_bench")
+        self.assertGreater(float(sota["validation_corr"]), 0.15)
+        self.assertTrue(np.isnan(float(sota["train_corr"])))
+        self.assertTrue(np.isnan(float(sota["corr_gap"])))
+        self.assertEqual(sota["sanity_status"], "OK")
+        self.assertFalse(utils.is_extreme_unit_test_bound("SOTA Benchmark Ceiling [Upper Bound]", sota))
+        self.assertLess(float(bounds["Anti-Oracle [Lower Bound]"]["validation_corr"]), -0.95)
+        self.assertTrue(utils.is_extreme_unit_test_bound("Anti-Oracle [Lower Bound]", bounds["Anti-Oracle [Lower Bound]"]))
 
     def test_evaluate_calibrated_sanity_bounds(self) -> None:
         from baseline_utils import _generate_ar1_era_corrs, evaluate_calibrated_sanity_bounds
@@ -550,6 +578,224 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertIn("Test [Tuned Walk-Forward]", eq_df.columns)
         self.assertIn("RandomShuffle [Noise Floor]", eq_df.columns)
         self.assertNotIn("Oracle Ceiling [Upper Bound]", eq_df.columns)
+
+        ret_df = utils.plot_per_era_returns_overlay(
+            {
+                "SOTA Benchmark Ceiling [Upper Bound]": pnl_oracle,
+                "Test [Tuned Walk-Forward]": pnl_winner,
+                "RandomShuffle [Noise Floor]": pnl_noise,
+            },
+            best_variant_name="Test [Tuned Walk-Forward]",
+            era_dates=era_dates,
+        )
+        self.assertIn("SOTA Benchmark Ceiling [Upper Bound]", ret_df.columns)
+        self.assertIn("Test [Tuned Walk-Forward]", ret_df.columns)
+        self.assertNotIn("RandomShuffle [Noise Floor]", ret_df.columns)
+
+    def test_kalman_filter(self) -> None:
+        from baseline_utils import KalmanFilter
+
+        self.assertIn("kalman_filter", utils.CANONICAL_BASELINES)
+        self.assertEqual(utils.normalize_baseline_mode("kalman_filter"), ("kalman_filter",))
+
+        rng = np.random.default_rng(123)
+        n_eras, per_era, n_feat = 12, 40, 6
+        eras = np.repeat(np.arange(1000, 1000 + n_eras), per_era)
+        X_feats = rng.normal(0.0, 1.0, size=(n_eras * per_era, n_feat))
+        true_beta = np.array([0.18, -0.12, 0.08, 0.0, 0.0, 0.0])
+        y_vals = 0.5 + X_feats @ true_beta + rng.normal(0.0, 0.25, size=n_eras * per_era)
+        df = pd.DataFrame(X_feats, columns=[f"feature_f{i}" for i in range(n_feat)])
+        df["era"] = eras
+
+        for mode in ("none", "inverse_std", "inverse_var"):
+            est = KalmanFilter(
+                process_noise=1e-4,
+                obs_noise=1.0,
+                prior_variance=0.05,
+                uncertainty_weighting=mode,
+                top_k=4,
+                prediction_transform="era_rank",
+                random_state=42,
+            ).fit(df, pd.Series(y_vals))
+            preds = est.predict(df)
+            self.assertEqual(len(preds), len(df))
+            self.assertTrue(np.all(np.isfinite(preds)))
+            self.assertTrue(hasattr(est, "posterior_cov_"))
+            self.assertEqual(est.posterior_cov_.shape, (len(est.selected_features_), len(est.selected_features_)))
+            self.assertGreater(float(np.corrcoef(preds, y_vals)[0, 1]), 0.15)
+
+    def test_kalman_filter_edge_cases_and_clone(self) -> None:
+        from sklearn.base import clone
+        from baseline_utils import KalmanFilter
+
+        rng = np.random.default_rng(7)
+        df = pd.DataFrame({
+            "era": np.repeat([1000], 20),
+            "feature_a": rng.normal(size=20).astype(np.float32),
+            "feature_b": rng.normal(size=20).astype(np.float32),
+        })
+        y = pd.Series(rng.uniform(0.0, 1.0, size=20))
+        y.loc[0] = np.nan
+        est = KalmanFilter(process_noise=1e-3, obs_noise=0.5, top_k=2, random_state=42)
+        cloned = clone(est).set_params(uncertainty_weighting="inverse_std")
+        cloned.fit(df, y)
+        preds = cloned.predict(df)
+        self.assertEqual(len(preds), len(df))
+        self.assertTrue(np.all(np.isfinite(preds)))
+
+    def test_staking_basis_single_source_of_truth_matches_across_tables(self) -> None:
+        rng = np.random.default_rng(77)
+        eras = np.repeat(np.arange(1000, 1020, dtype=np.int32), 25)
+        y_val = pd.Series(rng.uniform(0.0, 1.0, size=len(eras)), dtype=np.float64)
+        p_def = np.clip(0.5 + 0.15 * (y_val.to_numpy() - 0.5) + rng.normal(0.0, 0.2, size=len(eras)), 0.01, 0.99)
+        p_tun = np.clip(0.5 + 0.08 * (y_val.to_numpy() - 0.5) + rng.normal(0.0, 0.2, size=len(eras)), 0.01, 0.99)
+        c_def = utils.compute_per_era_numerai_corr(y_val, p_def, eras=eras)
+        c_tun = utils.compute_per_era_numerai_corr(y_val, p_tun, eras=eras)
+        mmc_def = pd.Series(0.002, index=c_def.index, dtype=np.float64)
+        mmc_tun = pd.Series(0.001, index=c_tun.index, dtype=np.float64)
+
+        comp_df = pd.DataFrame([
+            {"variant": "Model [Default]", "validation_corr": float(c_def.mean()), "validation_sharpe": 1.0, "tuw_max_eras": 3},
+            {"variant": "Model [Tuned]", "validation_corr": float(c_tun.mean()), "validation_sharpe": 0.6, "tuw_max_eras": 5},
+        ])
+        model_results = {
+            "Model [Default]": {"validation_era_corrs": c_def, "validation_preds": p_def},
+            "Model [Tuned]": {"validation_era_corrs": c_tun, "validation_preds": p_tun},
+        }
+        enriched, stake_map, null_summary, disagreement = utils.enrich_comparison_with_staking_basis(
+            comp_df,
+            model_results,
+            best_variant_name="Model [Tuned]",
+            mmc_by_variant={"Model [Default]": mmc_def, "Model [Tuned]": mmc_tun},
+            staking_is_proxy=True,
+            y_validation=y_val,
+            validation_eras=eras,
+            headline_basis=utils.STAKING_BASIS_CONSERVATIVE,
+            n_perm=10,
+            random_state=42,
+            verbose=False,
+        )
+        money_df, _ = utils.build_executive_scorecard_tables(enriched, best_variant_name="Model [Tuned]")
+        m_idx = money_df.set_index("variant")
+        self.assertAlmostEqual(
+            float(m_idx.loc["Model [Default]", "end_capital"]),
+            round(float(stake_map["Model [Default]"]["end_capital"]), 2),
+            places=2,
+        )
+        self.assertAlmostEqual(
+            float(m_idx.loc["[WINNER] Model [Tuned]", "money_drawdown_pct"]),
+            round(float(stake_map["Model [Tuned]"]["money_drawdown_pct"]), 2),
+            places=2,
+        )
+        for col in ("pnl_basis", "textbook_end_capital", "pre_1393_end_capital", "score_only_gbp", "excess_over_null_gbp", "p_null"):
+            self.assertIn(col, money_df.columns)
+        self.assertEqual(str(m_idx.loc["Model [Default]", "pnl_basis"]), utils.STAKING_BASIS_CONSERVATIVE.label)
+        self.assertIsNotNone(null_summary)
+        self.assertTrue(disagreement["holdout_disagrees"])
+        self.assertEqual(disagreement["holdout_best_corr"], "Model [Default]")
+
+    def test_staking_null_mean_near_start_capital(self) -> None:
+        rng = np.random.default_rng(19)
+        eras = np.repeat(np.arange(1000, 1025, dtype=np.int32), 30)
+        y_val = rng.uniform(0.0, 1.0, size=len(eras))
+        preds = rng.uniform(0.0, 1.0, size=len(eras))
+        null_res = utils.compute_staking_null(
+            preds,
+            y_val,
+            eras,
+            basis=utils.STAKING_BASIS_CONSERVATIVE,
+            total_capital=1000.0,
+            n_perm=20,
+            random_state=19,
+            n_jobs=2,
+        )
+        self.assertEqual(null_res["n_perm"], 20)
+        self.assertAlmostEqual(float(null_res["null_mean_end_capital"]), 1000.0, delta=120.0)
+        exc_hi, p_hi = utils.compute_excess_over_null(5000.0, null_res)
+        self.assertGreater(exc_hi, 3000.0)
+        self.assertLessEqual(p_hi, 0.1)
+
+    def test_staking_pnl_linear_in_payout_factor_and_respects_payout_rule(self) -> None:
+        idx = np.arange(1000, 1024)
+        corrs = pd.Series(0.015, index=idx, dtype=np.float64)
+        b_half = utils.StakingBasis(payout_rule="r1393", payout_factor=0.5, use_mmc=False, staking_mode="constant", label="half")
+        b_full = utils.StakingBasis(payout_rule="r1393", payout_factor=1.0, use_mmc=False, staking_mode="constant", label="full")
+        p_half = utils.simulate_variant_pnl(corrs, basis=b_half, total_capital=1000.0)
+        p_full = utils.simulate_variant_pnl(corrs, basis=b_full, total_capital=1000.0)
+        self.assertAlmostEqual(float(p_full["total_profit"]), 2.0 * float(p_half["total_profit"]), places=6)
+
+        p_r1393 = utils.simulate_variant_pnl(corrs, basis=utils.STAKING_BASIS_CONSERVATIVE, total_capital=1000.0)
+        p_pre = utils.simulate_variant_pnl(corrs, basis=utils.STAKING_BASIS_PRE_1393, total_capital=1000.0)
+        self.assertGreater(float(p_r1393["end_capital"]), float(p_pre["end_capital"]))
+
+    def test_v2_staking_score_penalizes_drawdown(self) -> None:
+        steady = pd.Series([0.02] * 12)
+        bumpy = pd.Series([0.06, -0.04, 0.06, -0.04, 0.06, -0.04, 0.06, -0.04, 0.06, -0.04, 0.06, -0.04])
+        s_steady, v1, fb1 = utils.compute_versioned_candidate_score(steady, score_version="v2_staking")
+        s_bumpy, v2, fb2 = utils.compute_versioned_candidate_score(bumpy, score_version="v2_staking")
+        self.assertEqual((v1, v2, fb1, fb2), ("v2_staking", "v2_staking", False, False))
+        self.assertGreater(s_steady, s_bumpy)
+
+    def test_ridge_chunked_parity_and_no_full_predict_matrix(self) -> None:
+        from baseline_utils import RidgeBaseline
+
+        rng = np.random.default_rng(101)
+        n_rows, n_feat = 400, 6
+        X_arr = rng.normal(0.0, 1.0, size=(n_rows, n_feat)).astype(np.float32)
+        X_arr[5, 2] = np.nan
+        beta_true = np.array([0.2, -0.15, 0.1, 0.05, 0.0, -0.08], dtype=np.float64)
+        y_vals = 0.5 + np.nan_to_num(X_arr, nan=0.0) @ beta_true + rng.normal(0.0, 0.1, size=n_rows)
+        w = rng.uniform(0.5, 2.0, size=n_rows)
+        df = pd.DataFrame(X_arr, columns=[f"feature_f{i}" for i in range(n_feat)])
+        df["era"] = np.repeat(np.arange(1000, 1020), 20)
+
+        est = RidgeBaseline(alpha=10.0, top_k=None, random_state=42)
+        with patch.object(est, "_prepare_predict_matrix", side_effect=AssertionError("full matrix called")):
+            est.fit(df, pd.Series(y_vals), sample_weight=w)
+            preds = est.predict(df)
+
+        # Compare against dense closed-form Ridge on the exact same selected columns
+        X_dense = np.nan_to_num(df[est.selected_features_].to_numpy(dtype=np.float64), nan=0.0)
+        w_norm = w / np.sum(w)
+        mu = np.sum(X_dense * w_norm[:, None], axis=0)
+        sc = np.sqrt(np.sum(((X_dense - mu) ** 2) * w_norm[:, None], axis=0))
+        sc = np.where(sc > 1e-12, sc, 1.0)
+        Xs = (X_dense - mu) / sc
+        intercept = float(np.sum(y_vals * w_norm))
+        sw = np.sqrt(w)
+        Xw = Xs * sw[:, None]
+        yw = (y_vals - intercept) * sw
+        coef_ref = np.linalg.solve(Xw.T @ Xw + 10.0 * np.eye(n_feat), Xw.T @ yw)
+        preds_ref = intercept + Xs @ coef_ref
+        self.assertTrue(np.allclose(est.coef_, coef_ref, atol=1e-10))
+        self.assertTrue(np.allclose(preds, preds_ref, atol=1e-10))
+
+    def test_single_best_feature_and_kalman_skip_full_predict_matrix(self) -> None:
+        from baseline_utils import KalmanFilter, SingleBestFeature
+
+        rng = np.random.default_rng(202)
+        n_rows, n_feat = 200, 8
+        df = pd.DataFrame(
+            rng.integers(0, 5, size=(n_rows, n_feat), dtype=np.int8),
+            columns=[f"feature_f{i}" for i in range(n_feat)],
+        )
+        df["era"] = np.repeat(np.arange(1000, 1010), 20)
+        y = pd.Series(0.5 + 0.1 * df["feature_f0"].to_numpy(dtype=np.float64) + rng.normal(0.0, 0.2, size=n_rows))
+
+        for est in (SingleBestFeature(random_state=42), KalmanFilter(top_k=4, random_state=42)):
+            with patch.object(est, "_prepare_predict_matrix", side_effect=AssertionError("full matrix called")):
+                est.fit(df, y)
+                preds = est.predict(df)
+            self.assertEqual(len(preds), n_rows)
+            self.assertTrue(np.all(np.isfinite(preds)))
+
+    def test_get_available_ram_gb_prefers_cgroup_and_wf_jobs_throttles_wide_features(self) -> None:
+        with patch.object(utils, "get_available_memory_bytes", return_value=int(8 * (1024 ** 3))):
+            self.assertAlmostEqual(float(utils._get_available_ram_gb()), 8.0, places=6)
+        with patch.object(utils, "_get_available_ram_gb", return_value=24.0):
+            # 2.4M rows x 1040 features -> work_dtype_bytes=8 -> must throttle to 1 worker
+            jobs = utils._compute_ram_budgeted_wf_jobs(4, n_rows=2_400_000, n_features=1040, n_steps=8, has_inner_threads=False)
+            self.assertEqual(jobs, 1)
 
 
 if __name__ == "__main__":

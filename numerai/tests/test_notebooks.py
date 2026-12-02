@@ -135,8 +135,8 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
                     if cleaned_src.strip():
                         compile(cleaned_src, f"{nb_name}:cell_{idx}", "exec")
 
-                # Standard workflow + 4-layer # Analysis header hierarchy mirrored across all Unity notebooks (in order)
-                expected_sections = (
+                # Standard workflow backbone shared across all Unity notebooks, plus notebook-specific Analysis hierarchy
+                common_sections = (
                     "# Setup",
                     "# Prep",
                     "## Exploratory Data Analysis (EDA)",
@@ -145,22 +145,62 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
                     "## Bayesian",
                     "# Train",
                     "# Analysis",
-                    "## 1. Executive Scorecard (1A–1B)",
-                    "## 2. Core Performance & Money Visuals (2A–2D)",
-                    "### NumerAPI v6.0 Dataset Discovery & True MMC vs BMC Proxy Check",
-                    "### 2A. Simulated Numerai Staking P&L Dashboard (£)",
-                    "### 2B. Monte Carlo Block-Bootstrap Risk Analysis (£)",
-                    "### 2C–2D. Cumulative (2C) & Rolling 20-Era (2D) Validation CORR",
-                    "## 3. Model Diagnostics & Residual Visuals (3A–3E)",
-                    "### 3A. Model Diagnostics Table",
-                    "### 3B. Error-Direction Envelope Analysis",
-                    "### 3C. Top-2 Variants Residual Diagnostics",
-                    "### 3D–3E. Model Interpretability (3D) & Top CV Candidates (3E)",
-                    "## 4. AFML Backtest Visual Story (4A–4B)",
-                    "### 4A. Statistical Credibility & Regime Dashboard",
-                    "### 4B. AFML Backtest Credibility Reference Table",
-                    "## 5. Optional Community Companion: 5A. `numereval` (Council of Elders)",
                 )
+                analysis_sections_by_nb = {
+                    "baseline_unity.ipynb": (
+                        "## 1. Ranking & Multi-Horizon Accuracy",
+                        "### 1A–1B. Executive Scorecard (Money & Science Tables)",
+                        "### 1C. Cumulative & Rolling 20-Era Validation CORR",
+                        "## 2. Statistical Credibility & Significance",
+                        "### 2A. Statistical Credibility & Regime Dashboard",
+                        "### 2B. AFML Backtest Credibility Reference Table",
+                        "## 3. Asymmetric, Tail-Risk & Calibration Metrics",
+                        "### 3A. Error-Direction Envelope & Residuals vs. Actual",
+                        "## 4. Business Cost, Staking P&L & Operational Revenue",
+                        "### 4A. NumerAPI v6.0 Discovery & Simulated Staking P&L Dashboard (£)",
+                        "### 4B. Monte Carlo Block-Bootstrap Risk Analysis (£)",
+                        "### 4C. Candidate Scoring & Fit Timing Analysis",
+                        "## 5. Residual Diagnostics, Interpretability & Companion Checks",
+                        "### 5A. Model Diagnostics Table & Residual ACF / Ljung-Box Check",
+                        "### 5B. Model Interpretability & Top CV Candidates",
+                        "### 5C. Optional Community Companion: `numereval` (Council of Elders)",
+                    ),
+                    "lightgbm_unity.ipynb": (
+                        "## 1. Executive Scorecard (1A–1B)",
+                        "## 2. Core Performance & Money Visuals (2A–2D)",
+                        "### NumerAPI v6.0 Dataset Discovery & True MMC vs BMC Proxy Check",
+                        "### 2A. Simulated Numerai Staking P&L Dashboard (£)",
+                        "### 2B. Monte Carlo Block-Bootstrap Risk Analysis (£)",
+                        "### 2C–2D. Cumulative (2C) & Rolling 20-Era (2D) Validation CORR",
+                        "## 3. Model Diagnostics & Residual Visuals (3A–3E)",
+                        "### 3A. Model Diagnostics Table",
+                        "### 3B. Error-Direction Envelope Analysis",
+                        "### 3D–3E. Model Interpretability (3D) & Top CV Candidates (3E)",
+                        "## 4. AFML Backtest Visual Story (4A–4B)",
+                        "### 4A. Statistical Credibility & Regime Dashboard",
+                        "### 4B. AFML Backtest Credibility Reference Table",
+                        "## 5. Optional Community Companion: 5A. `numereval` (Council of Elders)",
+                        "### 5B. Candidate Scoring & Fit Timing Analysis",
+                    ),
+                    "minirocket_unity.ipynb": (
+                        "## 1. Executive Scorecard (1A–1B)",
+                        "## 2. Core Performance & Money Visuals (2A–2D)",
+                        "### NumerAPI v6.0 Dataset Discovery & True MMC vs BMC Proxy Check",
+                        "### 2A. Simulated Numerai Staking P&L Dashboard (£)",
+                        "### 2B. Monte Carlo Block-Bootstrap Risk Analysis (£)",
+                        "### 2C–2D. Cumulative (2C) & Rolling 20-Era (2D) Validation CORR",
+                        "## 3. Model Diagnostics & Residual Visuals (3A–3E)",
+                        "### 3A. Model Diagnostics Table",
+                        "### 3B. Error-Direction Envelope Analysis",
+                        "### 3D–3E. Model Interpretability (3D) & Top CV Candidates (3E)",
+                        "## 4. AFML Backtest Visual Story (4A–4B)",
+                        "### 4A. Statistical Credibility & Regime Dashboard",
+                        "### 4B. AFML Backtest Credibility Reference Table",
+                        "## 5. Optional Community Companion: 5A. `numereval` (Council of Elders)",
+                        "### 5B. Candidate Scoring & Fit Timing Analysis",
+                    ),
+                }
+                expected_sections = common_sections + analysis_sections_by_nb.get(nb_name, ())
                 section_positions = []
                 for expected_section in expected_sections:
                     self.assertIn(expected_section, markdown_headings, f"{nb_name} missing {expected_section}")

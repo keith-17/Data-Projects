@@ -9,6 +9,7 @@ import json
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import matplotlib
@@ -943,6 +944,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
             [
                 "variant",
                 "end_capital",
+                "per_era_mean_return_pct",
                 "total_return_pct",
                 "live_round_return_pct",
                 "live_round_profit_gbp",
@@ -969,9 +971,15 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
                 "sanity_status",
             ],
         )
-        # Winner: CORR=0.0231/0.04=57.75%, Sharpe=1.18/2.5=47.2% -> 52.5%
-        self.assertAlmostEqual(float(science_df.loc[0, "science_score_pct"]), 52.5, places=1)
-        self.assertAlmostEqual(float(science_df.loc[0, "live_round_12e_corr"]), round(0.0231 * 12, 4), places=4)
+        # Winner: Model [Tuned] CORR=0.0231/0.04=57.75%, Sharpe=1.18/2.5=47.2% -> 52.5%; Default -> 41.5%
+        sci_by_var = science_df.set_index("variant")["science_score_pct"]
+        self.assertAlmostEqual(float(sci_by_var["Model [Default]"]), 41.5, places=1)
+        self.assertAlmostEqual(float(sci_by_var["[WINNER] Model [Tuned]"]), 52.5, places=1)
+        self.assertAlmostEqual(
+            float(science_df.set_index("variant").loc["[WINNER] Model [Tuned]", "live_round_12e_corr"]),
+            round(0.0231 * 12, 4),
+            places=4,
+        )
         self.assertEqual(utils.compute_science_score_pct(0.040, 2.50), 100.0)
         self.assertEqual(utils.compute_science_score_pct(0.080, 5.00), 100.0)
         self.assertEqual(utils.compute_science_score_pct(-0.01, -0.50), 0.0)
@@ -984,12 +992,15 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
             pd.Series([0.02] * 24, index=np.arange(1, 25)),
         ]
         m_lr, s_lr = utils.build_executive_scorecard_tables(comp_with_eras, best_variant_name="Model [Tuned]")
-        self.assertEqual(m_lr.loc[0, "live_rounds_span"], "2.0 rds (24e)")
-        self.assertAlmostEqual(float(m_lr.loc[0, "live_round_profit_gbp"]), round(285.40 / 2.0, 2), places=2)
-        self.assertAlmostEqual(float(s_lr.loc[0, "live_round_12e_corr"]), 0.24, places=4)
-        self.assertAlmostEqual(float(s_lr.loc[0, "live_round_12e_pos_pct"]), 100.0, places=1)
-        self.assertEqual(money_df.loc[0, "variant"], "[WINNER] Model [Tuned]")
-        self.assertIn("1.00 yr", str(money_df.loc[0, "tuw_max_eras"]))
+        m_lr_win = m_lr.set_index("variant").loc["[WINNER] Model [Tuned]"]
+        s_lr_win = s_lr.set_index("variant").loc["[WINNER] Model [Tuned]"]
+        self.assertEqual(m_lr_win["live_rounds_span"], "2.0 rds (24e)")
+        self.assertAlmostEqual(float(m_lr_win["live_round_profit_gbp"]), round(285.40 / 2.0, 2), places=2)
+        self.assertAlmostEqual(float(s_lr_win["live_round_12e_corr"]), 0.24, places=4)
+        self.assertAlmostEqual(float(s_lr_win["live_round_12e_pos_pct"]), 100.0, places=1)
+        money_win = money_df.set_index("variant").loc["[WINNER] Model [Tuned]"]
+        self.assertIn("[WINNER] Model [Tuned]", set(money_df["variant"]))
+        self.assertIn("1.00 yr", str(money_win["tuw_max_eras"]))
         # Original DataFrame must remain unmutated
         self.assertEqual(comp_df.loc[0, "variant"], "Model [Default]")
 
@@ -1006,7 +1017,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
                 "directional_hit_rate",
             ],
         )
-        self.assertEqual(diag_df.loc[0, "variant"], "[WINNER] Model [Tuned]")
+        self.assertIn("[WINNER] Model [Tuned]", set(diag_df["variant"]))
 
         rng = np.random.default_rng(123)
         eras_30 = np.repeat(np.arange(1001, 1031, dtype=np.int32), 20)
@@ -1386,6 +1397,98 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
             val_loader=functools.partial(_load_validation_eras_subset, X_va),
         )
         self.assertTrue(np.allclose(seq_preds, par_chunk_preds, atol=1e-12))
+
+
+class _ExplodingWalkForwardEstimator(BaseNumeraiEstimator):
+    """Top-level helper estimator that raises inside fit to verify fail-fast cancellation."""
+
+    def fit(self, X: pd.DataFrame, y: pd.Series, sample_weight: Optional[np.ndarray] = None) -> "_ExplodingWalkForwardEstimator":
+        raise RuntimeError("boom in worker")
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        return np.zeros(len(X), dtype=np.float32)
+
+
+def _failing_chunk_loader(eras: Any) -> pd.DataFrame:
+    raise ValueError("chunk load failed")
+
+
+class TestConcurrencyAndRamBudget(unittest.TestCase):
+    """Focused unit tests for timed_stage, iter_prefetched_chunks, max_extractor_lookback, and RAM-budgeted walk-forward."""
+
+    def test_timed_stage_tracks_elapsed_and_preserves_tracemalloc_state(self) -> None:
+        import tracemalloc
+
+        was_tracing = tracemalloc.is_tracing()
+        with utils.timed_stage("fast_noop", track_peak=False):
+            _ = sum(range(100))
+        with utils.timed_stage("peak_tracked", track_peak=True):
+            _ = [i * 2 for i in range(500)]
+        self.assertEqual(tracemalloc.is_tracing(), was_tracing)
+
+        with self.assertRaisesRegex(ValueError, "stage error"):
+            with utils.timed_stage("failing_stage", track_peak=True):
+                raise ValueError("stage error")
+        self.assertEqual(tracemalloc.is_tracing(), was_tracing)
+
+    def test_iter_prefetched_chunks_preserves_order_and_propagates_errors(self) -> None:
+        self.assertEqual(list(utils.iter_prefetched_chunks(lambda_free_double, [])), [])
+        items = [1, 2, 3, 4]
+        out = list(utils.iter_prefetched_chunks(lambda_free_double, items))
+        self.assertEqual(out, [2, 4, 6, 8])
+
+        with self.assertRaisesRegex(ValueError, "chunk load failed"):
+            list(utils.iter_prefetched_chunks(_failing_chunk_loader, [1, 2]))
+
+    def test_max_extractor_lookback(self) -> None:
+        from sklearn.pipeline import Pipeline
+        from baseline_utils import AutoCorrFlip
+
+        self.assertEqual(utils.max_extractor_lookback(None), 0)
+        est = AutoCorrFlip(top_k=2)
+        est.extractor_ = NumeraiExtractions(rolling_era_windows=(4, 12), ticker_lag_steps=(2,))
+        pipe = Pipeline([("estimator", est)])
+        self.assertEqual(utils.max_extractor_lookback(pipe), 12)
+
+    def test_compute_ram_budgeted_wf_jobs_throttles_and_clamps(self) -> None:
+        with mock.patch.object(utils, "_get_available_ram_gb", return_value=0.05):
+            self.assertEqual(
+                utils._compute_ram_budgeted_wf_jobs(8, n_rows=500_000, n_features=200, n_steps=6, has_inner_threads=False),
+                1,
+            )
+        with mock.patch.object(utils, "_get_available_ram_gb", return_value=32.0):
+            jobs = utils._compute_ram_budgeted_wf_jobs(8, n_rows=1000, n_features=50, n_steps=4, has_inner_threads=False)
+            self.assertGreaterEqual(jobs, 1)
+            self.assertLessEqual(jobs, 4)
+
+    def test_walk_forward_predict_fail_fast_propagates_worker_error(self) -> None:
+        from sklearn.pipeline import Pipeline
+
+        tr_eras = np.repeat(np.arange(1, 7, dtype=np.int32), 5)
+        va_eras = np.repeat(np.arange(8, 14, dtype=np.int32), 5)
+        X_tr = pd.DataFrame({"era": tr_eras, "feature_a": np.zeros(len(tr_eras), dtype=np.float32)})
+        y_tr = pd.Series(np.zeros(len(tr_eras), dtype=np.float32))
+        X_va = pd.DataFrame({"era": va_eras, "feature_a": np.zeros(len(va_eras), dtype=np.float32)})
+        y_va = pd.Series(np.zeros(len(va_eras), dtype=np.float32))
+        pipe = Pipeline([("estimator", _ExplodingWalkForwardEstimator())])
+
+        with self.assertRaisesRegex(RuntimeError, "boom in worker"):
+            walk_forward_predict(
+                pipe,
+                X_tr,
+                y_tr,
+                pd.Series(tr_eras),
+                X_va,
+                y_va,
+                pd.Series(va_eras),
+                step_eras=2,
+                target_horizon_eras=1,
+                n_jobs=2,
+            )
+
+
+def lambda_free_double(x: int) -> int:
+    return x * 2
 
 
 if __name__ == "__main__":

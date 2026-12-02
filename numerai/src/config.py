@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import pandas as pd
 
 # Staking & wallet mechanics (Numerai Classic weekly overlapping rounds)
@@ -10,6 +11,51 @@ CLASSIC_SETTLEMENT_ROUNDS: int = 12
 DEFAULT_START_CAPITAL_GBP: float = 1000.0
 DEFAULT_PAYOUT_FACTOR: float = 1.0
 LIVE_PAYOUT_FACTOR: float = 0.5
+
+
+@dataclass(frozen=True)
+class StakingBasis:
+    """Single source of truth for staking P&L simulation settings and report labels."""
+
+    payout_rule: str = "r1393"
+    payout_factor: float = LIVE_PAYOUT_FACTOR
+    mmc_haircut: float = 1.0
+    use_mmc: bool = True
+    concurrent_rounds: int = CLASSIC_CONCURRENT_ROUNDS
+    settlement_rounds: int = CLASSIC_SETTLEMENT_ROUNDS
+    staking_mode: str = "compound"
+    label: str = "Conservative R1393 (PF=0.5, single haircut)"
+
+
+STAKING_BASIS_CONSERVATIVE = StakingBasis(
+    payout_rule="r1393",
+    payout_factor=LIVE_PAYOUT_FACTOR,
+    mmc_haircut=1.0,
+    use_mmc=True,
+    label="Conservative R1393 (PF=0.5, 1.0x MMC)",
+)
+STAKING_BASIS_TEXTBOOK = StakingBasis(
+    payout_rule="r1393",
+    payout_factor=DEFAULT_PAYOUT_FACTOR,
+    mmc_haircut=1.0,
+    use_mmc=True,
+    label="Textbook R1393 (PF=1.0, 1.0x MMC)",
+)
+STAKING_BASIS_SCORE_ONLY = StakingBasis(
+    payout_rule="r1393",
+    payout_factor=LIVE_PAYOUT_FACTOR,
+    mmc_haircut=0.0,
+    use_mmc=False,
+    label="Score-Only R1393 (CORR only, PF=0.5)",
+)
+STAKING_BASIS_PRE_1393 = StakingBasis(
+    payout_rule="pre_1393",
+    payout_factor=LIVE_PAYOUT_FACTOR,
+    mmc_haircut=1.0,
+    use_mmc=True,
+    label="Pre-1393 Sensitivity (PF=0.5, 1.0x MMC)",
+)
+DEFAULT_HEADLINE_STAKING_BASIS = STAKING_BASIS_CONSERVATIVE
 
 # Numerai Classic payout-regime boundaries
 R1393_START_ERA: int = 1393
