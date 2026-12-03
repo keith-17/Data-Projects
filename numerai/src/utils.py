@@ -5143,6 +5143,7 @@ def plot_stake_pnl_dashboard(
     overlay_y_arrays: List[np.ndarray] = []
     if overlay_curves:
         default_overlay_styles = {
+            "v6 Benchmark Ceiling [Empirical]": ("#0d9488", ":"),
             "SOTA Benchmark Ceiling [Upper Bound]": ("#059669", ":"),
             "Oracle Ceiling [Upper Bound]": ("#d97706", ":"),
             "Anti-Oracle [Lower Bound]": ("#991b1b", ":"),
@@ -5568,47 +5569,69 @@ def plot_stake_pnl_monte_carlo_overlay(
     *,
     primary_label: str = "Best Model [Walk-Forward]",
     baseline_label: str = "RandomShuffle [Noise Floor]",
+    sota_mc: Optional[Mapping[str, Any]] = None,
+    sota_label: str = "v6 Benchmark Ceiling [Empirical]",
     title_prefix: str = "2B",
     save_dir: Optional[Any] = None,
     save_stem: Optional[str] = None,
 ) -> None:
-    """Plot 3 separate Monte Carlo overlay figures (Distribution, Example Paths, P&L Fan) comparing primary vs baseline."""
+    """Plot 3 separate Monte Carlo overlay figures (Distribution, Example Paths, P&L Fan) comparing primary, baseline, and optional SOTA."""
     import matplotlib.pyplot as plt
-    from matplotlib.ticker import FuncFormatter
+    from matplotlib.ticker import FuncFormatter, NullFormatter
 
     p_finals = np.asarray(primary_mc.get("final_stakes", np.empty(0)), dtype=np.float64)
     b_finals = np.asarray(baseline_mc.get("final_stakes", np.empty(0)), dtype=np.float64)
     if len(p_finals) == 0 or len(b_finals) == 0:
         return
+    s_finals = np.asarray(sota_mc.get("final_stakes", np.empty(0)), dtype=np.float64) if sota_mc is not None else np.empty(0)
+    has_sota = len(s_finals) > 0
 
     start_cap = float(primary_mc.get("start_capital", 1000.0))
     p_dist_fill, p_dist_line = "#10b981", "#047857"
     b_dist_fill, b_dist_line = "#f59e0b", "#b45309"
+    s_dist_fill, s_dist_line = "#14b8a6", "#0f766e"
     p_fan_fill, p_fan_line = "#8b5cf6", "#6d28d9"
     b_fan_fill, b_fan_line = "#fb923c", "#ea580c"
+    s_fan_fill, s_fan_line = "#14b8a6", "#0f766e"
+    title_suffix = f"{primary_label} vs {baseline_label}" + (f" vs {sota_label}" if has_sota else "")
 
     # 1) Final Wallet Distribution Overlay
     fig1, ax1 = plt.subplots(figsize=(13.5, 5.2), facecolor="white")
     ax1.set_facecolor("white")
-    combined_f = np.concatenate([p_finals, b_finals])
+    combined_f = np.concatenate([p_finals, b_finals, s_finals] if has_sota else [p_finals, b_finals])
     f_min, f_max = float(np.min(combined_f)), float(np.max(combined_f))
-    span = max(f_max - f_min, start_cap * 0.05)
-    bins = np.linspace(max(0.0, f_min - 0.04 * span), f_max + 0.04 * span, 36)
+    non_sota_max = max(float(np.max(p_finals)), float(np.max(b_finals)), start_cap)
+    use_log_dist = has_sota and float(np.max(s_finals)) > non_sota_max * 2.5 and f_min > 0.0
+    if use_log_dist:
+        bins = np.geomspace(max(1.0, f_min * 0.9), f_max * 1.1, 40)
+    else:
+        span = max(f_max - f_min, start_cap * 0.05)
+        bins = np.linspace(max(0.0, f_min - 0.04 * span), f_max + 0.04 * span, 36)
     ax1.hist(b_finals, bins=bins, color=b_dist_fill, alpha=0.45, edgecolor="white", label=f"{baseline_label} (P(Profit)={float(baseline_mc.get('mc_prob_profit_pct', 0.0)):.1f}%)")
     ax1.hist(p_finals, bins=bins, color=p_dist_fill, alpha=0.52, edgecolor="white", label=f"{primary_label} (P(Profit)={float(primary_mc.get('mc_prob_profit_pct', 0.0)):.1f}%)")
+    if has_sota:
+        ax1.hist(s_finals, bins=bins, color=s_dist_fill, alpha=0.38, edgecolor="white", label=f"{sota_label} (P(Profit)={float(sota_mc.get('mc_prob_profit_pct', 0.0)):.1f}%)")
     p_med = float(primary_mc.get("mc_median_final_stake", np.median(p_finals)))
     b_med = float(baseline_mc.get("mc_median_final_stake", np.median(b_finals)))
     ax1.axvline(start_cap, color="#0f172a", linestyle="--", linewidth=1.6, label=f"Start (£{start_cap:,.0f})")
     ax1.axvline(b_med, color=b_dist_line, linestyle="-.", linewidth=2.0, label=f"{baseline_label} Median (£{b_med:,.2f})")
     ax1.axvline(p_med, color=p_dist_line, linestyle="-", linewidth=2.3, label=f"{primary_label} Median (£{p_med:,.2f})")
-    ax1.xaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
+    if has_sota:
+        s_med = float(sota_mc.get("mc_median_final_stake", np.median(s_finals)))
+        ax1.axvline(s_med, color=s_dist_line, linestyle=":", linewidth=2.2, label=f"{sota_label} Median (£{s_med:,.2f})")
+    if use_log_dist:
+        ax1.set_xscale("log")
+        ax1.xaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
+        ax1.xaxis.set_minor_formatter(NullFormatter())
+    else:
+        ax1.xaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
     ax1.set_xlabel("Final One-Wallet Balance (£)")
     ax1.set_ylabel("Simulated Paths")
-    ax1.set_title(f"{title_prefix}-Overlay (1/3). Final Wallet Distribution — {primary_label} vs {baseline_label}", fontsize=12.5, fontweight="bold", pad=10)
+    ax1.set_title(f"{title_prefix}-Overlay (1/3). Final Wallet Distribution — {title_suffix}", fontsize=12.0, fontweight="bold", pad=10)
     ax1.grid(axis="y", color="#e2e8f0", linewidth=0.8)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
-    ax1.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.8)
+    ax1.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.4)
     fig1.tight_layout()
     _save_and_show_mc_overlay_fig(fig1, save_dir, save_stem, "mc_overlay_1_distribution")
 
@@ -5622,7 +5645,13 @@ def plot_stake_pnl_monte_carlo_overlay(
         (baseline_mc.get("example_winning_path"), "#2563eb", "--", f"{baseline_label} Winning"),
         (baseline_mc.get("example_losing_path"), "#9333ea", ":", f"{baseline_label} Losing"),
     ]
+    if sota_mc is not None:
+        path_specs.extend([
+            (sota_mc.get("example_winning_path"), "#0d9488", "-.", f"{sota_label} Winning"),
+            (sota_mc.get("example_losing_path"), "#115e59", ":", f"{sota_label} Losing"),
+        ])
     path_arrays: List[np.ndarray] = []
+    non_sota_path_arrays: List[np.ndarray] = []
     for ex, col, ls, lbl in path_specs:
         if ex is not None and ex.get("equity_path") is not None:
             arr = np.asarray(ex["equity_path"], dtype=np.float64)
@@ -5637,23 +5666,35 @@ def plot_stake_pnl_monte_carlo_overlay(
                 label=f"{lbl}: End £{float(ex['final_val']):,.0f} (Dip {float(ex['max_drawdown_pct']):.1f}%)",
             )
             path_arrays.append(arr)
-    paths_ylim = _compute_wallet_ylim(path_arrays, start_cap)
-    if paths_ylim is not None:
-        ax2.set_ylim(*paths_ylim)
-    ax2.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
+            if sota_label not in lbl:
+                non_sota_path_arrays.append(arr)
+    all_p_finite = np.concatenate([a[np.isfinite(a)] for a in path_arrays]) if path_arrays else np.array([start_cap])
+    non_sota_p_max = float(np.max(np.concatenate([a[np.isfinite(a)] for a in non_sota_path_arrays]))) if non_sota_path_arrays else start_cap
+    if sota_mc is not None and float(np.max(all_p_finite)) > max(non_sota_p_max, start_cap) * 2.5 and float(np.min(all_p_finite)) > 0.0:
+        ax2.set_yscale("log")
+        ax2.set_ylim(max(1.0, float(np.min(all_p_finite)) * 0.85), float(np.max(all_p_finite)) * 1.25)
+        ax2.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
+        ax2.yaxis.set_minor_formatter(NullFormatter())
+    else:
+        paths_ylim = _compute_wallet_ylim(path_arrays, start_cap)
+        if paths_ylim is not None:
+            ax2.set_ylim(*paths_ylim)
+        ax2.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
     ax2.set_xlabel("Simulated Week (Era Step)")
     ax2.set_ylabel("One-Wallet Balance (£)")
-    ax2.set_title(f"{title_prefix}-Overlay (2/3). Example Paths — {primary_label} vs {baseline_label}", fontsize=12.5, fontweight="bold", pad=10)
+    ax2.set_title(f"{title_prefix}-Overlay (2/3). Example Paths — {title_suffix}", fontsize=12.0, fontweight="bold", pad=10)
     ax2.grid(axis="y", color="#e2e8f0", linewidth=0.8)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
-    ax2.legend(loc="best", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.5)
+    ax2.legend(loc="best", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.2)
     fig2.tight_layout()
     _save_and_show_mc_overlay_fig(fig2, save_dir, save_stem, "mc_overlay_2_example_paths")
 
     # 3) Simulated P&L Fan Chart Overlay (25th–75th IQR + Median)
     p_sim = np.asarray(primary_mc.get("sim_equity_paths", np.empty((0, 0))), dtype=np.float64)
     b_sim = np.asarray(baseline_mc.get("sim_equity_paths", np.empty((0, 0))), dtype=np.float64)
+    s_sim = np.asarray(sota_mc.get("sim_equity_paths", np.empty((0, 0))), dtype=np.float64) if sota_mc is not None else np.empty((0, 0))
+    has_sota_sim = s_sim.ndim == 2 and s_sim.shape[0] > 0
     if p_sim.ndim == 2 and p_sim.shape[0] > 0 and b_sim.ndim == 2 and b_sim.shape[0] > 0:
         fig3, ax3 = plt.subplots(figsize=(13.5, 5.4), facecolor="white")
         ax3.set_facecolor("white")
@@ -5666,6 +5707,14 @@ def plot_stake_pnl_monte_carlo_overlay(
         p_p25, p_p50, p_p75 = np.percentile(p_pnl, [25.0, 50.0, 75.0], axis=0)
 
         ax3.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.3, zorder=2, label="Break-even (£0 P&L)")
+        if has_sota_sim:
+            s_pnl = np.hstack([np.zeros((s_sim.shape[0], 1), dtype=np.float64), s_sim - start_cap])
+            steps_s = np.arange(s_pnl.shape[1], dtype=np.int64)
+            s_p25, s_p50, s_p75 = np.percentile(s_pnl, [25.0, 50.0, 75.0], axis=0)
+            ax3.fill_between(steps_s, s_p25, s_p75, color=s_fan_fill, alpha=0.20, zorder=1, label=f"{sota_label} 25th–75th IQR")
+            ax3.plot(steps_s, s_p50, color=s_fan_line, linestyle=":", linewidth=2.2, zorder=3, label=f"{sota_label} Median (£{float(s_p50[-1]):+,.2f})")
+            if float(np.max(s_p75)) > max(float(np.max(p_p75)), float(np.max(b_p75)), start_cap) * 2.5:
+                ax3.set_yscale("symlog", linthresh=max(start_cap * 0.25, 250.0))
         ax3.fill_between(steps_b, b_p25, b_p75, color=b_fan_fill, alpha=0.24, zorder=1, label=f"{baseline_label} 25th–75th IQR")
         ax3.plot(steps_b, b_p50, color=b_fan_line, linestyle="-.", linewidth=2.2, zorder=3, label=f"{baseline_label} Median (£{float(b_p50[-1]):+,.2f})")
         ax3.fill_between(steps_p, p_p25, p_p75, color=p_fan_fill, alpha=0.26, zorder=2, label=f"{primary_label} 25th–75th IQR")
@@ -5674,11 +5723,11 @@ def plot_stake_pnl_monte_carlo_overlay(
         ax3.yaxis.set_major_formatter(FuncFormatter(_format_signed_gbp_tick))
         ax3.set_xlabel("Simulated Week (Era Step)")
         ax3.set_ylabel("Cumulative P&L (£)")
-        ax3.set_title(f"{title_prefix}-Overlay (3/3). Simulated P&L Fan Chart (IQR & Median) — {primary_label} vs {baseline_label}", fontsize=12.5, fontweight="bold", pad=10)
+        ax3.set_title(f"{title_prefix}-Overlay (3/3). Simulated P&L Fan Chart (IQR & Median) — {title_suffix}", fontsize=12.0, fontweight="bold", pad=10)
         ax3.grid(axis="y", color="#e2e8f0", linewidth=0.8)
         ax3.spines["top"].set_visible(False)
         ax3.spines["right"].set_visible(False)
-        ax3.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.8)
+        ax3.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.4)
         fig3.tight_layout()
         _save_and_show_mc_overlay_fig(fig3, save_dir, save_stem, "mc_overlay_3_fan_chart")
 
@@ -7395,7 +7444,13 @@ def _order_scorecard_with_oracles(
     if "variant" not in out.columns or out.empty:
         return out
     v_str = out["variant"].astype(str)
-    is_upper = v_str.isin({"SOTA Benchmark Ceiling [Upper Bound]", "Oracle Ceiling [Upper Bound]"})
+    is_upper = v_str.isin(
+        {
+            "v6 Benchmark Ceiling [Empirical]",
+            "SOTA Benchmark Ceiling [Upper Bound]",
+            "Oracle Ceiling [Upper Bound]",
+        }
+    )
     is_lower = v_str == "Anti-Oracle [Lower Bound]"
     is_mid = ~(is_upper | is_lower)
     mid_df = out.loc[is_mid].copy()
@@ -8915,16 +8970,21 @@ def compute_variant_mmc_and_scenarios(
 ) -> Tuple[str, Optional[pd.Series], Dict[str, Any]]:
     """Compute per-era MMC/BMC contribution and dual-scenario live staking results for one variant."""
     staking_is_proxy = bool(contrib_info["mmc_is_proxy"])
-    v_era_corrs = results_by_variant[variant_name]["validation_era_corrs"]
-    v_era_contrib = compute_per_era_mmc(
-        val_mmc_df,
-        results_by_variant[variant_name]["validation_preds"],
-        meta_model_path=contrib_info["meta_model_path"],
-        benchmark_path=contrib_info["benchmark_path"],
-        is_benchmark_proxy=staking_is_proxy,
-        era_col=era_col,
-        target_col=target_col,
-    )
+    v_entry = results_by_variant[variant_name]
+    v_era_corrs = v_entry["validation_era_corrs"]
+    v_preds = v_entry.get("validation_preds")
+    if v_preds is not None:
+        v_era_contrib = compute_per_era_mmc(
+            val_mmc_df,
+            v_preds,
+            meta_model_path=contrib_info["meta_model_path"],
+            benchmark_path=contrib_info["benchmark_path"],
+            is_benchmark_proxy=staking_is_proxy,
+            era_col=era_col,
+            target_col=target_col,
+        )
+    else:
+        v_era_contrib = None
     v_scenarios = simulate_live_staking_scenarios(
         v_era_corrs,
         per_era_mmc=v_era_contrib,
@@ -9139,10 +9199,12 @@ def plot_reference_ladder_pnl_overlay(
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
     save_path: Optional[Any] = None,
     include_variants: Optional[Sequence[str]] = None,
+    log_scale: bool = False,
+    log_floor_gbp: float = 1.0,
 ) -> pd.DataFrame:
     """Plot a clean-scale £ equity-curve overlay comparing plural elite ceilings, singular winner, noise floor, and slow-bleed floors."""
     import matplotlib.pyplot as plt
-    from matplotlib.ticker import FuncFormatter
+    from matplotlib.ticker import FuncFormatter, NullFormatter
 
     if not stake_pnl_by_variant:
         raise ValueError("stake_pnl_by_variant must contain at least one variant.")
@@ -9187,15 +9249,17 @@ def plot_reference_ladder_pnl_overlay(
     start_cap = float(stake_pnl_by_variant[ordered_names[0]].get("start_capital", 1000.0))
     ax.axhline(start_cap, color="#0f172a", linestyle=":", linewidth=1.1, alpha=0.7, zorder=2)
 
+    floor_clip = max(float(log_floor_gbp), 1e-6)
     for name in eq_df.columns:
         color, linestyle, lw, zord = _resolve_reference_ladder_style(name, best_variant_name=best_variant_name)
         y_vals = eq_df[name].to_numpy(dtype=np.float64)
         end_val = float(y_vals[-1]) if len(y_vals) else start_cap
         ret_pct = ((end_val / max(start_cap, 1e-9)) - 1.0) * 100.0
+        plot_y = np.maximum(y_vals, floor_clip) if log_scale else y_vals
         prefix = "[MODEL] " if name == best_variant_name else ""
         ax.plot(
             x_pos,
-            y_vals,
+            plot_y,
             color=color,
             linestyle=linestyle,
             linewidth=lw,
@@ -9204,11 +9268,17 @@ def plot_reference_ladder_pnl_overlay(
             label=f"{prefix}{name} (£{end_val:,.0f}, {ret_pct:+.1f}%)",
         )
         if name == best_variant_name and len(x_pos) > 0:
-            ax.scatter([x_pos[-1]], [end_val], color=color, edgecolors="white", s=65, zorder=7)
+            ax.scatter([x_pos[-1]], [float(plot_y[-1])], color=color, edgecolors="white", s=65, zorder=7)
 
     ax.set_xticks(x_pos[::tick_step])
     ax.set_xticklabels(era_labels[::tick_step], rotation=40, ha="right", fontsize=8.5)
-    ax.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
+    if log_scale:
+        ax.set_yscale("log")
+        ax.set_ylim(bottom=max(floor_clip * 0.8, 0.5))
+        ax.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
+        ax.yaxis.set_minor_formatter(NullFormatter())
+    else:
+        ax.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
     ax.set_xlabel("Validation Era")
     ax.set_ylabel("Wallet Equity (£)")
     ax.set_title(title, fontsize=12.5, fontweight="bold", pad=10)
@@ -9658,3 +9728,345 @@ def plot_walk_forward_yearly_performance(
     plt.show()
     plt.close(fig)
     return yearly_df
+
+
+def build_wallet_segment_table(
+    stake_pnl_by_variant: Mapping[str, Mapping[str, Any]],
+    model_results: Mapping[str, Mapping[str, Any]],
+    *,
+    variants: Optional[Sequence[str]] = None,
+    segment_eras: int = 52,
+) -> pd.DataFrame:
+    """Slice each continuous £ equity curve into fixed era segments without resetting capital."""
+    if not stake_pnl_by_variant or segment_eras <= 0:
+        return pd.DataFrame()
+
+    pool = list(variants) if variants is not None else list(stake_pnl_by_variant.keys())
+    selected = [v for v in pool if v in stake_pnl_by_variant and not is_extreme_unit_test_bound(v)]
+    if not selected:
+        return pd.DataFrame()
+
+    rows: List[Dict[str, Any]] = []
+    for v_name in selected:
+        pnl = stake_pnl_by_variant[v_name]
+        eq = pnl.get("equity_curve")
+        if eq is None or len(eq) == 0:
+            continue
+        eq_s = pd.Series(eq, dtype=np.float64)
+        start_cap = float(pnl.get("start_capital", 1000.0))
+        corr_s = None
+        if v_name in model_results and "validation_era_corrs" in model_results[v_name]:
+            corr_s = pd.Series(model_results[v_name]["validation_era_corrs"], dtype=np.float64)
+
+        n_tot = len(eq_s)
+        prev_end = start_cap
+        for s_idx in range(0, n_tot, int(segment_eras)):
+            e_idx = min(n_tot, s_idx + int(segment_eras))
+            eq_slice = eq_s.loc[eq_s.index[s_idx:e_idx]]
+            end_val = float(eq_slice.to_numpy()[-1])
+            seg_ret_pct = ((end_val / prev_end) - 1.0) * 100.0 if prev_end > 1e-9 else 0.0
+            prev_end = end_val
+
+            seg_label = f"Eras {eq_slice.index[0]}–{eq_slice.index[-1]}"
+            mean_c = np.nan
+            sr = np.nan
+            if corr_s is not None and len(corr_s) >= e_idx:
+                c_vals = corr_s.loc[corr_s.index[s_idx:e_idx]].dropna().to_numpy(dtype=np.float64)
+                if len(c_vals) > 0:
+                    mean_c = float(np.mean(c_vals))
+                    std_c = float(np.std(c_vals, ddof=1)) if len(c_vals) > 1 else 0.0
+                    sr = float(mean_c / std_c) if std_c > 1e-12 else 0.0
+
+            rows.append(
+                {
+                    "segment": seg_label,
+                    "n_eras": int(len(eq_slice)),
+                    "variant": v_name,
+                    "mean_corr": round(mean_c, 4) if np.isfinite(mean_c) else np.nan,
+                    "sharpe": round(sr, 3) if np.isfinite(sr) else np.nan,
+                    "segment_return_pct": round(seg_ret_pct, 2),
+                    "segment_end_gbp": round(end_val, 2),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def compute_rolling_window_staking_summary(
+    model_results: Mapping[str, Mapping[str, Any]],
+    *,
+    variants: Optional[Sequence[str]] = None,
+    mmc_by_variant: Optional[Mapping[str, Optional[pd.Series]]] = None,
+    staking_is_proxy: bool = True,
+    basis: StakingBasis = DEFAULT_HEADLINE_STAKING_BASIS,
+    val_era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    window_eras: int = 104,
+    step_eras: int = 26,
+    total_capital: float = 1000.0,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Evaluate 104-era (2-year) rolling staking blocks starting at £1,000 identically across variants."""
+    if not model_results or window_eras <= 0 or step_eras <= 0:
+        return pd.DataFrame(), pd.DataFrame()
+
+    pool = list(variants) if variants is not None else list(model_results.keys())
+    selected = [
+        v for v in pool
+        if v in model_results and "validation_era_corrs" in model_results[v] and not is_extreme_unit_test_bound(v)
+    ]
+    if not selected:
+        return pd.DataFrame(), pd.DataFrame()
+
+    mmc_map = mmc_by_variant or {}
+    hc = float(basis.mmc_haircut) if staking_is_proxy else 1.0
+    date_s = pd.Series(val_era_dates) if isinstance(val_era_dates, (pd.Series, Mapping)) else None
+
+    window_cols: Dict[str, pd.Series] = {}
+    summary_rows: List[Dict[str, Any]] = []
+    for v_name in selected:
+        r_s = pd.Series(model_results[v_name]["validation_era_corrs"], dtype=np.float64).dropna()
+        if len(r_s) < int(window_eras):
+            continue
+        m_raw = mmc_map.get(v_name)
+        m_s = pd.Series(m_raw, dtype=np.float64).reindex(r_s.index) * hc if m_raw is not None else None
+        if m_s is not None:
+            m_s.name = "bmc_proxy" if staking_is_proxy else "mmc"
+
+        w_vals: Dict[str, float] = {}
+        for s_idx in range(0, len(r_s) - int(window_eras) + 1, int(step_eras)):
+            win_idx = r_s.index[s_idx : s_idx + int(window_eras)]
+            r_win = r_s.loc[win_idx]
+            m_win = m_s.loc[win_idx] if m_s is not None else None
+            d_win = date_s.reindex(r_win.index) if date_s is not None else None
+            pnl_w = simulate_stake_pnl(
+                r_win,
+                per_era_mmc=m_win,
+                mmc_is_proxy=staking_is_proxy,
+                total_capital=total_capital,
+                concurrent_rounds=basis.concurrent_rounds,
+                settlement_rounds=basis.settlement_rounds,
+                payout_factor=basis.payout_factor,
+                payout_rule=basis.payout_rule,
+                staking_mode="compound",
+                era_dates=d_win,
+            )
+            w_label = f"{r_win.index[0]}–{r_win.index[-1]}"
+            w_vals[w_label] = float(pnl_w["total_return_pct"])
+
+        if not w_vals:
+            continue
+        s_win = pd.Series(w_vals, name=v_name, dtype=np.float64)
+        window_cols[v_name] = s_win
+        arr = s_win.to_numpy(dtype=np.float64)
+        summary_rows.append(
+            {
+                "variant": v_name,
+                "n_windows": int(len(arr)),
+                "min_return_pct": round(float(np.min(arr)), 2),
+                "p25_return_pct": round(float(np.percentile(arr, 25)), 2),
+                "median_return_pct": round(float(np.median(arr)), 2),
+                "p75_return_pct": round(float(np.percentile(arr, 75)), 2),
+                "max_return_pct": round(float(np.max(arr)), 2),
+                "pct_profitable_windows": round(float(np.mean(arr > 0.0) * 100.0), 1),
+            }
+        )
+
+    if not window_cols:
+        return pd.DataFrame(), pd.DataFrame()
+    return pd.DataFrame(summary_rows), pd.DataFrame(window_cols)
+
+
+def plot_rolling_window_staking_comparison(
+    window_returns_df: pd.DataFrame,
+    *,
+    best_variant_name: str,
+    title: str = "2-Year Block Skill (Fresh £1,000 per 104-Era Window — Start-Date Sensitivity)",
+    save_path: Optional[Any] = None,
+) -> pd.DataFrame:
+    """Plot rolling 104-era window return paths and distribution boxplots across variants."""
+    import matplotlib.pyplot as plt
+
+    if window_returns_df is None or window_returns_df.empty:
+        return pd.DataFrame()
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(15.0, 5.2), gridspec_kw={"width_ratios": [1.5, 1.0]}, facecolor="white")
+    x_pos = np.arange(len(window_returns_df), dtype=np.int64)
+    w_labels = window_returns_df.index.astype(str).to_numpy()
+    tick_step = max(1, len(x_pos) // 8)
+
+    ax_l.set_facecolor("white")
+    ax_l.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.1, zorder=2, label="Breakeven (0%)")
+    box_data: List[np.ndarray] = []
+    box_labels: List[str] = []
+    box_colors: List[str] = []
+
+    for col in window_returns_df.columns:
+        color, ls, lw, zord = _resolve_reference_ladder_style(col, best_variant_name=best_variant_name)
+        vals = window_returns_df[col].to_numpy(dtype=np.float64)
+        med = float(np.nanmedian(vals)) if len(vals) else 0.0
+        prefix = "[MODEL] " if col == best_variant_name else ""
+        ax_l.plot(
+            x_pos,
+            vals,
+            color=color,
+            linestyle=ls,
+            linewidth=lw,
+            marker="o",
+            markersize=3.5,
+            alpha=0.92 if col == best_variant_name else 0.82,
+            zorder=zord,
+            label=f"{prefix}{col} (Med {med:+.1f}%)",
+        )
+        clean_v = vals[np.isfinite(vals)]
+        if len(clean_v) > 0:
+            box_data.append(clean_v)
+            box_labels.append(col if len(col) <= 24 else col[:21] + "...")
+            box_colors.append(color)
+
+    ax_l.set_xticks(x_pos[::tick_step])
+    ax_l.set_xticklabels(w_labels[::tick_step], rotation=30, ha="right", fontsize=8.0)
+    ax_l.set_ylabel("104-Era Window Return (%)")
+    ax_l.set_xlabel("Rolling 2-Year Window (Eras)")
+    ax_l.set_title("A. Return by Entry Window", fontsize=11.0, fontweight="bold")
+    ax_l.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax_l.spines["top"].set_visible(False)
+    ax_l.spines["right"].set_visible(False)
+    ax_l.legend(loc="upper left", fontsize=8.0, frameon=True, facecolor="white", framealpha=0.92)
+
+    ax_r.set_facecolor("white")
+    ax_r.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.1, zorder=2)
+    if box_data:
+        bp = ax_r.boxplot(box_data, patch_artist=True, widths=0.55, medianprops={"color": "#0f172a", "linewidth": 1.6})
+        for patch, c in zip(bp["boxes"], box_colors):
+            patch.set_facecolor(c)
+            patch.set_alpha(0.55)
+        ax_r.set_xticks(np.arange(1, len(box_labels) + 1))
+        ax_r.set_xticklabels(box_labels, rotation=22, ha="right", fontsize=8.0)
+    ax_r.set_ylabel("104-Era Window Return (%)")
+    ax_r.set_title("B. Window Return Distribution", fontsize=11.0, fontweight="bold")
+    ax_r.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax_r.spines["top"].set_visible(False)
+    ax_r.spines["right"].set_visible(False)
+
+    fig.suptitle(title, fontsize=12.5, fontweight="bold", y=0.98)
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
+    if save_path is not None:
+        fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+    return window_returns_df
+
+
+def plot_paired_alpha_decay_vs_benchmark(
+    model_corrs_by_variant: Mapping[str, pd.Series],
+    benchmark_corrs: pd.Series,
+    *,
+    best_variant_name: str,
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    rolling_window: int = 104,
+    block_len: int = 12,
+    n_boot: int = 500,
+    random_state: int = 42,
+    title: Optional[str] = None,
+    save_path: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Plot paired era CORR difference (model - v6 benchmark) with block-bootstrap CI, CUSUM, and gap TuW."""
+    import matplotlib.pyplot as plt
+
+    bench_s = pd.Series(benchmark_corrs, dtype=np.float64).dropna()
+    if best_variant_name not in model_corrs_by_variant or len(bench_s) == 0:
+        return {}
+
+    primary_s = pd.Series(model_corrs_by_variant[best_variant_name], dtype=np.float64).reindex(bench_s.index).dropna()
+    common_idx = primary_s.index.intersection(bench_s.index)
+    if len(common_idx) < 12:
+        return {}
+
+    d_primary = (primary_s.loc[common_idx] - bench_s.loc[common_idx]).to_numpy(dtype=np.float64)
+    n_tot = len(d_primary)
+    win = max(12, min(int(rolling_window), n_tot))
+    d_ser = pd.Series(d_primary, index=common_idx, dtype=np.float64)
+    roll_mean = d_ser.rolling(win, min_periods=max(12, win // 2)).mean()
+    exp_mean = d_ser.expanding(min_periods=12).mean()
+
+    # Moving-block bootstrap 95% CI on rolling mean (respects 12-era target overlap)
+    rng = np.random.default_rng(int(random_state))
+    b_len = max(1, min(int(block_len), win))
+    n_blocks = int(np.ceil(win / b_len))
+    lo_ci = np.full(n_tot, np.nan, dtype=np.float64)
+    hi_ci = np.full(n_tot, np.nan, dtype=np.float64)
+    for idx_pos in range(win - 1, n_tot):
+        seg = d_primary[idx_pos - win + 1 : idx_pos + 1]
+        max_start = len(seg) - b_len
+        if max_start <= 0:
+            continue
+        starts = rng.integers(0, max_start + 1, size=(int(n_boot), n_blocks))
+        offsets = np.arange(b_len)[None, None, :]
+        sampled = seg[starts[:, :, None] + offsets].reshape(int(n_boot), -1)[:, :win]
+        boot_means = sampled.mean(axis=1)
+        lo_ci[idx_pos] = float(np.percentile(boot_means, 2.5))
+        hi_ci[idx_pos] = float(np.percentile(boot_means, 97.5))
+
+    centered_cusum = np.cumsum(d_primary - float(np.mean(d_primary)))
+    break_pos = int(np.argmax(np.abs(centered_cusum)))
+    break_era = common_idx[break_pos]
+    cum_gap = np.cumsum(d_primary)
+    dd_info = compute_drawdown_and_tuw(pd.Series(cum_gap, index=common_idx))
+    gap_tuw = int(dd_info.get("tuw_max_eras", 0))
+
+    fig, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(14.5, 7.2), sharex=True, facecolor="white")
+    x_pos = np.arange(n_tot, dtype=np.int64)
+    era_labels = common_idx.astype(str).to_numpy()
+    tick_step = max(1, n_tot // 10)
+
+    ax_top.set_facecolor("white")
+    ax_top.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.2, zorder=2, label="Parity vs. v6 Benchmark (0.0)")
+    valid_ci = np.isfinite(lo_ci) & np.isfinite(hi_ci)
+    if np.any(valid_ci):
+        ax_top.fill_between(x_pos[valid_ci], lo_ci[valid_ci], hi_ci[valid_ci], color="#93c5fd", alpha=0.35, label=f"95% Block-Boot CI (b={b_len})")
+    ax_top.plot(x_pos, roll_mean.to_numpy(dtype=np.float64), color="#1d4ed8", linewidth=2.3, label=f"{best_variant_name} Rolling {win}e Gap")
+    ax_top.plot(x_pos, exp_mean.to_numpy(dtype=np.float64), color="#0d9488", linestyle="-.", linewidth=1.7, label="Expanding Mean Gap")
+
+    for peer_name, peer_s in model_corrs_by_variant.items():
+        if peer_name == best_variant_name:
+            continue
+        if any(tok in peer_name.lower() for tok in ("tuned", "walk-forward")) and not is_extreme_unit_test_bound(peer_name):
+            p_aligned = pd.Series(peer_s, dtype=np.float64).reindex(common_idx)
+            if p_aligned.notna().sum() >= 12:
+                p_gap_roll = (p_aligned - bench_s.loc[common_idx]).rolling(win, min_periods=max(12, win // 2)).mean()
+                ax_top.plot(x_pos, p_gap_roll.to_numpy(dtype=np.float64), linestyle=":", linewidth=1.6, alpha=0.85, label=f"{peer_name} Rolling {win}e Gap")
+
+    _shade_financial_quarters(ax_top, x_pos, era_dates=era_dates, era_ids=common_idx.to_numpy())
+    ax_top.set_ylabel("CORR Gap (Model − v6)")
+    ax_top.set_title("A. Rolling & Expanding Paired CORR Gap vs. v6 Benchmark", fontsize=11.0, fontweight="bold")
+    ax_top.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax_top.spines["top"].set_visible(False)
+    ax_top.spines["right"].set_visible(False)
+    ax_top.legend(loc="lower left", fontsize=8.2, frameon=True, facecolor="white", framealpha=0.92)
+
+    ax_bot.set_facecolor("white")
+    ax_bot.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.1, zorder=2)
+    ax_bot.plot(x_pos, cum_gap, color="#1d4ed8", linewidth=2.0, label=f"Cumulative Gap (Max Gap TuW: {gap_tuw} eras)")
+    ax_bot.axvline(break_pos, color="#dc2626", linestyle="--", linewidth=1.3, label=f"CUSUM Peak Break: Era {break_era}")
+    _shade_financial_quarters(ax_bot, x_pos, era_dates=era_dates, era_ids=common_idx.to_numpy())
+    ax_bot.set_xticks(x_pos[::tick_step])
+    ax_bot.set_xticklabels(era_labels[::tick_step], rotation=35, ha="right", fontsize=8.5)
+    ax_bot.set_xlabel("Validation Era")
+    ax_bot.set_ylabel("Cumulative CORR Gap")
+    ax_bot.set_title("B. Cumulative Paired CORR Gap & CUSUM Break Point", fontsize=11.0, fontweight="bold")
+    ax_bot.grid(axis="y", color="#e2e8f0", linewidth=0.8)
+    ax_bot.spines["top"].set_visible(False)
+    ax_bot.spines["right"].set_visible(False)
+    ax_bot.legend(loc="lower left", fontsize=8.5, frameon=True, facecolor="white", framealpha=0.92)
+
+    fig.suptitle(title or f"Paired Alpha-Decay Diagnostic — {best_variant_name} vs. v6 Benchmark", fontsize=12.5, fontweight="bold", y=0.985)
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.955])
+    if save_path is not None:
+        fig.savefig(save_path, dpi=180, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+    return {
+        "mean_gap": float(np.mean(d_primary)),
+        "cusum_break_era": break_era,
+        "gap_tuw_max_eras": gap_tuw,
+        "rolling_gap": roll_mean,
+        "expanding_gap": exp_mean,
+    }

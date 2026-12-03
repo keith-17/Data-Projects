@@ -2307,62 +2307,64 @@ def evaluate_oracle_sanity_bounds(
     score_version: str = "v1_skepta",
     random_state: int = 42,
     verbose: bool = False,
+    include_sota_ceiling: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
-    """Compute empirical SOTA Benchmark Ceiling [Upper Bound] from v6 benchmarks plus Anti-Oracle [Lower Bound]."""
+    """Compute Anti-Oracle [Lower Bound] (and optionally SOTA Benchmark Ceiling [Upper Bound] when include_sota_ceiling=True)."""
     from utils import evaluate_numerai_predictions
 
     y_arr = np.asarray(y_validation, dtype=np.float64).ravel()
     bounds: Dict[str, Dict[str, Any]] = {}
 
-    bench = _load_and_align_v6_benchmark_df(
-        val_meta_df,
-        len(y_arr),
-        benchmark_path=benchmark_path,
-        data_dir=data_dir,
-        data_version=data_version,
-        workspace_root=workspace_root,
-        auto_download=auto_download,
-    )
-    if bench.path is not None and bench.df is not None and bench.columns:
-        best_col = bench.columns[0]
-        best_corr = -np.inf
-        for col in bench.columns:
-            col_eval = evaluate_numerai_predictions(
-                y_validation,
-                bench.df[col].to_numpy(dtype=np.float64),
-                eras=validation_eras,
-                features_df=None,
-                feature_columns=None,
-                label=col,
-                verbose=False,
-            )
-            col_corr = float(col_eval["numerai_corr"])
-            if np.isfinite(col_corr) and col_corr > best_corr:
-                best_corr = col_corr
-                best_col = col
-
-        sota_entry = _evaluate_bound_entry(
-            label="SOTA Benchmark Ceiling [Upper Bound]",
-            preds=bench.df[best_col].to_numpy(dtype=np.float64),
-            y_validation=y_validation,
-            validation_eras=validation_eras,
-            X_validation=X_validation,
-            feature_columns=feature_columns,
-            val_era_dates=val_era_dates,
-            score_version=score_version,
-            random_state=random_state,
-            estimator_params={
-                "sanity_bound": True,
-                "empirical_v6_benchmark": True,
-                "benchmark_model": str(best_col),
-                "source": str(bench.path.name),
-            },
-            verbose=verbose,
+    if include_sota_ceiling:
+        bench = _load_and_align_v6_benchmark_df(
+            val_meta_df,
+            len(y_arr),
+            benchmark_path=benchmark_path,
+            data_dir=data_dir,
+            data_version=data_version,
+            workspace_root=workspace_root,
+            auto_download=auto_download,
         )
-        sota_entry["train_corr"] = np.nan
-        sota_entry["corr_gap"] = np.nan
-        sota_entry["sanity_status"] = "OK"
-        bounds["SOTA Benchmark Ceiling [Upper Bound]"] = sota_entry
+        if bench.path is not None and bench.df is not None and bench.columns:
+            best_col = bench.columns[0]
+            best_corr = -np.inf
+            for col in bench.columns:
+                col_eval = evaluate_numerai_predictions(
+                    y_validation,
+                    bench.df[col].to_numpy(dtype=np.float64),
+                    eras=validation_eras,
+                    features_df=None,
+                    feature_columns=None,
+                    label=col,
+                    verbose=False,
+                )
+                col_corr = float(col_eval["numerai_corr"])
+                if np.isfinite(col_corr) and col_corr > best_corr:
+                    best_corr = col_corr
+                    best_col = col
+
+            sota_entry = _evaluate_bound_entry(
+                label="SOTA Benchmark Ceiling [Upper Bound]",
+                preds=bench.df[best_col].to_numpy(dtype=np.float64),
+                y_validation=y_validation,
+                validation_eras=validation_eras,
+                X_validation=X_validation,
+                feature_columns=feature_columns,
+                val_era_dates=val_era_dates,
+                score_version=score_version,
+                random_state=random_state,
+                estimator_params={
+                    "sanity_bound": True,
+                    "empirical_v6_benchmark": True,
+                    "benchmark_model": str(best_col),
+                    "source": str(bench.path.name),
+                },
+                verbose=verbose,
+            )
+            sota_entry["train_corr"] = np.nan
+            sota_entry["corr_gap"] = np.nan
+            sota_entry["sanity_status"] = "OK"
+            bounds["SOTA Benchmark Ceiling [Upper Bound]"] = sota_entry
 
     bounds["Anti-Oracle [Lower Bound]"] = _evaluate_bound_entry(
         label="Anti-Oracle [Lower Bound]",

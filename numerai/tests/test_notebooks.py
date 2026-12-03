@@ -1,4 +1,4 @@
-"""Unit & integration tests for the Unity notebooks (baseline, LightGBM, MiniRocket) and their model utility modules."""
+"""Unit & integration tests for the Unity notebooks (baseline, LightGBM, MiniRocket, Deep Learning) and their model utility modules."""
 
 from __future__ import annotations
 
@@ -43,6 +43,17 @@ from minirocket_utils import (
     _NumpyMiniRocketTransformer,
     _compute_dilations_and_counts,
 )
+import dl_utils
+from dl_utils import (
+    MLPNumeraiEstimator,
+    RealMLPNumeraiEstimator,
+    ResNetNumeraiEstimator,
+    TORCH_AVAILABLE,
+    TabMNumeraiEstimator,
+    build_dl_pipelines,
+    display_dl_interpretability,
+    extract_dl_interpretability,
+)
 from utils import NumeraiExtractions, build_experiment_setup, reset_cv_metric_log
 
 
@@ -50,6 +61,7 @@ UNITY_NOTEBOOKS = (
     "baseline_unity.ipynb",
     "lightgbm_unity.ipynb",
     "minirocket_unity.ipynb",
+    "dl_unity.ipynb",
 )
 
 
@@ -199,6 +211,23 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
                         "## 5. Optional Community Companion: 5A. `numereval` (Council of Elders)",
                         "### 5B. Candidate Scoring & Fit Timing Analysis",
                     ),
+                    "dl_unity.ipynb": (
+                        "## 1. Executive Scorecard (1A–1B)",
+                        "## 2. Core Performance & Money Visuals (2A–2D)",
+                        "### NumerAPI v6.0 Dataset Discovery & True MMC vs BMC Proxy Check",
+                        "### 2A. Simulated Numerai Staking P&L Dashboard (£)",
+                        "### 2B. Monte Carlo Block-Bootstrap Risk Analysis (£)",
+                        "### 2C–2D. Cumulative (2C) & Rolling 20-Era (2D) Validation CORR",
+                        "## 3. Model Diagnostics & Residual Visuals (3A–3E)",
+                        "### 3A. Model Diagnostics Table",
+                        "### 3B. Error-Direction Envelope Analysis",
+                        "### 3D–3E. Model Interpretability (3D) & Top CV Candidates (3E)",
+                        "## 4. AFML Backtest Visual Story (4A–4B)",
+                        "### 4A. Statistical Credibility & Regime Dashboard",
+                        "### 4B. AFML Backtest Credibility Reference Table",
+                        "## 5. Optional Community Companion: 5A. `numereval` (Council of Elders)",
+                        "### 5B. Candidate Scoring & Fit Timing Analysis",
+                    ),
                 }
                 expected_sections = common_sections + analysis_sections_by_nb.get(nb_name, ())
                 section_positions = []
@@ -233,6 +262,15 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
             ) + shared_analysis_symbols,
             "lightgbm_unity.ipynb": ("LightGBMNumeraiEstimator",) + shared_analysis_symbols,
             "minirocket_unity.ipynb": ("MiniRocketNumeraiEstimator",) + shared_analysis_symbols,
+            "dl_unity.ipynb": (
+                "MLPNumeraiEstimator",
+                "RealMLPNumeraiEstimator",
+                "TabMNumeraiEstimator",
+                "ResNetNumeraiEstimator",
+                "build_dl_pipelines",
+                "extract_dl_interpretability",
+                "display_dl_interpretability",
+            ) + shared_analysis_symbols,
         }
         for nb_name, symbols in expected_symbols.items():
             nb = json.loads((NOTEBOOKS_DIR / nb_name).read_text(encoding="utf-8"))
@@ -763,6 +801,214 @@ class TestMiniRocketNotebookUtils(unittest.TestCase):
         np.testing.assert_array_equal(val_tensor[:-1], val_tensor_pert[:-1])
 
 
+class TestDeepLearningNotebookUtils(unittest.TestCase):
+    """Unit tests for dl_unity.ipynb estimators & helpers in src/dl_utils.py."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.train_df, cls.feature_cols = make_synthetic_numerai_panel(
+            n_eras=10, n_tickers=10, n_features=8, start_era=1, seed=707, signal_strength=0.7
+        )
+        cls.val_df, _ = make_synthetic_numerai_panel(
+            n_eras=4, n_tickers=10, n_features=8, start_era=11, seed=808, signal_strength=0.7
+        )
+        cls.input_cols = ["era", "numerai_ticker"] + cls.feature_cols
+
+    def test_dl_estimators_clone_fit_predict_and_interpretability(self) -> None:
+        if not TORCH_AVAILABLE:
+            self.skipTest("PyTorch is not installed in this environment.")
+        X_tr = self.train_df[self.input_cols]
+        y_tr = self.train_df["target"]
+        X_va = self.val_df[self.input_cols]
+        feature_groups = {
+            "group_a": tuple(self.feature_cols[:4]),
+            "group_b": tuple(self.feature_cols[4:]),
+        }
+
+        specs = [
+            ("MLP", MLPNumeraiEstimator(
+                extractor=NumeraiExtractions(top_k=6),
+                hidden_sizes=(16, 8),
+                n_epochs=2,
+                batch_size=32,
+                val_fraction=0.15,
+                prefer_gpu=False,
+                bias_correction="mean_residual",
+                prediction_transform="era_rank",
+                random_state=42,
+            )),
+            ("RealMLP", RealMLPNumeraiEstimator(
+                extractor=NumeraiExtractions(top_k=6),
+                hidden_size=16,
+                n_layers=2,
+                n_epochs=2,
+                batch_size=32,
+                val_fraction=0.15,
+                prefer_gpu=False,
+                random_state=42,
+            )),
+            ("TabM", TabMNumeraiEstimator(
+                extractor=NumeraiExtractions(top_k=6),
+                hidden_size=16,
+                n_layers=1,
+                n_ensemble=4,
+                n_epochs=2,
+                batch_size=32,
+                val_fraction=0.15,
+                prefer_gpu=False,
+                random_state=42,
+            )),
+            ("ResNet", ResNetNumeraiEstimator(
+                extractor=NumeraiExtractions(top_k=6),
+                hidden_size=16,
+                n_layers=2,
+                n_epochs=2,
+                batch_size=32,
+                val_fraction=0.15,
+                prefer_gpu=False,
+                random_state=42,
+            )),
+        ]
+
+        for tag, est in specs:
+            with self.subTest(dl_model=tag):
+                with self.assertRaises(ValueError):
+                    clone(est).predict(X_va)
+
+                pipe = Pipeline([("estimator", clone(est))])
+                pipe.fit(X_tr, y_tr)
+                preds = pipe.predict(X_va)
+                self.assertEqual(len(preds), len(X_va))
+                self.assertTrue(np.all(np.isfinite(preds)))
+
+                fitted = pipe.named_steps["estimator"]
+                self.assertEqual(len(fitted.feature_importances_), len(fitted.selected_feature_names_))
+                self.assertSetEqual(
+                    set(fitted.feature_importance_df_.columns),
+                    {"feature", "gain_importance", "split_importance", "train_corr"},
+                )
+                self.assertGreaterEqual(fitted.n_epochs_run_, 1)
+
+                interp = extract_dl_interpretability(
+                    {f"{tag} DL": pipe},
+                    model_name=f"{tag} DL",
+                    top_n=5,
+                    feature_groups=feature_groups,
+                )
+                self.assertEqual(interp["model_name"], f"{tag} DL")
+                self.assertGreater(interp["n_parameters"], 0)
+                self.assertEqual(len(interp["top_importance_df"]), min(5, len(fitted.selected_feature_names_)))
+
+    def test_dl_batch_norm_trailing_single_sample_and_builders(self) -> None:
+        if not TORCH_AVAILABLE:
+            self.skipTest("PyTorch is not installed in this environment.")
+        # 65 rows with val_fraction=0.0 and batch_size=32 leaves a 1-row final batch; BatchNorm1d must not crash.
+        X_65 = self.train_df[self.input_cols].head(65).reset_index(drop=True)
+        y_65 = self.train_df["target"].head(65).reset_index(drop=True)
+        est = RealMLPNumeraiEstimator(
+            hidden_size=8,
+            n_layers=1,
+            use_batch_norm=True,
+            n_epochs=2,
+            batch_size=32,
+            val_fraction=0.0,
+            prefer_gpu=False,
+            random_state=42,
+        )
+        est.fit(X_65, y_65)
+        preds = est.predict(X_65)
+        self.assertEqual(len(preds), 65)
+        self.assertTrue(np.all(np.isfinite(preds)))
+
+        # Pipeline builder & per-model Grid/Bayesian cells in dl_unity.ipynb
+        ext = NumeraiExtractions(top_k=4)
+        pipes = build_dl_pipelines(["MLP", "RealMLP", "TabM", "ResNet"], ext)
+        self.assertEqual(list(pipes.keys()), ["MLP", "RealMLP", "TabM", "ResNet"])
+        for p in pipes.values():
+            self.assertIsInstance(clone(p), Pipeline)
+
+        with self.assertRaises(ValueError):
+            build_dl_pipelines(["UnknownDL"], ext)
+
+        # Verify dl_unity.ipynb defines separate per-model Grid and Bayesian param cells and validates them cleanly
+        nb = json.loads((NOTEBOOKS_DIR / "dl_unity.ipynb").read_text(encoding="utf-8"))
+        md_headings = [
+            line.strip()
+            for cell in nb["cells"]
+            if cell["cell_type"] == "markdown"
+            for line in "".join(cell["source"]).splitlines()
+            if line.strip().startswith("#")
+        ]
+        for expected_heading in (
+            "#### MLP (Grid)",
+            "#### RealMLP (Grid)",
+            "#### TabM (Grid)",
+            "#### ResNet (Grid)",
+            "#### MLP (Bayesian)",
+            "#### RealMLP (Bayesian)",
+            "#### TabM (Bayesian)",
+            "#### ResNet (Bayesian)",
+            "#### Active Search Routing & Parameter Validation",
+        ):
+            self.assertIn(expected_heading, md_headings)
+
+        from skopt.space import Categorical, Integer, Real
+        from utils import prepare_bayesian_space
+
+        params_start = next(
+            i for i, c in enumerate(nb["cells"])
+            if c["cell_type"] == "markdown" and "".join(c["source"]).strip() == "# Params"
+        )
+        train_start = next(
+            i for i, c in enumerate(nb["cells"])
+            if c["cell_type"] == "markdown" and "".join(c["source"]).strip() == "# Train"
+        )
+        ns = {
+            "ERA_COL": "era",
+            "TICKER_COL": "numerai_ticker",
+            "TARGET_COL": "target",
+            "walk_forward_window": "expanding",
+            "target_horizon_eras": 4,
+            "recency_decay": 0.005,
+            "verbose": 0,
+            "random_state": 42,
+            "n_jobs": 1,
+            "SKOPT_AVAILABLE": True,
+            "Categorical": Categorical,
+            "Integer": Integer,
+            "Real": Real,
+            "prepare_bayesian_space": prepare_bayesian_space,
+            "dl_pipelines": pipes,
+            "search_mode": "bayes",
+            "experiment_type": "hyperparam_search",
+            "DL_MODELS": ["MLP", "RealMLP", "TabM", "ResNet"],
+        }
+        for c_idx in range(params_start, train_start):
+            cell = nb["cells"][c_idx]
+            if cell["cell_type"] == "code":
+                exec(compile("".join(cell["source"]), f"dl_unity:cell_{c_idx}", "exec"), ns)
+
+        self.assertEqual(set(ns["GRID_PARAM_SPACES"].keys()), {"MLP", "RealMLP", "TabM", "ResNet"})
+        self.assertEqual(set(ns["BAYESIAN_PARAM_SPACES"].keys()), {"MLP", "RealMLP", "TabM", "ResNet"})
+        self.assertIs(ns["dl_param_spaces"], ns["BAYESIAN_PARAM_SPACES"])
+
+        from utils import build_conditional_bayesian_spaces, drop_constant_dims
+
+        for tag, pipe in pipes.items():
+            bspace = ns["BAYESIAN_PARAM_SPACES"][tag]
+            self.assertEqual(list(bspace["estimator__n_epochs"].categories), [25])
+            self.assertEqual(list(bspace["estimator__early_stopping_patience"].categories), [0])
+            self.assertEqual(list(bspace["estimator__dropout"].categories), [0.0])
+            self.assertEqual(list(bspace["estimator__weight_decay"].categories), [0.0])
+            self.assertEqual(list(bspace["estimator__grad_clip"].categories), [0.0])
+            self.assertEqual(list(bspace["estimator__extractor__sparse_selector"].categories), [None])
+            cond_spaces = build_conditional_bayesian_spaces(
+                drop_constant_dims(bspace, pipe),
+                total_n_iter=10,
+            )
+            self.assertGreaterEqual(len(cond_spaces), 1)
+
+
 class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
     """Phase 1 regression tests: cache fingerprinting, BinSnapping symmetry, LagReversal weights, and notebook AST hygiene."""
 
@@ -1028,6 +1274,217 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         lb = compute_residual_acf_ljungbox(era_s, max_lag=2)
         self.assertEqual(lb["n_eras"], 10)
         self.assertTrue(np.isfinite(lb["ljungbox_pvalue"]))
+
+    def test_baseline_target_search_routing_with_bayes_mode_produces_valid_grid(self) -> None:
+        from skopt.space import Categorical
+        from utils import deduplicate_param_grid
+
+        nb = json.loads((NOTEBOOKS_DIR / "baseline_unity.ipynb").read_text(encoding="utf-8"))
+        routing_src = next(
+            "".join(c["source"])
+            for c in nb["cells"]
+            if c["cell_type"] == "code" and "Active search_mode=" in "".join(c["source"])
+        )
+        dummy_pipe = Pipeline([("estimator", LocalTickerTarget())])
+        grid_space = {"estimator__persistence_lag": [12], "estimator__persistence_mode": ["expanding_mean"]}
+        bayes_space = {"estimator__persistence_lag": Categorical([12, 24]), "estimator__persistence_mode": Categorical(["expanding_mean"])}
+        ns = {
+            "experiment_type": "target_search",
+            "search_mode": "bayes",
+            "baseline_mode": "local_ticker_target",
+            "SKOPT_AVAILABLE": True,
+            "bin_snapping_pipeline": dummy_pipe,
+            "lag_reversal_pipeline": dummy_pipe,
+            "persistence_pipeline": dummy_pipe,
+            "random_shuffle_pipeline": dummy_pipe,
+            "single_best_feature_pipeline": dummy_pipe,
+            "ridge_pipeline": dummy_pipe,
+            "kalman_filter_pipeline": dummy_pipe,
+            "global_ticker_target_pipeline": dummy_pipe,
+            "GRID_PARAM_SPACE_BIN_SNAPPING": grid_space,
+            "GRID_PARAM_SPACE_LAG_REVERSAL": grid_space,
+            "GRID_PARAM_SPACE_PERSISTENCE": grid_space,
+            "GRID_PARAM_SPACE_RANDOM_SHUFFLE": grid_space,
+            "GRID_SINGLE_BEST_FEATURE_PARAM_SPACE": grid_space,
+            "GRID_RIDGE_PARAM_SPACE": grid_space,
+            "GRID_KALMAN_FILTER_PARAM_SPACE": grid_space,
+            "GRID_GLOBAL_TICKER_TARGET_PARAM_SPACE": grid_space,
+            "BAYESIAN_PARAM_SPACE_BIN_SNAPPING": bayes_space,
+            "BAYESIAN_PARAM_SPACE_LAG_REVERSAL": bayes_space,
+            "BAYESIAN_PARAM_SPACE_PERSISTENCE": bayes_space,
+            "BAYESIAN_PARAM_SPACE_RANDOM_SHUFFLE": bayes_space,
+            "BAYESIAN_SINGLE_BEST_FEATURE_PARAM_SPACE": bayes_space,
+            "BAYESIAN_RIDGE_PARAM_SPACE": bayes_space,
+            "BAYESIAN_KALMAN_FILTER_PARAM_SPACE": bayes_space,
+            "BAYESIAN_GLOBAL_TICKER_TARGET_PARAM_SPACE": bayes_space,
+        }
+        exec(compile(routing_src, "baseline_unity:routing", "exec"), ns)
+        deduped = deduplicate_param_grid(ns["persistence_param_space"], base_params=dummy_pipe.get_params(deep=True))
+        self.assertGreaterEqual(len(deduped), 1)
+
+    def test_lightgbm_target_search_cell_executes_end_to_end(self) -> None:
+        """Execute lightgbm_unity.ipynb Cell 39 under experiment_type='target_search' on synthetic multi-target data."""
+        import gc
+        import tempfile
+        import time
+        from functools import partial
+        from pathlib import Path
+        from sklearn.base import clone
+        from sklearn.model_selection import GridSearchCV
+        from afml_utils import build_era_cv_splits, compute_deflated_sharpe_ratio, compute_pbo_cscv, purge_train_before_validation
+        from baseline_utils import clear_extraction_cache, configure_extraction_cache
+        from lgbm_utils import LightGBMNumeraiEstimator, clear_lgb_dataset_cache, extract_lgbm_interpretability
+        from utils import (
+            STAKING_BASIS_SCORE_ONLY,
+            aggregate_chunked_fnc_series,
+            build_quick_results_df,
+            compute_per_era_numerai_corr,
+            deduplicate_param_grid,
+            evaluate_numerai_predictions,
+            iter_prefetched_chunks,
+            make_candidate_scorer,
+            prepare_tuned_pipeline,
+            reset_cv_metric_log,
+            simulate_variant_pnl,
+        )
+
+        # Ensure none of the 3 Unity notebooks pass the invalid min_val_era= kwarg to purge_train_before_validation
+        for nb_name in UNITY_NOTEBOOKS:
+            nb_obj = json.loads((NOTEBOOKS_DIR / nb_name).read_text(encoding="utf-8"))
+            for cell in nb_obj.get("cells", []):
+                if cell.get("cell_type") != "code":
+                    continue
+                tree = ast.parse("".join(cell.get("source", [])))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "purge_train_before_validation":
+                        kw_names = [kw.arg for kw in node.keywords]
+                        self.assertNotIn("min_val_era", kw_names, f"{nb_name} passes invalid min_val_era= kwarg")
+
+        tr_df, feat_cols = make_synthetic_numerai_panel(n_eras=16, n_tickers=20, n_features=6, seed=11)
+        va_df, _ = make_synthetic_numerai_panel(n_eras=6, n_tickers=20, n_features=6, seed=29)
+        va_df["era"] = (va_df["era"] + 30).astype(np.int32)
+        tr_df["target_raw_return_20"] = tr_df["target"].astype(np.float32)
+        tr_df.loc[tr_df["era"] == 1, "target_raw_return_20"] = np.nan  # exercise NaN row dropping
+        va_df["target_raw_return_20"] = va_df["target"].astype(np.float32)
+
+        input_cols = ["era", "numerai_ticker"] + feat_cols
+        mock_loader = partial(_synthetic_unity_cached_loader, tr_df=tr_df, va_df=va_df, feat_cols=feat_cols)
+        mock_val_subset = partial(_synthetic_unity_val_subset_loader, va_df=va_df)
+
+        nb = json.loads((NOTEBOOKS_DIR / "lightgbm_unity.ipynb").read_text(encoding="utf-8"))
+        cell_39_src = "".join(nb["cells"][39]["source"])
+        lgbm_pipe = Pipeline([
+            ("estimator", LightGBMNumeraiEstimator(n_estimators=8, min_child_samples=5, n_jobs=1, lgbm_verbosity=-1))
+        ])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ns = {
+                "gc": gc,
+                "np": np,
+                "pd": pd,
+                "time": time,
+                "functools": __import__("functools"),
+                "clone": clone,
+                "GridSearchCV": GridSearchCV,
+                "BayesSearchCV": None,
+                "SKOPT_AVAILABLE": False,
+                "ERA_COL": "era",
+                "TICKER_COL": "numerai_ticker",
+                "TARGET_COL": "target",
+                "experiment_type": "target_search",
+                "search_mode": "bayes",
+                "score_version": "v1_skepta",
+                "eval_mode": "static",
+                "feature_set": "small",
+                "era_stride": 1,
+                "target_horizon_eras": 2,
+                "embargo_eras": 1,
+                "walk_forward_step_eras": 3,
+                "walk_forward_window": "expanding",
+                "cv_strategy": "purged_kfold",
+                "n_splits": 3,
+                "cv_split": 0.8,
+                "downsample_mode": None,
+                "downsample_frac": 1.0,
+                "val_downsample_mode": None,
+                "val_downsample_frac": 1.0,
+                "random_state": 42,
+                "ticker_timeseries_features": False,
+                "ticker_rolling_windows": (4,),
+                "ticker_lag_steps": (1,),
+                "workspace_root": tmp_dir,
+                "data_version": "v6.0",
+                "data_folder": tmp_dir,
+                "kaggle_dataset": None,
+                "lgbm_n_jobs": 1,
+                "verbose": 0,
+                "error_score": "raise",
+                "n_iter": 2,
+                "save_results": True,
+                "results_dir": Path(tmp_dir),
+                "timestamp": "20260101_000000",
+                "experiment_name": "test_lgbm_ts",
+                "extraction_cache_enabled": False,
+                "extraction_cache_max_entries": 1,
+                "feature_columns": feat_cols,
+                "input_columns": input_cols,
+                "feature_metadata": {"val_min_era": int(va_df["era"].min()), "val_eras": sorted(va_df["era"].unique().tolist())},
+                "X_train": tr_df[input_cols].reset_index(drop=True),
+                "y_train": tr_df["target"].astype(np.float32).reset_index(drop=True),
+                "train_eras": tr_df["era"].astype(np.int32).reset_index(drop=True),
+                "lgbm_pipeline": lgbm_pipe,
+                "lgbm_param_space": {"estimator__n_estimators": [8]},
+                "GRID_PARAM_SPACE_LGBM": {"estimator__n_estimators": [8], "estimator__min_child_samples": [5]},
+                "TARGET_SEARCH_GRID": ["target", "target_raw_return_20"],
+                "cv_object": build_era_cv_splits(tr_df["era"], cv_strategy="purged_kfold", n_splits=3, target_horizon_eras=2, embargo_eras=1),
+                "build_experiment_setup": build_experiment_setup,
+                "build_era_cv_splits": build_era_cv_splits,
+                "build_quick_results_df": build_quick_results_df,
+                "clear_extraction_cache": clear_extraction_cache,
+                "clear_lgb_dataset_cache": clear_lgb_dataset_cache,
+                "compute_deflated_sharpe_ratio": compute_deflated_sharpe_ratio,
+                "compute_pbo_cscv": compute_pbo_cscv,
+                "compute_per_era_numerai_corr": compute_per_era_numerai_corr,
+                "configure_extraction_cache": configure_extraction_cache,
+                "deduplicate_param_grid": deduplicate_param_grid,
+                "evaluate_numerai_predictions": evaluate_numerai_predictions,
+                "extract_lgbm_interpretability": extract_lgbm_interpretability,
+                "iter_prefetched_chunks": iter_prefetched_chunks,
+                "load_unity_numerai_data_cached": mock_loader,
+                "load_unity_validation_subset": mock_val_subset,
+                "make_candidate_scorer": make_candidate_scorer,
+                "prepare_tuned_pipeline": prepare_tuned_pipeline,
+                "purge_train_before_validation": purge_train_before_validation,
+                "reset_cv_metric_log": reset_cv_metric_log,
+                "simulate_variant_pnl": simulate_variant_pnl,
+                "aggregate_chunked_fnc_series": aggregate_chunked_fnc_series,
+                "STAKING_BASIS_SCORE_ONLY": STAKING_BASIS_SCORE_ONLY,
+            }
+            exec(compile(cell_39_src, "lightgbm_unity:cell_39", "exec"), ns)
+
+            ts_df = ns["target_search_results_df"]
+            self.assertIsNotNone(ts_df)
+            self.assertEqual(len(ts_df), 2)
+            self.assertEqual(set(ts_df["target_col"]), {"target", "target_raw_return_20"})
+            self.assertTrue(np.all(np.isfinite(ts_df["val_corr_on_target"])))
+            self.assertTrue(np.all(np.isfinite(ts_df["val_sharpe_on_target"])))
+            self.assertEqual(set(ns["target_search_val_preds"].keys()), {"target", "target_raw_return_20"})
+            self.assertIn("LightGBM Regressor [Default]", ns["model_results"])
+            self.assertIn("LightGBM Regressor [Tuned]", ns["model_results"])
+            self.assertTrue((Path(tmp_dir) / "20260101_000000_test_lgbm_ts_target_search.csv").is_file())
+
+
+def _synthetic_unity_cached_loader(*, tr_df, va_df, feat_cols, split="both", **kwargs):
+    meta = {"val_min_era": int(va_df["era"].min()), "val_eras": sorted(va_df["era"].unique().tolist())}
+    if split == "train":
+        return tr_df.copy(), None, feat_cols, meta
+    if split == "validation":
+        return None, va_df.copy(), feat_cols, meta
+    return tr_df.copy(), va_df.copy(), feat_cols, meta
+
+
+def _synthetic_unity_val_subset_loader(eras_subset, *, va_df, **kwargs):
+    return va_df.loc[va_df["era"].isin(eras_subset)].reset_index(drop=True)
 
 
 if __name__ == "__main__":

@@ -466,14 +466,24 @@ class TestVersionedCandidateScoring(unittest.TestCase):
                     "strong_bench": strong_bench,
                 }
             ).to_parquet(b_path, index=False)
-            bounds = evaluate_oracle_sanity_bounds(
+            default_bounds = evaluate_oracle_sanity_bounds(
                 y_val,
                 eras,
                 val_meta_df=val_meta,
                 benchmark_path=b_path,
                 verbose=False,
             )
+            bounds = evaluate_oracle_sanity_bounds(
+                y_val,
+                eras,
+                val_meta_df=val_meta,
+                benchmark_path=b_path,
+                verbose=False,
+                include_sota_ceiling=True,
+            )
 
+        self.assertNotIn("SOTA Benchmark Ceiling [Upper Bound]", default_bounds)
+        self.assertIn("Anti-Oracle [Lower Bound]", default_bounds)
         self.assertIn("SOTA Benchmark Ceiling [Upper Bound]", bounds)
         self.assertNotIn("Oracle Ceiling [Upper Bound]", bounds)
         self.assertIn("Anti-Oracle [Lower Bound]", bounds)
@@ -796,6 +806,110 @@ class TestVersionedCandidateScoring(unittest.TestCase):
             # 2.4M rows x 1040 features -> work_dtype_bytes=8 -> must throttle to 1 worker
             jobs = utils._compute_ram_budgeted_wf_jobs(4, n_rows=2_400_000, n_features=1040, n_steps=8, has_inner_threads=False)
             self.assertEqual(jobs, 1)
+
+    def test_phase1_to_3_rolling_segment_and_alpha_decay_helpers(self) -> None:
+        idx = np.arange(1000, 1160)
+        era_dates = pd.Series(pd.date_range("2020-01-03", periods=len(idx), freq="7D"), index=idx)
+        rng = np.random.default_rng(77)
+        c_model = pd.Series(rng.normal(0.012, 0.018, size=len(idx)), index=idx)
+        c_bench = pd.Series(rng.normal(0.025, 0.015, size=len(idx)), index=idx)
+        c_bleed = pd.Series(rng.normal(-0.025, 0.012, size=len(idx)), index=idx)
+
+        pnl_m = simulate_stake_pnl(c_model, era_dates=era_dates)
+        pnl_b = simulate_stake_pnl(c_bench, era_dates=era_dates)
+        pnl_l = simulate_stake_pnl(c_bleed, era_dates=era_dates)
+        stake_map = {
+            "Model [Tuned]": pnl_m,
+            "v6 Benchmark Ceiling [Empirical]": pnl_b,
+            "Calibrated Slow-Bleed [Floor -0.015]": pnl_l,
+        }
+        res_map = {
+            "Model [Tuned]": {"validation_era_corrs": c_model},
+            "v6 Benchmark Ceiling [Empirical]": {"validation_era_corrs": c_bench},
+            "Calibrated Slow-Bleed [Floor -0.015]": {"validation_era_corrs": c_bleed},
+        }
+
+        eq_df = utils.plot_reference_ladder_pnl_overlay(
+            stake_map,
+            best_variant_name="Model [Tuned]",
+            era_dates=era_dates,
+            log_scale=True,
+        )
+        self.assertEqual(list(eq_df.columns), list(stake_map.keys()))
+
+        seg_df = utils.build_wallet_segment_table(stake_map, res_map, segment_eras=52)
+        self.assertFalse(seg_df.empty)
+        self.assertIn("segment_return_pct", seg_df.columns)
+        self.assertIn("segment_end_gbp", seg_df.columns)
+
+        sum_df, win_df = utils.compute_rolling_window_staking_summary(
+            res_map,
+            val_era_dates=era_dates,
+            window_eras=104,
+            step_eras=26,
+        )
+        self.assertEqual(len(sum_df), 3)
+        self.assertFalse(win_df.empty)
+        plotted_win_df = utils.plot_rolling_window_staking_comparison(
+            win_df,
+            best_variant_name="Model [Tuned]",
+        )
+        self.assertEqual(plotted_win_df.shape, win_df.shape)
+
+        gap_info = utils.plot_paired_alpha_decay_vs_benchmark(
+            {"Model [Tuned]": c_model},
+            c_bench,
+            best_variant_name="Model [Tuned]",
+            era_dates=era_dates,
+            rolling_window=52,
+            n_boot=50,
+        )
+        self.assertIn("mean_gap", gap_info)
+        self.assertIn("cusum_break_era", gap_info)
+        self.assertIn("gap_tuw_max_eras", gap_info)
+
+        # Verify SOTA MC overlay runs cleanly with log/symlog scaling
+        p_paths = np.vstack([np.linspace(1000, 1400, 20), np.linspace(1000, 900, 20)])
+        b_paths = np.vstack([np.linspace(1000, 1100, 20), np.linspace(1000, 850, 20)])
+        s_paths = np.vstack([np.linspace(1000, 66000, 20), np.linspace(1000, 45000, 20)])
+        utils.plot_stake_pnl_monte_carlo_overlay(
+            _fake_mc_result(np.array([1400.0, 900.0, 1200.0]), p_paths),
+            _fake_mc_result(np.array([1100.0, 850.0, 1000.0]), b_paths),
+            sota_mc=_fake_mc_result(np.array([66000.0, 45000.0, 55000.0]), s_paths),
+        )
+
+    def test_compute_variant_mmc_and_scenarios_handles_missing_validation_preds(self) -> None:
+        eras = np.repeat(np.arange(1000, 1008), 5)
+        era_corrs = pd.Series(0.02, index=np.arange(1000, 1008), dtype=np.float64)
+        results_by_variant = {"SOTA Benchmark Ceiling [Upper Bound]": {"validation_era_corrs": era_corrs}}
+        val_mmc_df = pd.DataFrame({"era": eras, "target": np.full(len(eras), 0.5, dtype=np.float32)})
+        contrib_info = {"mmc_is_proxy": True, "meta_model_path": None, "benchmark_path": None}
+
+        v_name, v_contrib, v_scenarios = utils.compute_variant_mmc_and_scenarios(
+            "SOTA Benchmark Ceiling [Upper Bound]",
+            results_by_variant=results_by_variant,
+            val_mmc_df=val_mmc_df,
+            contrib_info=contrib_info,
+            era_col="era",
+            target_col="target",
+            val_era_dates=None,
+            random_state=42,
+        )
+        self.assertEqual(v_name, "SOTA Benchmark Ceiling [Upper Bound]")
+        self.assertIsNone(v_contrib)
+        self.assertIn("realistic_live", v_scenarios)
+
+
+def _fake_mc_result(finals: np.ndarray, paths: np.ndarray) -> dict:
+    return {
+        "start_capital": 1000.0,
+        "final_stakes": finals,
+        "mc_median_final_stake": float(np.median(finals)),
+        "mc_prob_profit_pct": float(np.mean(finals > 1000.0) * 100.0),
+        "sim_equity_paths": paths,
+        "example_winning_path": {"equity_path": paths[0], "final_val": float(paths[0, -1]), "max_drawdown_pct": 5.0},
+        "example_losing_path": {"equity_path": paths[1], "final_val": float(paths[1, -1]), "max_drawdown_pct": 12.0},
+    }
 
 
 if __name__ == "__main__":
