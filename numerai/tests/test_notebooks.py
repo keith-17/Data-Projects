@@ -991,6 +991,9 @@ class TestDeepLearningNotebookUtils(unittest.TestCase):
         self.assertEqual(set(ns["GRID_PARAM_SPACES"].keys()), {"MLP", "RealMLP", "TabM", "ResNet"})
         self.assertEqual(set(ns["BAYESIAN_PARAM_SPACES"].keys()), {"MLP", "RealMLP", "TabM", "ResNet"})
         self.assertIs(ns["dl_param_spaces"], ns["BAYESIAN_PARAM_SPACES"])
+        nb_full_src = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
+        self.assertNotIn("prepare_tuned_pipeline(dl_pipelines[_tag], tuned_params)", nb_full_src)
+        self.assertIn("prepare_tuned_pipeline(dl_pipelines[_tag], best_params)", nb_full_src)
 
         from utils import build_conditional_bayesian_spaces, drop_constant_dims
 
