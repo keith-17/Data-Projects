@@ -8,8 +8,10 @@ import io
 import json
 import tempfile
 import time
+import tracemalloc
 import unittest
 from unittest import mock
+from unittest.mock import patch
 from pathlib import Path
 
 import matplotlib
@@ -18,12 +20,18 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, RegressorMixin, clone
+from sklearn.model_selection import GridSearchCV
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+from skopt import BayesSearchCV
+from skopt.space import Integer
 
 from _fixtures import make_synthetic_numerai_panel
-from baseline_utils import BaseNumeraiEstimator
+from baseline_utils import AutoCorrFlip, BaseNumeraiEstimator
+from lgbm_utils import LightGBMNumeraiEstimator
+import quant_utils
 import utils
+import visual_utils
 from utils import (
     CORR_SANITY_HIGH_THRESHOLD,
     CORR_SANITY_LOW_THRESHOLD,
@@ -875,7 +883,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
         rendered = repr(quick_df)
         self.assertGreater(len(rendered), 0)
 
-        pbo = utils.compute_pbo_cscv(quick_df.attrs["trials_era_corrs_df"], n_submatrices=4, random_state=42)
+        pbo = quant_utils.compute_pbo_cscv(quick_df.attrs["trials_era_corrs_df"], n_submatrices=4, random_state=42)
         self.assertIn("pbo", pbo)
 
     def test_four_layer_analysis_scorecards_json_corr_envelope_and_top2_residuals(self) -> None:
@@ -977,7 +985,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
         self.assertAlmostEqual(float(sci_by_var["[WINNER] Model [Tuned]"]), 52.5, places=1)
         self.assertAlmostEqual(
             float(science_df.set_index("variant").loc["[WINNER] Model [Tuned]", "live_round_12e_corr"]),
-            round(0.0231 * 12, 4),
+            0.0231,
             places=4,
         )
         self.assertEqual(utils.compute_science_score_pct(0.040, 2.50), 100.0)
@@ -996,7 +1004,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
         s_lr_win = s_lr.set_index("variant").loc["[WINNER] Model [Tuned]"]
         self.assertEqual(m_lr_win["live_rounds_span"], "2.0 rds (24e)")
         self.assertAlmostEqual(float(m_lr_win["live_round_profit_gbp"]), round(285.40 / 2.0, 2), places=2)
-        self.assertAlmostEqual(float(s_lr_win["live_round_12e_corr"]), 0.24, places=4)
+        self.assertAlmostEqual(float(s_lr_win["live_round_12e_corr"]), 0.02, places=4)
         self.assertAlmostEqual(float(s_lr_win["live_round_12e_pos_pct"]), 100.0, places=1)
         money_win = money_df.set_index("variant").loc["[WINNER] Model [Tuned]"]
         self.assertIn("[WINNER] Model [Tuned]", set(money_df["variant"]))
@@ -1050,14 +1058,14 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
             self.assertEqual(payload["money_table"]["tuw_max_years"], 1.0)
 
             cum_png = tmp_dir / "cum_corr.png"
-            cum_df = utils.plot_cumulative_validation_corr(
+            cum_df = visual_utils.plot_cumulative_validation_corr(
                 results_map, best_variant_name="Model [Tuned]", save_path=cum_png
             )
             self.assertTrue(cum_png.is_file())
             self.assertEqual(len(cum_df), 30)
 
             roll_png = tmp_dir / "roll_corr.png"
-            roll_s = utils.plot_rolling_validation_corr(
+            roll_s = visual_utils.plot_rolling_validation_corr(
                 corrs_tuned,
                 window=20,
                 comparison_corrs={"Model [Default]": corrs_default},
@@ -1067,7 +1075,7 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
             self.assertEqual(len(roll_s), 11)
 
             # Short series (<20 eras) must also render cleanly
-            short_roll = utils.plot_rolling_validation_corr(corrs_tuned.head(8), window=20)
+            short_roll = visual_utils.plot_rolling_validation_corr(corrs_tuned.head(8), window=20)
             self.assertGreater(len(short_roll), 0)
 
             env_png = tmp_dir / "envelope.png"
@@ -1168,7 +1176,6 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
 
     def test_time_guard_and_candidate_timing_analysis(self):
         """Time fail-safe toggle + 5B candidate scoring/fit timing summary & 3-panel plot."""
-        import time
 
         # Disabled guard must never raise even with huge elapsed time
         utils.configure_time_guard(enabled=False, max_candidate_seconds=0.001)
@@ -1222,10 +1229,6 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
 
     def test_bayes_search_survives_time_and_memory_guard_aborts(self):
         """BayesSearchCV(n_points=1, cv=1 fold) must score -1.0 and continue instead of raising ValueError."""
-        from skopt import BayesSearchCV
-        from skopt.space import Integer
-        from lgbm_utils import LightGBMNumeraiEstimator
-        from baseline_utils import AutoCorrFlip
 
         df, feat_cols = make_synthetic_numerai_panel(n_eras=8, n_tickers=10, n_features=6, seed=11)
         X = df[["era", "numerai_ticker"] + feat_cols].copy()
@@ -1258,7 +1261,6 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
             self.assertTrue(np.allclose(search_time.cv_results_["mean_test_score"], -1.0))
 
             # 2) Memory fail-safe inside BayesSearchCV (n_points=1, 1 fold): must NOT raise ValueError: All the 1 fits failed
-            from unittest.mock import patch
 
             utils.configure_time_guard(enabled=False, max_candidate_seconds=1800.0)
             lag_pipe = Pipeline([("estimator", AutoCorrFlip(lag=1, top_k=None))])
@@ -1285,8 +1287,6 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
 
     def test_cv_fold_time_budget_aborts_candidate_and_skips_validation(self) -> None:
         """Fold timeout chucks remaining folds of that candidate, and validation never times out."""
-        from sklearn.model_selection import GridSearchCV
-        from sklearn.pipeline import Pipeline
 
         _SlowCVDummyEstimator.fit_calls = 0
 
@@ -1350,8 +1350,6 @@ class TestSetupErrorBinningAndReporting(unittest.TestCase):
 
     def test_parallel_walk_forward_and_chunked_val_loader_match_sequential(self) -> None:
         """Parallel walk_forward_predict(n_jobs=2, val_loader=...) matches sequential n_jobs=1."""
-        from sklearn.pipeline import Pipeline
-        from baseline_utils import AutoCorrFlip
 
         rng = np.random.default_rng(11)
         tr_eras = np.repeat(np.arange(1, 11, dtype=np.int32), 15)
@@ -1417,7 +1415,6 @@ class TestConcurrencyAndRamBudget(unittest.TestCase):
     """Focused unit tests for timed_stage, iter_prefetched_chunks, max_extractor_lookback, and RAM-budgeted walk-forward."""
 
     def test_timed_stage_tracks_elapsed_and_preserves_tracemalloc_state(self) -> None:
-        import tracemalloc
 
         was_tracing = tracemalloc.is_tracing()
         with utils.timed_stage("fast_noop", track_peak=False):
@@ -1441,8 +1438,6 @@ class TestConcurrencyAndRamBudget(unittest.TestCase):
             list(utils.iter_prefetched_chunks(_failing_chunk_loader, [1, 2]))
 
     def test_max_extractor_lookback(self) -> None:
-        from sklearn.pipeline import Pipeline
-        from baseline_utils import AutoCorrFlip
 
         self.assertEqual(utils.max_extractor_lookback(None), 0)
         est = AutoCorrFlip(top_k=2)
@@ -1462,7 +1457,6 @@ class TestConcurrencyAndRamBudget(unittest.TestCase):
             self.assertLessEqual(jobs, 4)
 
     def test_walk_forward_predict_fail_fast_propagates_worker_error(self) -> None:
-        from sklearn.pipeline import Pipeline
 
         tr_eras = np.repeat(np.arange(1, 7, dtype=np.int32), 5)
         va_eras = np.repeat(np.arange(8, 14, dtype=np.int32), 5)
@@ -1485,6 +1479,122 @@ class TestConcurrencyAndRamBudget(unittest.TestCase):
                 target_horizon_eras=1,
                 n_jobs=2,
             )
+
+
+class TestMasterDataFrameUtilsTransforms(unittest.TestCase):
+    """Verify pure DataFrame-in -> DataFrame-out helpers in src/utils.py on tiny 3-row dummy DataFrames."""
+
+    def test_normalize_and_parse_score_configs_df_on_3_rows(self) -> None:
+        raw_configs = [
+            {
+                "isPayout": True,
+                "name": "v2_corr20",
+                "displayName": "NCORR",
+                "defaultMultiplier": 8.0,
+                "clipThreshold": 2.0,
+                "burnClipThreshold": 1.0,
+                "totalScoreDays": 60,
+            },
+            {
+                "isPayout": True,
+                "name": "neutral_mmc",
+                "displayName": "NMMC",
+                "defaultMultiplier": 32.0,
+                "clipThreshold": 2.0,
+                "burnClipThreshold": 1.0,
+                "totalScoreDays": 60,
+            },
+            {
+                "isPayout": False,
+                "name": "bmc_info",
+                "displayName": "BMC",
+                "defaultMultiplier": 0.0,
+                "clipThreshold": 1.0,
+                "burnClipThreshold": 0.5,
+                "totalScoreDays": 20,
+            },
+        ]
+        active_df = utils.normalize_score_configs_df(raw_configs)
+        self.assertEqual(len(active_df), 2)
+        self.assertEqual(active_df["display_name"].tolist(), ["NCORR", "NMMC"])
+
+        parsed = utils.parse_payout_score_configs(raw_configs)
+        self.assertAlmostEqual(parsed["corr_weight"], 8.0)
+        self.assertAlmostEqual(parsed["mmc_weight"], 32.0)
+        self.assertAlmostEqual(parsed["clip_min"], -1.0)
+        self.assertAlmostEqual(parsed["clip_max"], 2.0)
+        self.assertEqual(parsed["total_score_days"], 60)
+
+    def test_summarize_leaderboard_df_on_3_rows(self) -> None:
+        dummy_lb = pd.DataFrame({
+            "corr60Rep": [0.010, 0.020, 0.030],
+            "mmc60Rep": [0.001, 0.005, 0.009],
+            "return52Weeks": [5.0, 15.0, 25.0],
+            "theoreticalReturn52Weeks": [10.0, 20.0, 30.0],
+        })
+        original_snapshot = dummy_lb.copy()
+        quantiles_df = utils.summarize_leaderboard_df(dummy_lb)
+        pd.testing.assert_frame_equal(dummy_lb, original_snapshot)
+        self.assertAlmostEqual(float(quantiles_df.loc[0.50, "corr60Rep"]), 0.020, places=6)
+        self.assertAlmostEqual(float(quantiles_df.loc[0.75, "theoreticalReturn52Weeks"]), 25.0, places=6)
+
+    def test_prior_summary_pipeline_is_pure_and_deduplicates_on_3_rows(self) -> None:
+        raw_df = pd.DataFrame({
+            "model_tag": ["lightgbm", "lightgbm", "baselines"],
+            "variant": ["LGBM [Old]", "LGBM [New]", "Ridge [WF]"],
+            "validation_corr": [0.0180, 0.0233, 0.0164],
+            "validation_sharpe": [1.10, 1.39, 1.06],
+            "end_capital": [1210.0, 1464.1, 1100.0],
+            "cagr_pct": [np.nan, np.nan, 4.88],
+            "n_validation_eras": [104.0, 208.0, 104.0],
+            "pnl_basis": ["Archived legacy", "Realistic Live (R1399, R_eff=12.8)", "Realistic Live (R1399, R_eff=12.8)"],
+            "exported_at": ["2026-01-01", "2026-02-01", "2026-02-02"],
+            "source_path": ["a.json", "b.json", "c.json"],
+            "modified_time": [1.0, 2.0, 3.0],
+        })
+        original_snapshot = raw_df.copy()
+
+        enriched_df = utils.add_prior_summary_metrics(raw_df, current_model_tag="lightgbm")
+        pd.testing.assert_frame_equal(raw_df, original_snapshot)
+        self.assertAlmostEqual(float(enriched_df.loc[0, "cagr_pct"]), 10.0, places=1)
+        self.assertAlmostEqual(float(enriched_df.loc[1, "cagr_pct"]), 10.0, places=1)
+        self.assertTrue(bool(enriched_df.loc[0, "is_legacy_basis"]))
+        self.assertFalse(bool(enriched_df.loc[1, "is_legacy_basis"]))
+        self.assertTrue(bool(enriched_df.loc[1, "is_same_family"]))
+        self.assertFalse(bool(enriched_df.loc[2, "is_same_family"]))
+
+        latest_df = utils.select_latest_prior_summaries(enriched_df)
+        self.assertEqual(latest_df["variant"].tolist(), ["LGBM [New]", "Ridge [WF]"])
+        self.assertNotIn("modified_time", latest_df.columns)
+
+    def test_build_decision_metrics_series_and_verdict_on_3_rows(self) -> None:
+        comparison_df = pd.DataFrame({
+            "variant": ["RandomShuffle [Noise Floor]", "ResNet [Default]", "v6 Benchmark Ceiling [Empirical]"],
+            "validation_corr": [0.0001, 0.0242, 0.0359],
+            "validation_lo_sharpe": [0.01, 0.7868, 0.7821],
+            "validation_psr": [0.51, 0.9990, 0.9995],
+            "end_capital": [980.0, 2200.0, 4100.0],
+            "risk_free_end_capital_gbp": [1350.0, 1350.0, 1350.0],
+            "cagr_pct": [-0.3, 10.8, 20.2],
+            "money_drawdown_pct": [-8.0, -5.2, -4.1],
+            "v3_contract_end_capital": [960.0, 4400.0, 9500.0],
+            "score_only_gbp": [990.0, 1750.0, 2600.0],
+        })
+        original_snapshot = comparison_df.copy()
+        metrics = utils.build_decision_metrics_series(
+            comparison_df,
+            "ResNet [Default]",
+            winner_pnl={"wallet_sharpe_ann": 1.85, "win_rate_pct": 62.5},
+            stability={"verdict": "STABLE"},
+            alpha_beta={"verdict": "TRUE_ALPHA"},
+        )
+        pd.testing.assert_frame_equal(comparison_df, original_snapshot)
+        self.assertAlmostEqual(float(metrics.loc["excess_over_risk_free_gbp"]), 850.0, places=2)
+        self.assertAlmostEqual(float(metrics.loc["validation_psr_lo"]), 0.9990, places=4)
+        self.assertEqual(str(metrics.loc["alpha_beta_verdict"]), "TRUE_ALPHA")
+
+        verdict, _ = utils.classify_decision_verdict(metrics)
+        self.assertEqual(verdict, "GO (STAKABLE CANDIDATE)")
 
 
 def lambda_free_double(x: int) -> int:

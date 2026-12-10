@@ -10,6 +10,7 @@ import gc
 import hashlib
 import json
 import threading
+import time
 import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -20,20 +21,57 @@ import numpy as np
 import pandas as pd
 from scipy.signal import detrend as scipy_detrend
 from sklearn.base import BaseEstimator, RegressorMixin, clone
+from sklearn.model_selection import GridSearchCV
 from statsmodels.tsa.stattools import pacf as statsmodels_pacf
 
-from afml_utils import _gauss_rank_1d
+try:
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None  # type: ignore[assignment]
+
+try:
+    from skopt import BayesSearchCV
+except ImportError:
+    BayesSearchCV = None  # type: ignore[assignment]
+
+from config import STAKING_BASIS_SCORE_ONLY
+from data_utils import discover_and_fetch_v6_meta_or_benchmark
+from quant_utils import (
+    _gauss_rank_1d,
+    compute_deflated_sharpe_ratio,
+    compute_pbo_cscv,
+    purge_train_before_validation,
+)
 from utils import (
     FORBIDDEN_FEATURE_COLS,
     NumeraiExtractions,
-    STAKING_BASIS_SCORE_ONLY,
     _all_numeric_dtypes,
     _decode_structured,
     _reclaim_cached_memory,
     _safe_autocorr,
+    build_conditional_bayesian_spaces,
+    build_feature_importance_share_and_group_summary,
+    build_quick_results_df,
+    candidate_param_key,
     check_memory_budget,
     compute_feature_target_correlations,
+    configure_error_binning,
+    configure_memory_guard,
+    deduplicate_param_grid,
+    display_compact_dataframe,
+    evaluate_numerai_predictions,
+    get_tf_backend,
+    is_candidate_aborted,
+    is_cv_time_guard_active,
+    make_candidate_scorer,
+    mark_candidate_aborted,
+    plot_interpretability_share_and_groups,
+    prepare_tuned_pipeline,
+    reset_cv_metric_log,
+    set_active_fold_start,
+    simulate_stake_pnl,
     simulate_variant_pnl,
+    walk_forward_predict,
 )
 
 _EXTRACTION_CACHE: "OrderedDict[str, Tuple[NumeraiExtractions, pd.DataFrame]]" = OrderedDict()
@@ -554,15 +592,6 @@ class BaseNumeraiEstimator(RegressorMixin, BaseEstimator):
         ``ValueError: All the 1 fits failed`` even when ``error_score=-1.0``. Returning ``self`` in an
         aborted state lets ``predict()`` emit a constant array that ``candidate_score`` penalizes to ``-1.0``.
         """
-        import time
-        from utils import (
-            candidate_param_key,
-            is_candidate_aborted,
-            is_cv_time_guard_active,
-            mark_candidate_aborted,
-            set_active_fold_start,
-        )
-
         self._aborted_reason_ = None
         self._aborted_fallback_value_ = 0.5
         cv_active = is_cv_time_guard_active()
@@ -772,8 +801,6 @@ class BestBinLookup(BaseNumeraiEstimator):
         tf_mod = None
         if n_rows * n_selected >= 500_000:
             try:
-                from utils import get_tf_backend
-
                 _cand_tf = get_tf_backend()
                 if _cand_tf is not None and _cand_tf.config.list_physical_devices("GPU"):
                     tf_mod = _cand_tf
@@ -2211,8 +2238,6 @@ def _load_and_align_v6_benchmark_df(
     chosen_path = next((p for p in candidate_paths if p.exists()), None)
     if chosen_path is None:
         try:
-            from data_utils import discover_and_fetch_v6_meta_or_benchmark
-
             info = discover_and_fetch_v6_meta_or_benchmark(
                 data_version=str(data_version),
                 data_folder=str(data_dir) if data_dir is not None else "data_folder",
@@ -2308,12 +2333,26 @@ def evaluate_oracle_sanity_bounds(
     random_state: int = 42,
     verbose: bool = False,
     include_sota_ceiling: bool = False,
+    include_oracle_ceiling: bool = True,
 ) -> Dict[str, Dict[str, Any]]:
-    """Compute Anti-Oracle [Lower Bound] (and optionally SOTA Benchmark Ceiling [Upper Bound] when include_sota_ceiling=True)."""
-    from utils import evaluate_numerai_predictions
-
+    """Compute theoretical Oracle Ceiling [Upper Bound] (+y) and Anti-Oracle [Lower Bound] (-y) sanity bounds."""
     y_arr = np.asarray(y_validation, dtype=np.float64).ravel()
     bounds: Dict[str, Dict[str, Any]] = {}
+
+    if include_oracle_ceiling:
+        bounds["Oracle Ceiling [Upper Bound]"] = _evaluate_bound_entry(
+            label="Oracle Ceiling [Upper Bound]",
+            preds=y_arr.copy(),
+            y_validation=y_validation,
+            validation_eras=validation_eras,
+            X_validation=X_validation,
+            feature_columns=feature_columns,
+            val_era_dates=val_era_dates,
+            score_version=score_version,
+            random_state=random_state,
+            estimator_params={"sanity_bound": True, "extreme_unit_test": True, "bound_direction": "upper"},
+            verbose=verbose,
+        )
 
     if include_sota_ceiling:
         bench = _load_and_align_v6_benchmark_df(
@@ -2376,7 +2415,7 @@ def evaluate_oracle_sanity_bounds(
         val_era_dates=val_era_dates,
         score_version=score_version,
         random_state=random_state,
-        estimator_params={"sanity_bound": True, "extreme_unit_test": True},
+        estimator_params={"sanity_bound": True, "extreme_unit_test": True, "bound_direction": "lower"},
         verbose=verbose,
     )
     return bounds
@@ -2397,8 +2436,6 @@ def _evaluate_bound_entry(
     verbose: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate a single reference/sanity bound through Numerai scoring, staking P&L, and DSR."""
-    from utils import compute_deflated_sharpe_ratio, evaluate_numerai_predictions, simulate_stake_pnl
-
     eval_res = evaluate_numerai_predictions(
         y_validation,
         preds,
@@ -2629,8 +2666,6 @@ def evaluate_random_shuffle_sanity_bound(
     verbose: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """Evaluate a zero-skill `RandomShuffle` baseline on validation for comparison in model notebooks."""
-    from utils import compute_deflated_sharpe_ratio, evaluate_numerai_predictions, simulate_stake_pnl
-
     y_arr = np.asarray(y_validation, dtype=np.float64).ravel()
     era_arr = np.asarray(validation_eras, dtype=np.int32).ravel()
     dummy_df = pd.DataFrame({"era": era_arr})
@@ -2743,14 +2778,9 @@ def _build_baseline_cv_search(
     n_jobs: int,
 ) -> Any:
     """Instantiate a configured `BayesSearchCV` or deduplicated `GridSearchCV` search object."""
-    from sklearn.model_selection import GridSearchCV
-    from utils import build_conditional_bayesian_spaces, deduplicate_param_grid
-
     if search_mode == "bayes":
-        try:
-            from skopt import BayesSearchCV
-        except ImportError as exc:
-            raise ImportError("scikit-optimize is required for Bayesian search") from exc
+        if BayesSearchCV is None:
+            raise ImportError("scikit-optimize is required for Bayesian search")
         search_spaces = (
             param_space
             if isinstance(param_space, list)
@@ -2805,8 +2835,6 @@ def _run_baseline_cv_phase(
     n_jobs: int,
 ) -> Tuple[pd.DataFrame, Dict[str, Any], Dict[str, Any], str]:
     """Run CV hyperparameter search for one baseline and return `(cv_results_df, best_params, search_summary_row, effective_ver)`."""
-    from utils import build_quick_results_df, compute_pbo_cscv, make_candidate_scorer, reset_cv_metric_log
-
     clear_extraction_cache()
     cv_scorer = make_candidate_scorer(score_version=score_version)
     search = _build_baseline_cv_search(
@@ -2879,17 +2907,6 @@ def run_baseline(
     memory_guard_config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, Dict[str, Dict[str, Any]], pd.DataFrame, Dict[str, Any], Any]:
     """Execute one baseline's static default holdout, CV search, and optional tuned walk-forward holdout in a picklable worker."""
-    from utils import (
-        compute_deflated_sharpe_ratio,
-        configure_error_binning,
-        configure_memory_guard,
-        evaluate_numerai_predictions,
-        prepare_tuned_pipeline,
-        purge_train_before_validation,
-        simulate_stake_pnl,
-        walk_forward_predict,
-    )
-
     if error_bin_config is not None:
         configure_error_binning(**error_bin_config)
     if extraction_cache_config is not None:
@@ -3025,8 +3042,6 @@ def extract_baseline_interpretability(
     feature_groups: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Extract compact interpretability tables, % share concentration, and group distribution summaries."""
-    from utils import build_feature_importance_share_and_group_summary
-
     artifacts: Dict[str, Any] = {}
     cap = max(1, int(top_n))
 
@@ -3130,13 +3145,6 @@ def display_baseline_interpretability(
     save_results: bool = False,
 ) -> None:
     """Display and plot compact baseline interpretability artifacts extracted prior to model cleanup."""
-    from utils import display_compact_dataframe
-
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        plt = None
-
     key_bin = _resolve_baseline_artifact_key(
         interpretability,
         ("BestBinLookup",),
@@ -3230,8 +3238,6 @@ def display_baseline_interpretability(
             plt.close(fig_imp)
             del fig_imp
             gc.collect()
-
-    from utils import plot_interpretability_share_and_groups
 
     if key_lag is not None and interpretability[key_lag].get("share_summary"):
         plot_interpretability_share_and_groups(
@@ -3338,8 +3344,6 @@ def extract_cv_analysis_artifacts(
 
 def display_top_cv_candidates(cv_analysis_artifacts: Mapping[str, Any]) -> None:
     """Display pre-extracted top CV candidates per baseline and print saved CSV paths."""
-    from utils import display_compact_dataframe
-
     top_candidates = cv_analysis_artifacts.get("top_candidates", {})
     saved_csv_paths = cv_analysis_artifacts.get("saved_csv_paths", {})
     for baseline_name, top_df in top_candidates.items():
@@ -3359,8 +3363,6 @@ def eval_baseline_record_pair(
     feature_columns: Sequence[str],
 ) -> Tuple[Dict[str, Any], np.ndarray, Dict[str, Any], np.ndarray, Dict[str, Any]]:
     """Evaluate a baseline record's default and tuned models on the validation split."""
-    from utils import evaluate_numerai_predictions
-
     b_name = rec["name"]
     meta_only = bool(rec["meta_only"])
     x_val_in = X_validation[list(persist_cols)] if meta_only else X_validation

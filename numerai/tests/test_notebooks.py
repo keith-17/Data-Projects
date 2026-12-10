@@ -4,23 +4,40 @@ from __future__ import annotations
 
 import ast
 import builtins
+import gc
 import json
 import re
+import tempfile
+import time
 import unittest
+from functools import partial
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from sklearn.base import clone
-from sklearn.model_selection import TimeSeriesSplit
+from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
 from sklearn.pipeline import Pipeline
+from skopt.space import Categorical, Integer, Real
 
 from _fixtures import NOTEBOOKS_DIR, REPO_ROOT, make_synthetic_numerai_panel
+from config import STAKING_BASIS_SCORE_ONLY
+from quant_utils import (
+    build_era_cv_splits,
+    compute_deflated_sharpe_ratio,
+    compute_pbo_cscv,
+    purge_train_before_validation,
+)
 import baseline_utils
 from baseline_utils import (
+    AutoCorrFlip,
     BaseNumeraiEstimator,
     BestBinLookup,
-    AutoCorrFlip,
+    GlobalTickerTarget,
     LocalTickerTarget,
+    RidgeBaseline,
+    SingleBestFeature,
+    _EXTRACTION_CACHE,
     _build_extraction_cache_key,
     clear_extraction_cache,
     configure_extraction_cache,
@@ -35,6 +52,7 @@ from lgbm_utils import (
     LightGBMNumeraiEstimator,
     _lgb_dataset_fingerprint,
     clear_lgb_dataset_cache,
+    extract_lgbm_interpretability,
     make_shared_lgb_datasets,
 )
 import minirocket_utils
@@ -54,7 +72,34 @@ from dl_utils import (
     display_dl_interpretability,
     extract_dl_interpretability,
 )
-from utils import NumeraiExtractions, build_experiment_setup, reset_cv_metric_log
+from utils import (
+    CANONICAL_BASELINES,
+    NumeraiExtractions,
+    aggregate_chunked_fnc_series,
+    build_conditional_bayesian_spaces,
+    build_experiment_setup,
+    build_quick_results_df,
+    candidate_score,
+    check_memory_budget,
+    compute_diebold_mariano_against_baseline,
+    compute_per_era_numerai_corr,
+    compute_pinball_loss,
+    compute_residual_acf_ljungbox,
+    configure_memory_guard,
+    deduplicate_param_grid,
+    drop_constant_dims,
+    evaluate_numerai_predictions,
+    get_distinct_model_colors,
+    get_distinct_model_styles,
+    iter_prefetched_chunks,
+    make_candidate_scorer,
+    normalize_baseline_mode,
+    prepare_bayesian_space,
+    prepare_tuned_pipeline,
+    reset_cv_metric_log,
+    simulate_variant_pnl,
+    walk_forward_predict,
+)
 
 
 UNITY_NOTEBOOKS = (
@@ -952,8 +997,6 @@ class TestDeepLearningNotebookUtils(unittest.TestCase):
         ):
             self.assertIn(expected_heading, md_headings)
 
-        from skopt.space import Categorical, Integer, Real
-        from utils import prepare_bayesian_space
 
         params_start = next(
             i for i, c in enumerate(nb["cells"])
@@ -995,7 +1038,6 @@ class TestDeepLearningNotebookUtils(unittest.TestCase):
         self.assertNotIn("prepare_tuned_pipeline(dl_pipelines[_tag], tuned_params)", nb_full_src)
         self.assertIn("prepare_tuned_pipeline(dl_pipelines[_tag], best_params)", nb_full_src)
 
-        from utils import build_conditional_bayesian_spaces, drop_constant_dims
 
         for tag, pipe in pipes.items():
             bspace = ns["BAYESIAN_PARAM_SPACES"][tag]
@@ -1115,7 +1157,6 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
                 )
 
     def test_baseline_mode_canonical_names_and_list_or_csv_selection(self) -> None:
-        from utils import CANONICAL_BASELINES, normalize_baseline_mode
 
         self.assertEqual(normalize_baseline_mode("best_bin_lookup"), ("best_bin_lookup",))
         self.assertEqual(normalize_baseline_mode("autocorr_flip"), ("autocorr_flip",))
@@ -1146,7 +1187,6 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
             normalize_baseline_mode("best_bin_lookup, unknown_model")
 
     def test_memory_guard_explicit_toggle_and_fail_safe(self) -> None:
-        from utils import check_memory_budget, configure_memory_guard
 
         try:
             # Explicit boolean toggle OFF bypasses even absurdly large estimates
@@ -1163,8 +1203,6 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
             configure_memory_guard(enabled=True, min_free_gb=3.0)
 
     def test_lag_reversal_and_bin_snapping_batched_predict_exact_and_cache_teardown(self) -> None:
-        from baseline_utils import _EXTRACTION_CACHE, clear_extraction_cache, configure_extraction_cache
-        from utils import candidate_score, walk_forward_predict
 
         df, feat_cols = make_synthetic_numerai_panel(n_eras=10, n_tickers=12, n_features=6, seed=7)
         X = df[["era", "numerai_ticker"] + feat_cols].copy()
@@ -1202,22 +1240,6 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         self.assertIsNone(cv_est._wf_train_X_)
 
     def test_new_baselines_cv_sliding_and_v2_diagnostics_10_points(self) -> None:
-        from afml_utils import build_era_cv_splits
-        from baseline_utils import (
-            AutoCorrFlip,
-            BestBinLookup,
-            GlobalTickerTarget,
-            LocalTickerTarget,
-            RidgeBaseline,
-            SingleBestFeature,
-        )
-        from utils import (
-            compute_diebold_mariano_against_baseline,
-            compute_pinball_loss,
-            compute_residual_acf_ljungbox,
-            get_distinct_model_colors,
-            get_distinct_model_styles,
-        )
 
         # Minimal 10-point synthetic dataset across 5 eras (2 tickers per era)
         rng = np.random.default_rng(7)
@@ -1279,8 +1301,6 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         self.assertTrue(np.isfinite(lb["ljungbox_pvalue"]))
 
     def test_baseline_target_search_routing_with_bayes_mode_produces_valid_grid(self) -> None:
-        from skopt.space import Categorical
-        from utils import deduplicate_param_grid
 
         nb = json.loads((NOTEBOOKS_DIR / "baseline_unity.ipynb").read_text(encoding="utf-8"))
         routing_src = next(
@@ -1327,29 +1347,6 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
 
     def test_lightgbm_target_search_cell_executes_end_to_end(self) -> None:
         """Execute lightgbm_unity.ipynb Cell 39 under experiment_type='target_search' on synthetic multi-target data."""
-        import gc
-        import tempfile
-        import time
-        from functools import partial
-        from pathlib import Path
-        from sklearn.base import clone
-        from sklearn.model_selection import GridSearchCV
-        from afml_utils import build_era_cv_splits, compute_deflated_sharpe_ratio, compute_pbo_cscv, purge_train_before_validation
-        from baseline_utils import clear_extraction_cache, configure_extraction_cache
-        from lgbm_utils import LightGBMNumeraiEstimator, clear_lgb_dataset_cache, extract_lgbm_interpretability
-        from utils import (
-            STAKING_BASIS_SCORE_ONLY,
-            aggregate_chunked_fnc_series,
-            build_quick_results_df,
-            compute_per_era_numerai_corr,
-            deduplicate_param_grid,
-            evaluate_numerai_predictions,
-            iter_prefetched_chunks,
-            make_candidate_scorer,
-            prepare_tuned_pipeline,
-            reset_cv_metric_log,
-            simulate_variant_pnl,
-        )
 
         # Ensure none of the 3 Unity notebooks pass the invalid min_val_era= kwarg to purge_train_before_validation
         for nb_name in UNITY_NOTEBOOKS:
@@ -1475,6 +1472,69 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
             self.assertIn("LightGBM Regressor [Default]", ns["model_results"])
             self.assertIn("LightGBM Regressor [Tuned]", ns["model_results"])
             self.assertTrue((Path(tmp_dir) / "20260101_000000_test_lgbm_ts_target_search.csv").is_file())
+
+    def test_all_unity_notebooks_enforce_single_source_of_truth_and_ordering_guards(self) -> None:
+        """Guard against premature prediction stripping, stale hardcoded labels, missing DL bounds, and pre-enrichment exports."""
+        for nb_name in (
+            "baseline_unity.ipynb",
+            "lightgbm_unity.ipynb",
+            "minirocket_unity.ipynb",
+            "dl_unity.ipynb",
+        ):
+            nb = json.loads((NOTEBOOKS_DIR / nb_name).read_text(encoding="utf-8"))
+            code_cells = [
+                (idx, "".join(c.get("source", [])))
+                for idx, c in enumerate(nb["cells"])
+                if c.get("cell_type") == "code"
+            ]
+            full_text = "\n".join(src for _, src in code_cells)
+
+            # 1. Zero stale hardcoded '0.5x BMC' strings
+            self.assertNotIn("0.5x BMC", full_text, f"{nb_name} still contains stale hardcoded '0.5x BMC' label")
+
+            # 2. All 4 notebooks must include sanity bounds, Executive Overview, Decision Card, and paired With/Without Oracle charts
+            for required_call in (
+                "evaluate_oracle_sanity_bounds(",
+                "evaluate_calibrated_sanity_bounds(",
+                "evaluate_v6_benchmark_bounds(",
+                "plot_executive_overview_comparison(",
+                "build_executive_decision_card(",
+                "plot_cumulative_validation_corr(",
+                "plot_reference_ladder_pnl_overlay(",
+                "plot_per_era_returns_overlay(",
+                "paired_oracles=True",
+                "compute_staking_pnl_attribution(",
+                "compute_edge_decay_stress_mc(",
+                "plot_quant_alpha_regime_stability_dashboard(",
+            ):
+                self.assertIn(required_call, full_text, f"{nb_name} missing required call {required_call}")
+
+            # 3. Single Source of Truth ordering: enrich_comparison_with_staking_basis BEFORE export_winner_scorecard_json & overview
+            enrich_pos = next((idx for idx, src in code_cells if "enrich_comparison_with_staking_basis(" in src), None)
+            export_pos = next((idx for idx, src in code_cells if "export_winner_scorecard_json(" in src), None)
+            overview_pos = next((idx for idx, src in code_cells if "plot_executive_overview_comparison(" in src), None)
+            self.assertIsNotNone(enrich_pos, f"{nb_name} missing enrich_comparison_with_staking_basis")
+            self.assertIsNotNone(export_pos, f"{nb_name} missing export_winner_scorecard_json")
+            self.assertIsNotNone(overview_pos, f"{nb_name} missing plot_executive_overview_comparison")
+            self.assertLessEqual(enrich_pos, export_pos, f"{nb_name} exports JSON before staking enrichment!")
+            self.assertLessEqual(enrich_pos, overview_pos, f"{nb_name} plots Executive Overview before staking enrichment!")
+
+            # 4. strip_validation_predictions MUST NEVER run before MMC, churn, pinball, or residual ACF!
+            strip_pos = next((idx for idx, src in code_cells if "strip_validation_predictions(" in src and idx > 1), None)
+            self.assertIsNotNone(strip_pos, f"{nb_name} missing strip_validation_predictions call")
+            for pred_dep in (
+                "compute_variant_mmc_and_scenarios",
+                "compute_per_era_prediction_churn(",
+                "compute_pinball_loss(",
+                "compute_residual_acf_ljungbox(",
+            ):
+                dep_positions = [idx for idx, src in code_cells if pred_dep in src and idx > 1]
+                for dep_idx in dep_positions:
+                    self.assertLessEqual(
+                        dep_idx,
+                        strip_pos,
+                        f"{nb_name}: {pred_dep} at cell {dep_idx} runs AFTER strip_validation_predictions at cell {strip_pos}!",
+                    )
 
 
 def _synthetic_unity_cached_loader(*, tr_df, va_df, feat_cols, split="both", **kwargs):

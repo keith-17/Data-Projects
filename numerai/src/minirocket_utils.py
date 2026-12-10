@@ -24,8 +24,22 @@ import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
 from sklearn.linear_model import SGDRegressor
 
+try:
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None  # type: ignore[assignment]
+
 from baseline_utils import BaseNumeraiEstimator
-from utils import NumeraiExtractions, _decode_structured, check_memory_budget, check_time_budget, get_tf_backend
+from utils import (
+    NumeraiExtractions,
+    _decode_structured,
+    build_feature_importance_share_and_group_summary,
+    check_memory_budget,
+    check_time_budget,
+    display_compact_dataframe,
+    get_tf_backend,
+    plot_interpretability_share_and_groups,
+)
 
 try:
     from sktime.transformations.panel.rocket import MiniRocket as SktimeMiniRocket
@@ -1086,8 +1100,6 @@ def extract_minirocket_interpretability(
     feature_groups: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Extract compact MiniRocket kernel/channel attribution, % share, and group distribution summaries."""
-    from utils import build_feature_importance_share_and_group_summary
-
     if model_name not in fitted_models:
         return {}
     fitted_mr = fitted_models[model_name].named_steps["estimator"]
@@ -1123,14 +1135,8 @@ def display_minirocket_interpretability(
     save_results: bool = False,
 ) -> None:
     """Display and plot compact MiniRocket kernel and channel attribution artifacts."""
-    from utils import display_compact_dataframe
-
     if not interpretability:
         return
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        plt = None
 
     top_kernels_df = interpretability["top_kernels_df"]
     top_channels_df = interpretability["top_channels_df"]
@@ -1166,8 +1172,6 @@ def display_minirocket_interpretability(
 
     share_summary = interpretability.get("share_summary")
     if share_summary:
-        from utils import plot_interpretability_share_and_groups
-
         plot_interpretability_share_and_groups(
             share_summary,
             model_label="MiniRocket",

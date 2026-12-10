@@ -6,6 +6,7 @@ import ast
 import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import List
@@ -17,11 +18,24 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from sklearn.base import clone
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from baseline_utils import (
+    KalmanFilter,
+    RandomShuffle,
+    RidgeBaseline,
+    SingleBestFeature,
+    _generate_ar1_era_corrs,
+    evaluate_calibrated_sanity_bounds,
+    evaluate_oracle_sanity_bounds,
+    evaluate_v6_benchmark_bounds,
+)
+import config
 import utils
+import visual_utils
 from utils import (
     compute_r1399_churn_retention,
     compute_versioned_candidate_score,
@@ -60,21 +74,40 @@ def _collect_nested_callables_and_lambdas(py_file: Path) -> List[str]:
     return violations
 
 
+def collect_in_function_imports(py_file: Path) -> List[str]:
+    """Return AST violation strings for any `import` or `from ... import` placed inside a function."""
+    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    violations: List[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.walk(node):
+                if child is not node and isinstance(child, (ast.Import, ast.ImportFrom)):
+                    violations.append(f"{py_file.name}:{child.lineno} in-function import inside '{node.name}'")
+    return violations
+
+
 class TestCodingStandards(unittest.TestCase):
-    """Repository-wide static checks for forbidden .iloc, nested callables, lambdas, and mid-notebook imports."""
+    """Repository-wide static checks for .iloc, nested callables, lambdas, in-function imports, inplace=True, and records[0]."""
 
     def test_src_and_tests_coding_standards(self) -> None:
         for py_file in sorted((REPO_ROOT / "src").glob("*.py")):
             with self.subTest(src_file=py_file.name):
                 txt = py_file.read_text(encoding="utf-8")
                 self.assertNotIn(".iloc", txt, f"Forbidden .iloc found in {py_file}")
+                self.assertNotIn("inplace=True", txt, f"Forbidden inplace=True found in {py_file}")
+                self.assertNotIn('records")[0]', txt, f"Forbidden records[0] indexing found in {py_file}")
+                self.assertNotIn("records')[0]", txt, f"Forbidden records[0] indexing found in {py_file}")
                 violations = _collect_nested_callables_and_lambdas(py_file)
                 self.assertEqual(violations, [], f"Nested functions/classes/lambdas found in {py_file.name}")
+                import_violations = collect_in_function_imports(py_file)
+                self.assertEqual(import_violations, [], f"In-function imports found in {py_file.name}")
 
         for py_file in sorted((REPO_ROOT / "tests").glob("*.py")):
             with self.subTest(test_file=py_file.name):
                 violations = _collect_nested_callables_and_lambdas(py_file)
                 self.assertEqual(violations, [], f"Nested functions/classes/lambdas found in {py_file.name}")
+                import_violations = collect_in_function_imports(py_file)
+                self.assertEqual(import_violations, [], f"In-function imports found in {py_file.name}")
 
     def test_notebooks_coding_standards(self) -> None:
         for nb_file in sorted((REPO_ROOT / "notebooks").glob("*.ipynb")):
@@ -396,7 +429,7 @@ class TestVersionedCandidateScoring(unittest.TestCase):
             },
             random_state=42,
         )
-        default_row = afml_df.loc[afml_df["variant"] == "LightGBM Regressor [Default]"].iloc[0]
+        default_row = afml_df.set_index("variant").loc["LightGBM Regressor [Default]"]
         self.assertGreater(float(default_row["effective_n_trials_onc"]), 1.0)
         self.assertTrue(np.isfinite(float(default_row["pbo_cscv"])))
         self.assertTrue(bool(default_row["overfit_flag"]))
@@ -422,7 +455,6 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertLess(pnl["risk_adjusted_return_pct"], pnl["total_return_pct"])
 
     def test_config_constants_reexported_consistently(self) -> None:
-        import config
 
         self.assertEqual(config.CLASSIC_CONCURRENT_ROUNDS, 12)
         self.assertEqual(config.CLASSIC_SETTLEMENT_ROUNDS, 12)
@@ -431,7 +463,6 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertEqual(utils.R1393_START_ERA, config.R1393_START_ERA)
 
     def test_random_shuffle_estimator_modes_and_sklearn_params(self) -> None:
-        from baseline_utils import RandomShuffle
 
         X = pd.DataFrame({"era": [1] * 25 + [2] * 25, "f1": np.linspace(-1.0, 1.0, 50)})
         y = pd.Series(np.tile([0.0, 0.25, 0.5, 0.75, 1.0], 10))
@@ -448,8 +479,6 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertIn("random_shuffle", utils.CANONICAL_BASELINES)
 
     def test_evaluate_oracle_sanity_bounds(self) -> None:
-        import tempfile
-        from baseline_utils import evaluate_oracle_sanity_bounds
 
         rng = np.random.default_rng(19)
         eras = pd.Series([1] * 40 + [2] * 40)
@@ -483,9 +512,10 @@ class TestVersionedCandidateScoring(unittest.TestCase):
             )
 
         self.assertNotIn("SOTA Benchmark Ceiling [Upper Bound]", default_bounds)
+        self.assertIn("Oracle Ceiling [Upper Bound]", default_bounds)
         self.assertIn("Anti-Oracle [Lower Bound]", default_bounds)
         self.assertIn("SOTA Benchmark Ceiling [Upper Bound]", bounds)
-        self.assertNotIn("Oracle Ceiling [Upper Bound]", bounds)
+        self.assertIn("Oracle Ceiling [Upper Bound]", bounds)
         self.assertIn("Anti-Oracle [Lower Bound]", bounds)
         sota = bounds["SOTA Benchmark Ceiling [Upper Bound]"]
         self.assertEqual(sota["params"]["benchmark_model"], "strong_bench")
@@ -494,11 +524,13 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertTrue(np.isnan(float(sota["corr_gap"])))
         self.assertEqual(sota["sanity_status"], "OK")
         self.assertFalse(utils.is_extreme_unit_test_bound("SOTA Benchmark Ceiling [Upper Bound]", sota))
+        oracle = bounds["Oracle Ceiling [Upper Bound]"]
+        self.assertGreater(float(oracle["validation_corr"]), 0.90)
+        self.assertTrue(utils.is_extreme_unit_test_bound("Oracle Ceiling [Upper Bound]", oracle))
         self.assertLess(float(bounds["Anti-Oracle [Lower Bound]"]["validation_corr"]), -0.95)
         self.assertTrue(utils.is_extreme_unit_test_bound("Anti-Oracle [Lower Bound]", bounds["Anti-Oracle [Lower Bound]"]))
 
     def test_evaluate_calibrated_sanity_bounds(self) -> None:
-        from baseline_utils import _generate_ar1_era_corrs, evaluate_calibrated_sanity_bounds
 
         ar1_seq = _generate_ar1_era_corrs(120, target_mean=0.040, target_std=0.018, phi=0.78, random_state=42)
         self.assertAlmostEqual(float(np.mean(ar1_seq)), 0.040, delta=0.002)
@@ -527,8 +559,6 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertAlmostEqual(float(bounds[lo_key]["validation_corr"]), -0.015, delta=0.025)
 
     def test_evaluate_v6_benchmark_bounds(self) -> None:
-        import tempfile
-        from baseline_utils import evaluate_v6_benchmark_bounds
 
         rng = np.random.default_rng(11)
         n_eras, per_era = 10, 40
@@ -576,7 +606,7 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         pnl_winner = simulate_stake_pnl(wf_corrs, era_dates=era_dates)
         pnl_oracle = simulate_stake_pnl(pd.Series(0.99, index=idx), era_dates=era_dates)
         pnl_noise = simulate_stake_pnl(pd.Series(rng.normal(0.0, 0.01, size=len(idx)), index=idx), era_dates=era_dates)
-        eq_df = utils.plot_reference_ladder_pnl_overlay(
+        eq_df = visual_utils.plot_reference_ladder_pnl_overlay(
             {
                 "Oracle Ceiling [Upper Bound]": pnl_oracle,
                 "Test [Tuned Walk-Forward]": pnl_winner,
@@ -589,7 +619,7 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertIn("RandomShuffle [Noise Floor]", eq_df.columns)
         self.assertNotIn("Oracle Ceiling [Upper Bound]", eq_df.columns)
 
-        ret_df = utils.plot_per_era_returns_overlay(
+        ret_df = visual_utils.plot_per_era_returns_overlay(
             {
                 "SOTA Benchmark Ceiling [Upper Bound]": pnl_oracle,
                 "Test [Tuned Walk-Forward]": pnl_winner,
@@ -603,7 +633,6 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertNotIn("RandomShuffle [Noise Floor]", ret_df.columns)
 
     def test_kalman_filter(self) -> None:
-        from baseline_utils import KalmanFilter
 
         self.assertIn("kalman_filter", utils.CANONICAL_BASELINES)
         self.assertEqual(utils.normalize_baseline_mode("kalman_filter"), ("kalman_filter",))
@@ -635,8 +664,6 @@ class TestVersionedCandidateScoring(unittest.TestCase):
             self.assertGreater(float(np.corrcoef(preds, y_vals)[0, 1]), 0.15)
 
     def test_kalman_filter_edge_cases_and_clone(self) -> None:
-        from sklearn.base import clone
-        from baseline_utils import KalmanFilter
 
         rng = np.random.default_rng(7)
         df = pd.DataFrame({
@@ -680,7 +707,7 @@ class TestVersionedCandidateScoring(unittest.TestCase):
             staking_is_proxy=True,
             y_validation=y_val,
             validation_eras=eras,
-            headline_basis=utils.STAKING_BASIS_CONSERVATIVE,
+            headline_basis=utils.STAKING_BASIS_REALISTIC_LIVE,
             n_perm=10,
             random_state=42,
             verbose=False,
@@ -699,7 +726,7 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         )
         for col in ("pnl_basis", "textbook_end_capital", "pre_1393_end_capital", "score_only_gbp", "excess_over_null_gbp", "p_null"):
             self.assertIn(col, money_df.columns)
-        self.assertEqual(str(m_idx.loc["Model [Default]", "pnl_basis"]), utils.STAKING_BASIS_CONSERVATIVE.label)
+        self.assertEqual(str(m_idx.loc["Model [Default]", "pnl_basis"]), utils.STAKING_BASIS_REALISTIC_LIVE.label)
         self.assertIsNotNone(null_summary)
         self.assertTrue(disagreement["holdout_disagrees"])
         self.assertEqual(disagreement["holdout_best_corr"], "Model [Default]")
@@ -713,7 +740,7 @@ class TestVersionedCandidateScoring(unittest.TestCase):
             preds,
             y_val,
             eras,
-            basis=utils.STAKING_BASIS_CONSERVATIVE,
+            basis=utils.STAKING_BASIS_REALISTIC_LIVE,
             total_capital=1000.0,
             n_perm=20,
             random_state=19,
@@ -734,7 +761,7 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         p_full = utils.simulate_variant_pnl(corrs, basis=b_full, total_capital=1000.0)
         self.assertAlmostEqual(float(p_full["total_profit"]), 2.0 * float(p_half["total_profit"]), places=6)
 
-        p_r1393 = utils.simulate_variant_pnl(corrs, basis=utils.STAKING_BASIS_CONSERVATIVE, total_capital=1000.0)
+        p_r1393 = utils.simulate_variant_pnl(corrs, basis=utils.STAKING_BASIS_REALISTIC_LIVE, total_capital=1000.0)
         p_pre = utils.simulate_variant_pnl(corrs, basis=utils.STAKING_BASIS_PRE_1393, total_capital=1000.0)
         self.assertGreater(float(p_r1393["end_capital"]), float(p_pre["end_capital"]))
 
@@ -747,7 +774,6 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertGreater(s_steady, s_bumpy)
 
     def test_ridge_chunked_parity_and_no_full_predict_matrix(self) -> None:
-        from baseline_utils import RidgeBaseline
 
         rng = np.random.default_rng(101)
         n_rows, n_feat = 400, 6
@@ -781,7 +807,6 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertTrue(np.allclose(preds, preds_ref, atol=1e-10))
 
     def test_single_best_feature_and_kalman_skip_full_predict_matrix(self) -> None:
-        from baseline_utils import KalmanFilter, SingleBestFeature
 
         rng = np.random.default_rng(202)
         n_rows, n_feat = 200, 8
@@ -829,7 +854,7 @@ class TestVersionedCandidateScoring(unittest.TestCase):
             "Calibrated Slow-Bleed [Floor -0.015]": {"validation_era_corrs": c_bleed},
         }
 
-        eq_df = utils.plot_reference_ladder_pnl_overlay(
+        eq_df = visual_utils.plot_reference_ladder_pnl_overlay(
             stake_map,
             best_variant_name="Model [Tuned]",
             era_dates=era_dates,
@@ -898,6 +923,121 @@ class TestVersionedCandidateScoring(unittest.TestCase):
         self.assertEqual(v_name, "SOTA Benchmark Ceiling [Upper Bound]")
         self.assertIsNone(v_contrib)
         self.assertIn("realistic_live", v_scenarios)
+
+    def test_known_round_r1393_r1399_outcomes_and_edge_cases(self) -> None:
+        """Deterministically verify exact R1393/R1399 payouts, clipping, churn, round_configs, and ruin."""
+        idx = pd.Index([1400, 1401, 1402, 1403, 1404])
+        ncorr = pd.Series([0.02, 0.50, -0.50, 0.02, -0.02], index=idx, dtype=np.float64)
+        nmmc = pd.Series([0.01, 0.10, 0.00, 0.00, 0.00], index=idx, dtype=np.float64)
+        # Era 1400: no_history (NaN -> 1.0 retention); Era 1403: 0.20 churn -> penalized; Era 1404: negative burn unpenalized
+        churn = pd.Series([np.nan, 0.05, 0.30, 0.20, 0.30], index=idx, dtype=np.float64)
+        round_cfgs = {1400: {"corr_weight": 8.0, "mmc_weight": 32.0, "payout_factor": 1.0, "clip_min": -1.0, "clip_max": 2.0}}
+
+        res = utils.simulate_stake_pnl(
+            ncorr,
+            per_era_ncorr=ncorr,
+            per_era_nmmc=nmmc,
+            total_capital=1000.0,
+            concurrent_rounds=5.0,
+            settlement_rounds=2,
+            payout_factor=1.0,
+            payout_rule="r1399",
+            neutral_churn=churn,
+            staking_mode="constant",
+            round_configs=round_cfgs,
+        )
+        rr = res["round_returns"]
+        # Era 1400: 8*0.02 + 32*0.01 = 0.48 (NaN churn -> retention 1.0)
+        self.assertAlmostEqual(float(rr.loc[1400]), 0.48, places=6)
+        # Era 1401: 8*0.50 + 32*0.10 = 7.20 -> clipped to +2.00; churn 0.05 <= 0.10 -> retention 1.0
+        self.assertAlmostEqual(float(rr.loc[1401]), 2.00, places=6)
+        # Era 1402: 8*(-0.50) = -4.00 -> clipped to -1.00 (burns are NEVER scaled by churn)
+        self.assertAlmostEqual(float(rr.loc[1402]), -1.00, places=6)
+        # Era 1403: 8*0.02 = 0.16 * retention(0.20)
+        expected_1403 = 0.16 * float(utils.compute_r1399_churn_retention(0.20))
+        self.assertAlmostEqual(float(rr.loc[1403]), expected_1403, places=6)
+        # Era 1404: negative -0.16 stays -0.16 even with 0.30 churn
+        self.assertAlmostEqual(float(rr.loc[1404]), -0.16, places=6)
+        # Unwind curve records chronological settlement of final unresolved positions
+        self.assertGreaterEqual(len(res["terminal_unwind_curve"]), 1)
+
+        # Permanent ruin check: Anti-Oracle burns wallet to £0 permanently
+        ruin_corrs = pd.Series([-0.99] * 25, index=np.arange(1400, 1425), dtype=np.float64)
+        ruin_res = utils.simulate_stake_pnl(
+            ruin_corrs, total_capital=1000.0, concurrent_rounds=12.0, settlement_rounds=12, payout_factor=0.5, payout_rule="r1393"
+        )
+        self.assertTrue(ruin_res["wiped_out"])
+        self.assertAlmostEqual(float(ruin_res["end_capital"]), 0.0, places=6)
+
+    def test_daily_r64_vs_weekly_r12_8_velocity_parity_and_no_terminal_cliff(self) -> None:
+        """Weekly R_eff=12.8 matches daily R=64 velocity within 1.5% CAGR and has zero terminal-cliff return spike."""
+        n_weeks = 104
+        weekly_corrs = pd.Series(0.012, index=np.arange(1000, 1000 + n_weeks), dtype=np.float64)
+        daily_corrs = pd.Series(0.012, index=np.arange(n_weeks * 5), dtype=np.float64)
+
+        w_res = utils.simulate_stake_pnl(
+            weekly_corrs,
+            total_capital=1000.0,
+            concurrent_rounds=utils.CLASSIC_WEEKLY_EFFECTIVE_ROUNDS,
+            settlement_rounds=12,
+            payout_factor=0.5,
+            payout_rule="r1399",
+        )
+        d_res = utils.simulate_stake_pnl(
+            daily_corrs,
+            total_capital=1000.0,
+            concurrent_rounds=utils.CLASSIC_DAILY_CONCURRENT_ROUNDS,
+            settlement_rounds=60,
+            payout_factor=0.5,
+            payout_rule="r1399",
+            periods_per_year=260.0,
+        )
+        self.assertAlmostEqual(float(w_res["cagr_pct"]), float(d_res["cagr_pct"]), delta=1.5)
+        # Per-era wallet return % should be smooth & constant (no 12-era flatline, no 12x terminal cliff!)
+        per_era_ret = w_res["per_era_wallet_return_pct"].to_numpy(dtype=np.float64)
+        self.assertGreater(float(per_era_ret[0]), 0.1)
+        self.assertLess(abs(float(per_era_ret[-1]) - float(np.median(per_era_ret))), 0.15)
+
+    def test_pnl_attribution_exact_sum_and_risk_free_hurdle(self) -> None:
+        """Additive waterfall components must sum exactly to net profit and include 4%/yr cash hurdle metrics."""
+        rng = np.random.default_rng(77)
+        idx = np.arange(1000, 1060)
+        corrs = pd.Series(0.015 + rng.normal(0.0, 0.012, size=len(idx)), index=idx, dtype=np.float64)
+        mmc = pd.Series(0.004 + rng.normal(0.0, 0.006, size=len(idx)), index=idx, dtype=np.float64)
+        churn = pd.Series(np.concatenate([[np.nan], np.full(len(idx) - 1, 0.14)]), index=idx, dtype=np.float64)
+
+        attr = utils.compute_staking_pnl_attribution(
+            corrs,
+            basis=utils.DEFAULT_HEADLINE_STAKING_BASIS,
+            per_era_mmc=mmc,
+            mmc_is_proxy=True,
+            neutral_churn=churn,
+            total_capital=1000.0,
+            round_trip_friction_pct=2.0,
+        )
+        reconstructed = (
+            attr["start_capital_gbp"]
+            + attr["corr_linear_gbp"]
+            + attr["mmc_linear_gbp"]
+            + attr["compounding_and_clip_gbp"]
+            + attr["churn_impact_gbp"]
+            + attr["friction_impact_gbp"]
+        )
+        self.assertAlmostEqual(reconstructed, attr["end_capital_gbp"], places=6)
+        self.assertLessEqual(attr["churn_impact_gbp"], 0.0 + 1e-9)
+        self.assertLess(attr["friction_impact_gbp"], 0.0)
+
+        pnl = utils.simulate_variant_pnl(corrs, basis=utils.DEFAULT_HEADLINE_STAKING_BASIS, per_era_mmc=mmc, mmc_is_proxy=True)
+        self.assertGreater(float(pnl["risk_free_end_capital_gbp"]), 1000.0)
+        self.assertIn("wallet_sortino_ann", pnl)
+        self.assertIn("calmar_ratio", pnl)
+        self.assertIn("profit_factor", pnl)
+
+        decay_df = utils.compute_edge_decay_stress_mc(
+            corrs, basis=utils.DEFAULT_HEADLINE_STAKING_BASIS, per_era_mmc=mmc, mmc_is_proxy=True, n_sims=40, block_size=6, random_state=42
+        )
+        self.assertEqual(len(decay_df), 3)
+        self.assertGreaterEqual(float(decay_df["mc_median_end_gbp"].to_numpy()[0]), float(decay_df["mc_median_end_gbp"].to_numpy()[-1]) - 50.0)
 
 
 def _fake_mc_result(finals: np.ndarray, paths: np.ndarray) -> dict:

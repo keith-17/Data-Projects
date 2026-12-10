@@ -20,14 +20,22 @@ import numpy as np
 import pandas as pd
 from lightgbm import LGBMRegressor
 
+try:
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None  # type: ignore[assignment]
+
 from baseline_utils import BaseNumeraiEstimator
 from utils import (
     NumeraiExtractions,
     _decode_structured,
+    build_feature_importance_share_and_group_summary,
     check_memory_budget,
     check_time_budget,
+    display_compact_dataframe,
     get_active_fold_start,
     is_cv_time_guard_active,
+    plot_interpretability_share_and_groups,
 )
 
 _LGB_DATASET_CACHE: "OrderedDict[str, lgb.Dataset]" = OrderedDict()
@@ -486,8 +494,6 @@ def extract_lgbm_interpretability(
     feature_groups: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Extract compact LightGBM importance, feature-percentage share, and group distribution summaries."""
-    from utils import build_feature_importance_share_and_group_summary
-
     if model_name not in fitted_models:
         return {}
     fitted_lgbm = fitted_models[model_name].named_steps["estimator"]
@@ -521,14 +527,8 @@ def display_lgbm_interpretability(
     save_results: bool = False,
 ) -> None:
     """Display and plot compact LightGBM feature-importance, % share, and group distribution artifacts."""
-    from utils import display_compact_dataframe, plot_interpretability_share_and_groups
-
     if not interpretability:
         return
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        plt = None
 
     top_imp_df = interpretability["top_importance_df"]
     print(

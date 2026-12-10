@@ -2,27 +2,40 @@
 
 from __future__ import annotations
 
-import ctypes
+import functools
 import gc
 import hashlib
+import importlib
 import inspect
 import json
 import os
+import queue
+import shutil
+import subprocess
 import sys
+import textwrap
 import threading
 import time
+import tracemalloc
 import warnings
+from collections import deque
 from collections.abc import Mapping as MappingABC
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from dataclasses import dataclass, fields as dataclass_fields
+from dataclasses import dataclass, fields as dataclass_fields, replace as dataclass_replace
 from datetime import datetime
 from functools import partial
 from operator import itemgetter
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from matplotlib.ticker import FuncFormatter, NullFormatter
 import numpy as np
 import pandas as pd
+import psutil
 from numerai_tools.scoring import (
     correlation_contribution,
     numerai_corr,
@@ -36,8 +49,20 @@ try:
 except ImportError:
     _numereval_mod = None
     NUMEREVAL_AVAILABLE = False
+try:
+    import numerapi
+except ImportError:
+    numerapi = None
+try:
+    import seaborn as sns
+except ImportError:
+    sns = None
+try:
+    from IPython.display import display as ipython_display
+except ImportError:
+    ipython_display = None
 from scipy import stats
-from scipy.stats import spearmanr
+from scipy.stats import norm, spearmanr
 from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.decomposition import PCA
 from sklearn.feature_selection import SelectFromModel, VarianceThreshold, r_regression
@@ -49,43 +74,16 @@ from sklearn.preprocessing import KBinsDiscretizer, StandardScaler
 from statsmodels.stats.diagnostic import acorr_ljungbox, acorr_lm
 from statsmodels.tsa.stattools import adfuller
 
-from afml_utils import (
-    CombinatorialPurgedEraCV,
-    PurgedEraKFold,
-    build_compact_afml_reference_table,
-    build_era_cv_splits,
-    cluster_features_onc,
-    compute_clustered_mda,
-    compute_deflated_sharpe_ratio,
+from quant_utils import (
     compute_drawdown_and_tuw,
     compute_hhi_concentration,
     compute_lo_adjusted_sharpe,
     compute_min_track_record_length,
-    compute_onc_clusters,
-    compute_pbo_cscv,
     compute_per_era_fnc,
     compute_probabilistic_sharpe_ratio,
-    compute_strategy_risk,
-    compute_variation_of_information_matrix,
-    ensure_psd_correlation_matrix,
-    estimate_shrunk_psd_covariance,
-    neutralize_predictions,
-    plot_afml_backtest_story,
-    purge_train_before_validation,
     summarize_afml_backtest_diagnostics,
 )
-from risk_utils import (
-    compute_per_era_prediction_churn,
-    compute_staking_sensitivities,
-    compute_tail_risk_and_stress_suite,
-    compute_turbulence_regime_analysis,
-    compute_worst_burn_streak_kadane,
-    estimate_rare_drawdown_importance_sampling,
-    optimize_stake_fraction,
-    plot_staking_sizing_and_sensitivity_dashboard,
-    plot_tail_risk_and_stress_dashboard,
-    plot_turbulence_regime_dashboard,
-)
+from visual_utils import resolve_reference_ladder_style
 
 _ADFULLER_HAS_RESULT_OBJECT = "result_object" in inspect.signature(adfuller).parameters
 _ACORR_LM_HAS_RESULT_OBJECT = "result_object" in inspect.signature(acorr_lm).parameters
@@ -120,13 +118,19 @@ except ImportError:
 try:
     from config import (
         CLASSIC_CONCURRENT_ROUNDS,
+        CLASSIC_DAILY_CONCURRENT_ROUNDS,
         CLASSIC_SETTLEMENT_ROUNDS,
+        CLASSIC_TRADING_DAYS_PER_WEEK,
+        CLASSIC_WEEKLY_EFFECTIVE_ROUNDS,
         CORR_SANITY_HIGH_THRESHOLD,
         CORR_SANITY_LOW_THRESHOLD,
         DEFAULT_HEADLINE_STAKING_BASIS,
         DEFAULT_PAYOUT_FACTOR,
+        DEFAULT_RISK_FREE_RATE_ANNUAL,
+        DEFAULT_ROUND_TRIP_FRICTION_PCT,
         DEFAULT_START_CAPITAL_GBP,
         LIVE_PAYOUT_FACTOR,
+        OFFICIAL_V3_CONTRACT_PAYOUT_FACTOR,
         PRE_1393_CLIP_MAX,
         PRE_1393_CLIP_MIN,
         PRE_1393_CORR_WEIGHT,
@@ -139,23 +143,33 @@ try:
         R1393_START_ERA,
         R1399_START_DATE,
         R1399_START_ERA,
+        REALISTIC_BMC_PROXY_HAIRCUT,
         SHARPE_OFFICIAL_CEILING,
-        STAKING_BASIS_CONSERVATIVE,
         STAKING_BASIS_PRE_1393,
+        STAKING_BASIS_REALISTIC_LIVE,
         STAKING_BASIS_SCORE_ONLY,
         STAKING_BASIS_TEXTBOOK,
+        STAKING_BASIS_V3_CONTRACT,
+        STRESS_LOW_PAYOUT_FACTOR,
+        UNREALISTIC_CAGR_WARNING_PCT,
         StakingBasis,
     )
 except ImportError:
     from .config import (
         CLASSIC_CONCURRENT_ROUNDS,
+        CLASSIC_DAILY_CONCURRENT_ROUNDS,
         CLASSIC_SETTLEMENT_ROUNDS,
+        CLASSIC_TRADING_DAYS_PER_WEEK,
+        CLASSIC_WEEKLY_EFFECTIVE_ROUNDS,
         CORR_SANITY_HIGH_THRESHOLD,
         CORR_SANITY_LOW_THRESHOLD,
         DEFAULT_HEADLINE_STAKING_BASIS,
         DEFAULT_PAYOUT_FACTOR,
+        DEFAULT_RISK_FREE_RATE_ANNUAL,
+        DEFAULT_ROUND_TRIP_FRICTION_PCT,
         DEFAULT_START_CAPITAL_GBP,
         LIVE_PAYOUT_FACTOR,
+        OFFICIAL_V3_CONTRACT_PAYOUT_FACTOR,
         PRE_1393_CLIP_MAX,
         PRE_1393_CLIP_MIN,
         PRE_1393_CORR_WEIGHT,
@@ -168,11 +182,15 @@ except ImportError:
         R1393_START_ERA,
         R1399_START_DATE,
         R1399_START_ERA,
+        REALISTIC_BMC_PROXY_HAIRCUT,
         SHARPE_OFFICIAL_CEILING,
-        STAKING_BASIS_CONSERVATIVE,
         STAKING_BASIS_PRE_1393,
+        STAKING_BASIS_REALISTIC_LIVE,
         STAKING_BASIS_SCORE_ONLY,
         STAKING_BASIS_TEXTBOOK,
+        STAKING_BASIS_V3_CONTRACT,
+        STRESS_LOW_PAYOUT_FACTOR,
+        UNREALISTIC_CAGR_WARNING_PCT,
         StakingBasis,
     )
 
@@ -218,9 +236,6 @@ def get_tf_backend() -> Optional[Any]:
         return _TF_BACKEND_CACHE["module"]
     _TF_BACKEND_CACHE["checked"] = True
     try:
-        import shutil
-        import subprocess
-
         has_nvidia_smi = shutil.which("nvidia-smi") is not None
         if not has_nvidia_smi:
             _TF_BACKEND_CACHE["module"] = None
@@ -231,7 +246,7 @@ def get_tf_backend() -> Optional[Any]:
             return None
 
         os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
-        import tensorflow as tf_mod
+        tf_mod = importlib.import_module("tensorflow")
 
         gpus = tf_mod.config.list_physical_devices("GPU")
         if not gpus:
@@ -353,91 +368,59 @@ def check_time_budget(
 
 def _read_cgroup_available_bytes() -> Optional[int]:
     """Read remaining container RAM from Linux cgroup v2 or v1 (used on Kaggle CPU/GPU VMs)."""
-    try:
-        max_path = Path("/sys/fs/cgroup/memory.max")
-        cur_path = Path("/sys/fs/cgroup/memory.current")
-        if max_path.is_file() and cur_path.is_file():
-            raw_max = max_path.read_text(encoding="utf-8").strip()
-            if raw_max.isdigit():
-                limit_b = int(raw_max)
-                used_b = int(cur_path.read_text(encoding="utf-8").strip())
-                if limit_b > 0 and limit_b < (1 << 60):
-                    return max(0, limit_b - used_b)
-    except OSError:
-        pass
-    try:
-        lim_path = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-        use_path = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
-        if lim_path.is_file() and use_path.is_file():
-            limit_b = int(lim_path.read_text(encoding="utf-8").strip())
-            used_b = int(use_path.read_text(encoding="utf-8").strip())
-            if limit_b > 0 and limit_b < (1 << 60):
-                return max(0, limit_b - used_b)
-    except (OSError, ValueError):
-        pass
+    cgroup_pairs = (
+        (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
+        (Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"), Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")),
+    )
+    for limit_path, usage_path in cgroup_pairs:
+        try:
+            if limit_path.is_file() and usage_path.is_file():
+                raw_limit = limit_path.read_text(encoding="utf-8").strip()
+                if raw_limit.isdigit():
+                    cgroup_limit_bytes = int(raw_limit)
+                    cgroup_used_bytes = int(usage_path.read_text(encoding="utf-8").strip())
+                    if 0 < cgroup_limit_bytes < (1 << 60):
+                        return max(0, cgroup_limit_bytes - cgroup_used_bytes)
+        except (OSError, ValueError):
+            continue
     return None
-
-
-class _WinMemoryStatusEx(ctypes.Structure):
-    """Top-level Win32 `MEMORYSTATUSEX` struct for querying available physical RAM without psutil."""
-
-    _fields_ = [
-        ("dwLength", ctypes.c_ulong),
-        ("dwMemoryLoad", ctypes.c_ulong),
-        ("ullTotalPhys", ctypes.c_ulonglong),
-        ("ullAvailPhys", ctypes.c_ulonglong),
-        ("ullTotalPageFile", ctypes.c_ulonglong),
-        ("ullAvailPageFile", ctypes.c_ulonglong),
-        ("ullTotalVirtual", ctypes.c_ulonglong),
-        ("ullAvailVirtual", ctypes.c_ulonglong),
-        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-    ]
 
 
 def _read_host_available_bytes() -> Optional[int]:
-    """Read host available RAM cross-platform via `psutil`, `/proc/meminfo`, or Windows `GlobalMemoryStatusEx`."""
+    """Read host available RAM cross-platform via `psutil.virtual_memory().available`."""
     try:
-        import psutil
-
         return int(psutil.virtual_memory().available)
     except Exception:
-        pass
-    try:
-        meminfo = Path("/proc/meminfo")
-        if meminfo.is_file():
-            for line in meminfo.read_text(encoding="utf-8").splitlines():
-                if line.startswith("MemAvailable:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        return int(parts[1]) * 1024
-    except (OSError, ValueError):
-        pass
-    if os.name == "nt":
-        try:
-            stat = _WinMemoryStatusEx()
-            stat.dwLength = ctypes.sizeof(_WinMemoryStatusEx)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                return int(stat.ullAvailPhys)
-        except Exception:
-            pass
-    return None
+        return None
 
 
 def get_available_memory_bytes() -> Optional[int]:
     """Return conservative available RAM in bytes (minimum of container cgroup headroom and host available RAM)."""
-    candidates = [v for v in (_read_cgroup_available_bytes(), _read_host_available_bytes()) if v is not None]
+    candidates = [value for value in (_read_cgroup_available_bytes(), _read_host_available_bytes()) if value is not None]
     return min(candidates) if candidates else None
 
 
 def _reclaim_cached_memory() -> None:
     """Clear per-process extraction/LightGBM caches (if loaded) and run garbage collection."""
-    bu_mod = sys.modules.get("baseline_utils")
-    if bu_mod is not None and hasattr(bu_mod, "clear_extraction_cache"):
-        bu_mod.clear_extraction_cache()
-    lgb_mod = sys.modules.get("lgbm_utils")
-    if lgb_mod is not None and hasattr(lgb_mod, "clear_lgb_dataset_cache"):
-        lgb_mod.clear_lgb_dataset_cache()
+    baseline_module = sys.modules.get("baseline_utils")
+    if baseline_module is not None and hasattr(baseline_module, "clear_extraction_cache"):
+        baseline_module.clear_extraction_cache()
+    lgbm_module = sys.modules.get("lgbm_utils")
+    if lgbm_module is not None and hasattr(lgbm_module, "clear_lgb_dataset_cache"):
+        lgbm_module.clear_lgb_dataset_cache()
     gc.collect()
+
+
+def _exceeds_memory_budget(
+    estimated_allocation_bytes: int,
+    available_memory_bytes: int,
+    minimum_free_bytes: int,
+    max_memory_fraction: float,
+) -> bool:
+    """Return True if allocating `estimated_allocation_bytes` breaches either the free-RAM floor or fraction cap."""
+    breaches_free_floor = (available_memory_bytes - estimated_allocation_bytes) < minimum_free_bytes
+    breaches_fraction_limit = estimated_allocation_bytes > int(available_memory_bytes * max_memory_fraction)
+    return bool(breaches_free_floor or breaches_fraction_limit)
 
 
 def check_memory_budget(
@@ -448,49 +431,37 @@ def check_memory_budget(
     max_fraction: Optional[float] = None,
     min_check_mb: float = 64.0,
 ) -> bool:
-    """Fail-safe RAM preflight check: raises `MemoryError` if a candidate allocation would breach the safety floor.
-
-    When `_MEMORY_GUARD_CONFIG['enabled']` is `False`, this is a zero-overhead no-op returning `True`.
-    Small allocations below `min_check_mb` (default 64 MB) are skipped so tiny slices/unit tests never false-trigger
-    on machines with low ambient free RAM. Inside `BayesSearchCV` / `GridSearchCV` (`error_score=-1.0`),
-    raising `MemoryError` fails only the offending candidate instead of triggering an OS OOM kill (`DeadKernelError`).
-    """
+    """Fail-safe RAM preflight check: raises `MemoryError` if a candidate allocation would breach the safety floor."""
     if not bool(_MEMORY_GUARD_CONFIG.get("enabled", True)):
         return True
-    est_b = max(0, int(estimated_bytes))
-    min_check_b = int(max(0.0, float(min_check_mb)) * (1024 ** 2))
-    if est_b == 0 or est_b < min_check_b:
+    estimated_allocation_bytes = max(0, int(estimated_bytes))
+    minimum_check_bytes = int(max(0.0, float(min_check_mb)) * (1024 ** 2))
+    if estimated_allocation_bytes == 0 or estimated_allocation_bytes < minimum_check_bytes:
         return True
 
-    floor_gb = float(_MEMORY_GUARD_CONFIG["min_free_gb"] if min_free_gb is None else min_free_gb)
-    frac_lim = float(_MEMORY_GUARD_CONFIG["max_fraction"] if max_fraction is None else max_fraction)
-    floor_b = int(max(0.0, floor_gb) * (1024 ** 3))
-
-    avail_b = get_available_memory_bytes()
-    if avail_b is None:
+    minimum_free_gb = float(_MEMORY_GUARD_CONFIG["min_free_gb"] if min_free_gb is None else min_free_gb)
+    max_memory_fraction = float(_MEMORY_GUARD_CONFIG["max_fraction"] if max_fraction is None else max_fraction)
+    minimum_free_bytes = int(max(0.0, minimum_free_gb) * (1024 ** 3))
+    available_memory_bytes = get_available_memory_bytes()
+    if available_memory_bytes is None:
         return True
 
-    over_floor = (avail_b - est_b) < floor_b
-    over_frac = est_b > int(avail_b * frac_lim)
-    if over_floor or over_frac:
-        # Try reclaiming caches + GC once before failing the candidate
+    if _exceeds_memory_budget(estimated_allocation_bytes, available_memory_bytes, minimum_free_bytes, max_memory_fraction):
         _reclaim_cached_memory()
-        avail_b = get_available_memory_bytes()
-        if avail_b is None:
+        available_memory_bytes = get_available_memory_bytes()
+        if available_memory_bytes is None:
             return True
-        over_floor = (avail_b - est_b) < floor_b
-        over_frac = est_b > int(avail_b * frac_lim)
-        if over_floor or over_frac:
-            est_gb = est_b / (1024 ** 3)
-            avail_gb = avail_b / (1024 ** 3)
-            ctx_label = f" [{context}]" if context else ""
-            msg = (
-                f"[MEMORY FAIL-SAFE]{ctx_label} Aborting candidate: estimated allocation "
-                f"{est_gb:.2f} GB exceeds safe budget (available={avail_gb:.2f} GB, "
-                f"min_free_gb={floor_gb:.2f} GB, max_fraction={frac_lim:.0%})."
+        if _exceeds_memory_budget(estimated_allocation_bytes, available_memory_bytes, minimum_free_bytes, max_memory_fraction):
+            estimated_allocation_gb = estimated_allocation_bytes / (1024 ** 3)
+            available_memory_gb = available_memory_bytes / (1024 ** 3)
+            context_label = f" [{context}]" if context else ""
+            message = (
+                f"[MEMORY FAIL-SAFE]{context_label} Aborting candidate: estimated allocation "
+                f"{estimated_allocation_gb:.2f} GB exceeds safe budget (available={available_memory_gb:.2f} GB, "
+                f"min_free_gb={minimum_free_gb:.2f} GB, max_fraction={max_memory_fraction:.0%})."
             )
-            print(msg)
-            raise MemoryError(msg)
+            print(message)
+            raise MemoryError(message)
     return True
 
 
@@ -1126,7 +1097,6 @@ def compute_feature_target_correlations(
     if method == "pandas_mean":
         if era_series is not None and len(era_series) == len(clean_df):
             if n_features >= 128 and (os.cpu_count() or 1) > 1:
-                from concurrent.futures import ThreadPoolExecutor
 
                 n_workers = min(4, os.cpu_count() or 1)
                 col_chunks = [feature_cols[i::n_workers] for i in range(n_workers) if feature_cols[i::n_workers]]
@@ -1157,7 +1127,6 @@ def compute_feature_target_correlations(
             if era_groups:
                 n_workers = min(4, os.cpu_count() or 1, len(era_groups))
                 if n_workers > 1:
-                    from concurrent.futures import ThreadPoolExecutor
 
                     with ThreadPoolExecutor(max_workers=n_workers) as pool:
                         per_era_num_corrs = list(pool.map(_compute_era_group_numerai_corr, era_groups))
@@ -1541,8 +1510,6 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
         scope: str,
         extra_cols: Dict[str, Any],
     ) -> None:
-        from data_utils import compute_per_ticker_timeseries_features
-
         if (
             self.ticker_features in (None, False, "None", "none", "null", "")
             or era_vals is None
@@ -1594,7 +1561,8 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
                 used_tail = False
 
         eff_ticker_qscope = "global" if scope == "global" else "era"
-        temp_ticker_out, added_ticker_cols = compute_per_ticker_timeseries_features(
+        data_utils_mod = importlib.import_module("data_utils")
+        temp_ticker_out, added_ticker_cols = data_utils_mod.compute_per_ticker_timeseries_features(
             ticker_work_in,
             top_ticker_cols,
             ticker_col=self.ticker_col,
@@ -1991,6 +1959,64 @@ def _print_evaluation_report(
     print(sanity_msg)
 
 
+def _compute_target_scaled_error_metrics(
+    targets: np.ndarray,
+    preds: np.ndarray,
+) -> Dict[str, Any]:
+    """Compute target-scale-aligned MAE/RMSE/Bias and detect prediction-vs-target scale mismatches (e.g. era_gauss)."""
+    mask = np.isfinite(targets) & np.isfinite(preds)
+    if not np.any(mask):
+        return {
+            "raw_rmse": 0.0,
+            "scaled_mae": 0.0,
+            "scaled_rmse": 0.0,
+            "scaled_bias": 0.0,
+            "prediction_scale_mismatch": False,
+        }
+    t_v = targets[mask]
+    p_v = preds[mask]
+    raw_rmse = float(np.sqrt(np.mean((t_v - p_v) ** 2)))
+    t_min, t_max = float(np.min(t_v)), float(np.max(t_v))
+    p_min, p_max = float(np.min(p_v)), float(np.max(p_v))
+    t_span = max(t_max - t_min, 1e-6)
+    mismatch = bool((p_min < t_min - 0.15 * t_span) or (p_max > t_max + 0.15 * t_span))
+    if not mismatch:
+        scaled_p = p_v
+    else:
+        p_std = float(np.std(p_v))
+        t_mean = float(np.mean(t_v))
+        t_std = float(np.std(t_v))
+        if p_std > 1e-12 and t_std > 1e-12:
+            scaled_p = t_mean + ((p_v - float(np.mean(p_v))) / p_std) * t_std
+            scaled_p = np.clip(scaled_p, t_min, t_max)
+        else:
+            scaled_p = np.full_like(t_v, t_mean)
+    return {
+        "raw_rmse": float(np.round(raw_rmse, 4)),
+        "scaled_mae": float(np.round(float(np.mean(np.abs(t_v - scaled_p))), 4)),
+        "scaled_rmse": float(np.round(float(np.sqrt(np.mean((t_v - scaled_p) ** 2))), 4)),
+        "scaled_bias": float(np.round(float(np.mean(t_v - scaled_p)), 4)),
+        "prediction_scale_mismatch": mismatch,
+    }
+
+
+def _compute_era_sortino_ratio(
+    era_corrs: pd.Series,
+    target_floor: float = 0.0,
+) -> float:
+    """Compute downside-only Sortino ratio on per-era CORR series (penalizing only eras below `target_floor`)."""
+    vals = pd.Series(era_corrs, dtype=np.float64).dropna().to_numpy(dtype=np.float64)
+    if len(vals) < 2:
+        return 0.0
+    excess = vals - float(target_floor)
+    downside = np.minimum(0.0, excess)
+    downside_dev = float(np.sqrt(np.mean(downside ** 2)))
+    if downside_dev <= 1e-12:
+        mean_ex = float(np.mean(excess))
+        return 0.0 if abs(mean_ex) <= 1e-12 else float(np.sign(mean_ex) * 10.0)
+    return float(np.mean(excess) / downside_dev)
+
+
 def evaluate_numerai_predictions(
     y_true: Any,
     y_pred: Any,
@@ -2002,27 +2028,37 @@ def evaluate_numerai_predictions(
     label: Optional[str] = None,
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """Evaluate predictions using official `numerai_corr`, Numerai Forum #1454 diagnostics (Era Consistency > 0.002, FNC, per-era Feature Exposure), AFML risk stats (PSR, Lo-Sharpe, MinTRL, TuW, HHI), and the `[0.005, 0.04]` CORR sanity tripwire."""
+    """Evaluate predictions using official `numerai_corr`, Numerai Forum #1454 diagnostics (Era Consistency > 0.002, FNC, per-era Feature Exposure), AFML risk stats (PSR, Lo-Sharpe, MinTRL, TuW, HHI), Sortino, annualized Lo t-stat, target-scaled error checks, and the `[0.005, 0.04]` CORR sanity tripwire."""
     targets = np.asarray(y_true, dtype=np.float64).ravel()
     preds = np.asarray(y_pred, dtype=np.float64).ravel()
 
     spearman_era_corrs = compute_per_era_spearman_corr(targets, preds, eras=eras)
     numerai_era_corrs = compute_per_era_numerai_corr(targets, preds, eras=eras)
+    n_eras = int(len(numerai_era_corrs))
     payout_raw = (spearman_era_corrs / 0.2).clip(-1.0, 1.0)
     spearman_mean = float(np.round(spearman_era_corrs.mean(), 4)) if len(spearman_era_corrs) else 0.0
-    numerai_corr_mean = float(np.round(numerai_era_corrs.mean(), 4)) if len(numerai_era_corrs) else 0.0
+    numerai_corr_mean = float(np.round(numerai_era_corrs.mean(), 4)) if n_eras else 0.0
     payout_mean = float(np.round(payout_raw.mean(), 4)) if len(payout_raw) else 0.0
     spearman_sharpe = float(np.round(sharpe_ratio(spearman_era_corrs), 4))
     numerai_sharpe = float(np.round(sharpe_ratio(numerai_era_corrs), 4))
-    validation_psr = float(np.round(compute_probabilistic_sharpe_ratio(numerai_era_corrs, benchmark_sr=0.0), 4))
-    lo_sharpe = float(np.round(compute_lo_adjusted_sharpe(numerai_era_corrs)["sr_lo"], 4))
+    era_sortino = float(np.round(_compute_era_sortino_ratio(numerai_era_corrs, target_floor=0.0), 4))
+    validation_psr = float(np.round(compute_probabilistic_sharpe_ratio(numerai_era_corrs, benchmark_sr=0.0, adjust_autocorr=False), 4))
+    validation_psr_lo = float(np.round(compute_probabilistic_sharpe_ratio(numerai_era_corrs, benchmark_sr=0.0, adjust_autocorr=True), 4))
+    lo_info = compute_lo_adjusted_sharpe(numerai_era_corrs)
+    lo_sharpe = float(np.round(lo_info["sr_lo"], 4))
+    ann_scale = float(np.sqrt(52.0))
+    annualized_sharpe = float(np.round(numerai_sharpe * ann_scale, 4))
+    annualized_lo_sharpe = float(np.round(lo_sharpe * ann_scale, 4))
+    lo_t_stat = float(np.round(lo_sharpe * np.sqrt(float(max(1, n_eras))), 4)) if n_eras > 1 else 0.0
+    lo_p_value = float(np.round(float(2.0 * stats.norm.sf(abs(lo_t_stat))), 4)) if n_eras > 1 else 1.0
     min_trl = compute_min_track_record_length(numerai_era_corrs, benchmark_sr=0.0, confidence=0.95)
     min_trl_out = float(np.round(min_trl, 1)) if np.isfinite(min_trl) else float(np.inf)
     hhi_info = compute_hhi_concentration(numerai_era_corrs)
     tuw_info = compute_drawdown_and_tuw(numerai_era_corrs, is_returns=True)
     mae_val = float(np.round(mean_absolute_error(targets, preds), 4)) if len(targets) else 0.0
     forecast_bias = float(np.round(np.mean(targets - preds), 4)) if len(targets) else 0.0
-    raw_lag1_acf = _safe_autocorr(numerai_era_corrs.to_numpy(dtype=np.float64), lag=1) if len(numerai_era_corrs) >= 3 else 0.0
+    scale_errs = _compute_target_scaled_error_metrics(targets, preds)
+    raw_lag1_acf = _safe_autocorr(numerai_era_corrs.to_numpy(dtype=np.float64), lag=1) if n_eras >= 3 else 0.0
     era_corr_lag1_acf = float(np.round(raw_lag1_acf, 4)) if np.isfinite(raw_lag1_acf) else 0.0
 
     ts_diag = _compute_era_corr_ts_diagnostics(numerai_era_corrs)
@@ -2062,6 +2098,7 @@ def evaluate_numerai_predictions(
     result = {
         "numerai_corr": numerai_corr_mean,
         "numerai_corr_pct": numerai_corr_pct,
+        "n_validation_eras": n_eras,
         "positive_era_pct": positive_era_pct,
         "era_consistency_pct": era_consistency_pct,
         "directional_accuracy_pct": directional_accuracy_pct,
@@ -2069,15 +2106,22 @@ def evaluate_numerai_predictions(
         "payout": payout_mean,
         "legacy_spearman_payout": payout_mean,
         "numerai_sharpe": numerai_sharpe,
+        "era_sortino": era_sortino,
         "lo_sharpe": lo_sharpe,
+        "annualized_sharpe": annualized_sharpe,
+        "annualized_lo_sharpe": annualized_lo_sharpe,
+        "lo_t_stat": lo_t_stat,
+        "lo_p_value": lo_p_value,
         "spearman_sharpe": spearman_sharpe,
         "validation_psr": validation_psr,
+        "validation_psr_lo": validation_psr_lo,
         "min_trl": min_trl_out,
         "tuw_max_eras": int(tuw_info["tuw_max_eras"]),
         "hhi_pos": float(hhi_info["hhi_pos"]),
         "hhi_neg": float(hhi_info["hhi_neg"]),
         "mae": mae_val,
         "forecast_bias": forecast_bias,
+        **scale_errs,
         "directional_hit_rate": directional_hit_rate,
         "era_corr_lag1_acf": era_corr_lag1_acf,
         **ts_diag,
@@ -2290,7 +2334,6 @@ def _run_walk_forward_step(
 @contextmanager
 def timed_stage(label: str, track_peak: bool = False):
     """Log wall-clock duration, free RAM, and optional peak allocation/RSS for a pipeline stage."""
-    import tracemalloc
 
     started_tm = bool(track_peak) and not tracemalloc.is_tracing()
     if started_tm:
@@ -2328,7 +2371,6 @@ def _prefetch_producer(
 
 def iter_prefetched_chunks(loader_fn: Callable[[Any], Any], items: Sequence[Any], maxsize: int = 1):
     """Yield `loader_fn(item)` results using a bounded stdlib Queue for backpressure."""
-    import queue
 
     q: queue.Queue = queue.Queue(maxsize=max(1, int(maxsize)))
     sentinel = object()
@@ -2360,25 +2402,10 @@ def max_extractor_lookback(model_obj: Any) -> int:
 
 
 def _get_available_ram_gb() -> Optional[float]:
-    """Return currently available container/system RAM in GiB (cgroup-aware via `get_available_memory_bytes`)."""
-    avail_bytes = get_available_memory_bytes()
-    if avail_bytes is not None and avail_bytes > 0:
-        return float(avail_bytes) / float(1024 ** 3)
-    try:
-        import psutil  # type: ignore
-
-        return float(psutil.virtual_memory().available) / float(1024 ** 3)
-    except (ImportError, AttributeError):
-        pass
-    try:
-        meminfo = Path("/proc/meminfo")
-        if meminfo.exists():
-            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("MemAvailable:"):
-                    kb = float(line.split()[1])
-                    return kb / float(1024 ** 2)
-    except (OSError, ValueError):
-        pass
+    """Return currently available container/system RAM in GiB via `get_available_memory_bytes`."""
+    available_bytes = get_available_memory_bytes()
+    if available_bytes is not None and available_bytes > 0:
+        return float(available_bytes) / float(1024 ** 3)
     return None
 
 
@@ -2438,8 +2465,6 @@ def walk_forward_predict(
     optional `settlement_buffer_eras`, era-density equalization, double-stride prevention, causal
     feature-only gap context for rolling/sequence predictors, optional chunked `val_loader`, and
     parallel step execution via `n_jobs`."""
-    from collections import deque
-    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
     train_era_arr = np.asarray(train_eras, dtype=np.int32).ravel()
     val_era_arr = np.asarray(validation_eras, dtype=np.int32).ravel()
@@ -2920,8 +2945,8 @@ def build_experiment_setup(
 
     configure_error_binning(mode=error_bin_mode, pct_bins=error_pct_bins, zero_tols=error_zero_tols, abs_bins=error_abs_bins)
     try:
-        from baseline_utils import configure_extraction_cache
-        configure_extraction_cache(enabled=extraction_cache_enabled, max_entries=extraction_cache_max_entries)
+        baseline_mod = importlib.import_module("baseline_utils")
+        baseline_mod.configure_extraction_cache(enabled=extraction_cache_enabled, max_entries=extraction_cache_max_entries)
     except ImportError:
         pass
     configure_memory_guard(enabled=bool(memory_guard_enabled), min_free_gb=float(memory_guard_min_free_gb))
@@ -3621,6 +3646,10 @@ def compute_r1399_churn_retention(
 
     Formula: `min(1.0, 2.0 / (1.0 + exp(10.0 * (mean_neutral_churn - 0.1))))`.
     Applied only to positive payouts after multipliers and clipping, starting at round 1399.
+    Missing / no-history entries (`NaN`) receive retention `1.0` (no penalty) without fabricating zero churn.
+    Note: Numerai's live daily scoring applies retention to cumulative payouts before daily differencing;
+    telescoping daily changes over a resolved round is algebraically equivalent to multiplying the final
+    positive round payout by this retention factor once at resolution.
     """
     if isinstance(mean_neutral_churn, pd.Series):
         vals = pd.to_numeric(mean_neutral_churn, errors="coerce").to_numpy(dtype=np.float64)
@@ -3679,7 +3708,7 @@ class LiveStakingScenarioMeta(_FrozenRecordMapping):
     payout_factor: float
     conservative_payout_factor: float
     bmc_haircut: float
-    concurrent_rounds: int
+    concurrent_rounds: float
     settlement_rounds: int
     mmc_is_proxy: bool
 
@@ -3728,6 +3757,7 @@ def _resolve_payout_regime_masks(
 def _describe_payout_basis(
     *,
     use_diagnostics: bool,
+    use_fnc_proxy: bool,
     has_mmc: bool,
     is_proxy: bool,
     n_eras: int,
@@ -3737,33 +3767,43 @@ def _describe_payout_basis(
     c_min_arr: np.ndarray,
     c_max_arr: np.ndarray,
 ) -> Tuple[str, str, str]:
-    """Build honest basis_short, score_basis, and payout_rule_summary strings."""
+    """Build honest basis_short, score_basis, and payout_rule_summary strings (never conflating proxies with official NCORR/NMMC)."""
     if use_diagnostics:
         if has_mmc and not is_proxy:
             basis_short, score_basis = "True MMC / NMMC", "True MMC / NMMC (Diagnostics NCORR + NMMC)"
         elif has_mmc and is_proxy:
-            basis_short, score_basis = "BMC proxy", "BMC proxy (benchmark, NOT true MMC)"
+            basis_short, score_basis = "BMC proxy", "BMC proxy (Diagnostics NCORR + benchmark BMC proxy, NOT true NMMC)"
         else:
             basis_short, score_basis = "CORR only", "CORR only (Diagnostics NCORR only — missing True NMMC)"
     else:
+        is_any_r1393 = bool(np.any(is_r1393_mask))
+        corr_desc = (
+            "FNC proxy for NCORR"
+            if use_fnc_proxy
+            else ("raw CORR proxy, NOT official NCORR" if is_any_r1393 else "CORR")
+        )
         if has_mmc and is_proxy:
-            basis_short, score_basis = "BMC proxy", "BMC proxy (benchmark, NOT true MMC)"
+            basis_short, score_basis = "BMC proxy", f"BMC proxy ({corr_desc}; benchmark BMC proxy, NOT true MMC)"
         elif has_mmc:
-            basis_short, score_basis = "True MMC / NMMC", "True MMC / NMMC (CORR + MMC)"
+            basis_short, score_basis = "True MMC / NMMC", f"True MMC / NMMC ({corr_desc} + MMC)"
+        elif use_fnc_proxy:
+            basis_short, score_basis = "CORR only", "CORR only (FNC proxy for NCORR; no True MMC / NMMC)"
+        elif is_any_r1393:
+            basis_short, score_basis = "CORR only", "CORR only (raw CORR proxy, NOT official NCORR; no True MMC / NMMC)"
         else:
             basis_short, score_basis = "CORR only", "CORR only (no True MMC / NMMC)"
 
     contrib_tag = "BMC_proxy" if is_proxy else ("NMMC" if use_diagnostics else "MMC")
+    corr_lbl = "NCORR" if use_diagnostics else ("FNC_proxy" if use_fnc_proxy else "CORR_proxy")
     n_r1393 = int(is_r1393_mask.sum())
     n_pre = n_eras - n_r1393
     if n_r1393 == 0:
         summary = (
-            f"Pre-1393: {corr_w_arr[0]:g}xCORR + {mmc_w_arr[0]:g}x{contrib_tag}, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
+            f"Pre-1393: {corr_w_arr[0]:g}x{corr_lbl} + {mmc_w_arr[0]:g}x{contrib_tag}, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
             if has_mmc
-            else f"Pre-1393 (CORR only): {corr_w_arr[0]:g}xCORR, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
+            else f"Pre-1393 (CORR only): {corr_w_arr[0]:g}x{corr_lbl}, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
         )
     elif n_pre == 0:
-        corr_lbl = "NCORR" if use_diagnostics else "CORR"
         summary = (
             f"R1393+: {corr_w_arr[0]:g}x{corr_lbl} + {mmc_w_arr[0]:g}x{contrib_tag}, clip [{c_min_arr[0]*100:.0f}%, +{c_max_arr[0]*100:.0f}%]"
             if has_mmc
@@ -3780,6 +3820,8 @@ def _compute_clipped_era_returns(
     per_era_mmc: Optional[pd.Series] = None,
     per_era_ncorr: Optional[pd.Series] = None,
     per_era_nmmc: Optional[pd.Series] = None,
+    per_era_fnc: Optional[pd.Series] = None,
+    use_fnc_as_ncorr: bool = False,
     mmc_is_proxy: bool = False,
     corr_weight: Optional[float] = None,
     mmc_weight: Optional[float] = None,
@@ -3792,10 +3834,22 @@ def _compute_clipped_era_returns(
     stride: int = 1,
     corr_multiplier: Optional[float] = None,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
-) -> Tuple[pd.Series, Dict[str, Any]]:
-    """Compute chronologically sorted per-round Numerai Classic payout returns using era- and date-accurate rules."""
-    use_diagnostics = per_era_ncorr is not None and len(per_era_ncorr) > 0
-    primary_corr = per_era_ncorr if use_diagnostics else per_era_corr
+    round_configs: Optional[Mapping[Any, Mapping[str, Any]]] = None,
+) -> Tuple[pd.Series, ClippedEraReturnsMetadata]:
+    """Compute chronologically sorted per-round Numerai Classic payout returns using era-, date-, and round-config-accurate rules."""
+    use_diagnostics = per_era_ncorr is not None and len(pd.Series(per_era_ncorr).dropna()) > 0
+    use_fnc_proxy = (
+        (not use_diagnostics)
+        and bool(use_fnc_as_ncorr)
+        and per_era_fnc is not None
+        and len(pd.Series(per_era_fnc).dropna()) > 0
+    )
+    if use_diagnostics:
+        primary_corr = per_era_ncorr
+    elif use_fnc_proxy:
+        primary_corr = per_era_fnc
+    else:
+        primary_corr = per_era_corr
     primary_mmc = per_era_nmmc if use_diagnostics else per_era_mmc
     is_proxy = bool(mmc_is_proxy) or (isinstance(primary_mmc, pd.Series) and str(primary_mmc.name or "").strip().lower() == "bmc_proxy")
 
@@ -3826,6 +3880,29 @@ def _compute_clipped_era_returns(
     c_min_arr = np.full(n_eras, float(clip_min), dtype=np.float64) if clip_min is not None else np.full(n_eras, -1.0, dtype=np.float64)
     c_max_arr = np.full(n_eras, float(clip_max), dtype=np.float64) if clip_max is not None else np.where(is_r1393_mask, 2.0, 1.0)
 
+    if isinstance(payout_factor, pd.Series):
+        pf_arr = pd.Series(payout_factor, dtype=np.float64).dropna().sort_index().reindex(idx).ffill().bfill().fillna(1.0).to_numpy(dtype=np.float64)
+    else:
+        pf_arr = np.full(n_eras, float(payout_factor), dtype=np.float64)
+
+    # Apply per-round official roundScoreConfigs overrides when supplied
+    if round_configs:
+        for i, era_key in enumerate(idx):
+            rc = round_configs.get(era_key)
+            if rc is None and str(era_key) in round_configs:
+                rc = round_configs.get(str(era_key))
+            if isinstance(rc, Mapping):
+                if rc.get("corr_weight") is not None:
+                    corr_w_arr[i] = float(rc["corr_weight"])
+                if rc.get("mmc_weight") is not None:
+                    mmc_w_arr[i] = float(rc["mmc_weight"])
+                if rc.get("clip_min") is not None:
+                    c_min_arr[i] = float(rc["clip_min"])
+                if rc.get("clip_max") is not None:
+                    c_max_arr[i] = float(rc["clip_max"])
+                if rc.get("payout_factor") is not None:
+                    pf_arr[i] = float(rc["payout_factor"])
+
     has_mmc = primary_mmc is not None and len(pd.Series(primary_mmc).dropna()) > 0
     corr_arr = corr_series.to_numpy(dtype=np.float64)
     if has_mmc:
@@ -3838,21 +3915,24 @@ def _compute_clipped_era_returns(
         raw_score = corr_w_arr * corr_arr
         mmc_status = "missing"
 
-    if isinstance(payout_factor, pd.Series):
-        pf_arr = pd.Series(payout_factor, dtype=np.float64).dropna().sort_index().reindex(idx).ffill().bfill().fillna(1.0).to_numpy(dtype=np.float64)
-    else:
-        pf_arr = np.full(n_eras, float(payout_factor), dtype=np.float64)
     clipped_arr = np.clip(raw_score * pf_arr, c_min_arr, c_max_arr)
 
     churn_input = neutral_churn if neutral_churn is not None else churn_penalty
     if churn_input is not None and np.any(is_r1399_mask):
         if isinstance(churn_input, pd.Series):
-            ch_vals = pd.Series(churn_input, dtype=np.float64).dropna().sort_index().reindex(idx).to_numpy(dtype=np.float64)
+            # Preserve NaN for no-history / missing comparisons so retention defaults to 1.0 without fabricating zero churn
+            ch_aligned = pd.Series(churn_input, dtype=np.float64).sort_index().reindex(idx)
+            ch_vals = ch_aligned.to_numpy(dtype=np.float64)
+            n_no_hist = int(np.sum(~np.isfinite(ch_vals) & is_r1399_mask))
+            n_valid_ch = int(np.sum(np.isfinite(ch_vals) & is_r1399_mask))
             retention = compute_r1399_churn_retention(ch_vals)
+            churn_status = (
+                f"applied on {n_valid_ch} R1399+ era(s) ({n_no_hist} no-history/missing at 1.0 retention)"
+            )
         else:
             retention = np.full(n_eras, float(compute_r1399_churn_retention(float(churn_input))), dtype=np.float64)
+            churn_status = f"applied on {int(is_r1399_mask.sum())} R1399+ era(s) (constant churn={float(churn_input):.3f})"
         clipped_arr = np.where(is_r1399_mask & (clipped_arr > 0.0), clipped_arr * retention, clipped_arr)
-        churn_status = f"applied on {int(is_r1399_mask.sum())} R1399+ era(s) (positive payouts only)"
     elif churn_input is not None:
         churn_status = "not applicable (all eras < 1399)"
     else:
@@ -3860,6 +3940,7 @@ def _compute_clipped_era_returns(
 
     basis_short, score_basis, payout_rule_summary = _describe_payout_basis(
         use_diagnostics=use_diagnostics,
+        use_fnc_proxy=use_fnc_proxy,
         has_mmc=has_mmc,
         is_proxy=is_proxy,
         n_eras=n_eras,
@@ -3885,32 +3966,43 @@ def _compute_clipped_era_returns(
     return pd.Series(clipped_arr, index=idx, dtype=np.float64), meta
 
 
-def _simulate_single_wallet_path(
+def _simulate_single_wallet_path_detailed(
     ret_arr: np.ndarray,
     start_capital: float,
     staking_mode: str = "compound",
     *,
-    concurrent_rounds: int = CLASSIC_CONCURRENT_ROUNDS,
+    concurrent_rounds: float = CLASSIC_CONCURRENT_ROUNDS,
     settlement_rounds: int = CLASSIC_SETTLEMENT_ROUNDS,
     stake_fraction: float = 1.0,
-) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool]:
-    """Simulate ONE continuous wallet with overlapping rounds (no resets, no margin, equity >= 0).
+) -> Dict[str, Any]:
+    """Simulate ONE continuous wallet with overlapping rounds and return full open/settled/unwind accounting.
 
-    Per-round stake = `(TVL / R) * stake_fraction` (`R = 64` for Classic, `stake_fraction` in `[0, 1]`).
-    Each opened round stays locked for `settlement_rounds` weeks until it settles; locked capital cannot
-    be reused. Unstaked capital stays in cash buffer (`1 - stake_fraction`). Once equity hits zero,
-    the wallet stays at zero permanently.
-
-    Returns `(equity_curve, round_pnls, money_drawdown_pct, max_drawdown_val, worst_round, wiped_out)`.
+    Per-round stake = `(TVL / R) * stake_fraction`, where `R = 64` for daily Classic V3 rounds or
+    `R_eff = 12.8` (`64 / 5`) for velocity-matched weekly validation eras (`R = 12` for legacy weekly slots).
+    Each opened position stays locked for `settlement_rounds` periods (~12 weeks = 60 trading days) until
+    settlement; locked capital cannot be reused. Exposes `open_era_equity` (equity at week `t` before opening)
+    and `per_era_wallet_return_pct = (round_pnls / open_era_equity) * 100` so per-era returns have zero
+    12-era flatline bias and zero terminal 12-round unwind cliff.
     """
     init_cap = max(0.0, float(start_capital))
     n = len(ret_arr)
+    settle_lag = max(1, int(settlement_rounds))
     if n == 0 or init_cap <= 0.0:
         empty = np.zeros(n, dtype=np.float64)
-        return empty, empty, 0.0, 0.0, 0.0, bool(init_cap <= 0.0)
+        return {
+            "equity_path": empty,
+            "open_era_equity": empty.copy(),
+            "round_pnls": empty.copy(),
+            "settled_round_pnls": np.zeros(n + settle_lag, dtype=np.float64),
+            "per_era_wallet_return_pct": empty.copy(),
+            "terminal_unwind_equities": np.empty(0, dtype=np.float64),
+            "money_drawdown_pct": 0.0,
+            "max_drawdown_val": 0.0,
+            "worst_round": 0.0,
+            "wiped_out": bool(init_cap <= 0.0),
+        }
 
-    R = max(1, int(concurrent_rounds))
-    settle_lag = max(1, int(settlement_rounds))
+    r_div = max(1.0, float(concurrent_rounds))
     eff_frac = float(np.clip(stake_fraction, 0.0, 1.0))
     clean_mode = str(staking_mode or "compound").strip().lower()
     if clean_mode not in ("compound", "constant"):
@@ -3920,7 +4012,9 @@ def _simulate_single_wallet_path(
     # Each entry: (settle_step, open_step, stake_amount, round_return)
     open_positions: List[Tuple[int, int, float, float]] = []
     equity_path = np.zeros(n, dtype=np.float64)
+    open_era_equity = np.zeros(n, dtype=np.float64)
     round_pnls = np.zeros(n, dtype=np.float64)
+    settled_round_pnls = np.zeros(n + settle_lag, dtype=np.float64)
     wiped_out = False
 
     for t in range(n):
@@ -3931,7 +4025,9 @@ def _simulate_single_wallet_path(
                 if s_step <= t:
                     payout = max(0.0, pos_stake * (1.0 + pos_ret))
                     free_cash += payout
-                    round_pnls[o_step] = payout - pos_stake
+                    pnl_val = payout - pos_stake
+                    round_pnls[o_step] = pnl_val
+                    settled_round_pnls[min(t, n + settle_lag - 1)] += pnl_val
                 else:
                     still_open.append((s_step, o_step, pos_stake, pos_ret))
             open_positions = still_open
@@ -3943,10 +4039,11 @@ def _simulate_single_wallet_path(
             free_cash = 0.0
             open_positions.clear()
             curr_eq = 0.0
+        open_era_equity[t] = curr_eq
 
         # 2. Open new position for week t using only unlocked free_cash
         if not wiped_out:
-            base_stake = (init_cap / float(R)) if clean_mode == "constant" else (curr_eq / float(R))
+            base_stake = (init_cap / r_div) if clean_mode == "constant" else (curr_eq / r_div)
             target_stake = base_stake * eff_frac
             actual_stake = min(max(0.0, target_stake), max(0.0, free_cash))
             if actual_stake > 1e-15:
@@ -3957,16 +4054,18 @@ def _simulate_single_wallet_path(
         equity_path[t] = 0.0 if wiped_out else max(0.0, free_cash + locked_after)
 
     # 3. Settle remaining open positions step-by-step chronologically so intermediate unwind drawdowns
-    #    are faithfully tracked (no artificial lump-sum masking at the end of the validation period)
+    #    are faithfully tracked and exposed in `terminal_unwind_equities` & `settled_round_pnls`
     unwind_equities: List[float] = []
     if not wiped_out and open_positions:
         open_positions.sort(key=itemgetter(0))
         remaining_locked = sum(pos[2] for pos in open_positions)
-        for _, o_step, pos_stake, pos_ret in open_positions:
+        for s_step, o_step, pos_stake, pos_ret in open_positions:
             payout = max(0.0, pos_stake * (1.0 + pos_ret))
             free_cash += payout
             remaining_locked -= pos_stake
-            round_pnls[o_step] = payout - pos_stake
+            pnl_val = payout - pos_stake
+            round_pnls[o_step] = pnl_val
+            settled_round_pnls[min(int(s_step), n + settle_lag - 1)] += pnl_val
             step_eq = max(0.0, free_cash + max(0.0, remaining_locked))
             if step_eq <= 1e-12:
                 wiped_out = True
@@ -3989,9 +4088,10 @@ def _simulate_single_wallet_path(
     wiped_out = bool(wiped_out or bool(ruin_mask[-1]))
 
     # Track true money drawdown including intermediate terminal unwind steps (always in [-100, 0])
+    unwind_arr = np.asarray(unwind_equities, dtype=np.float64)
     full_eval_path = (
-        np.concatenate([equity_path[:-1], np.asarray(unwind_equities, dtype=np.float64)])
-        if unwind_equities and not bool(ruin_mask[-1])
+        np.concatenate([equity_path[:-1], unwind_arr])
+        if len(unwind_arr) > 0 and not bool(ruin_mask[-1])
         else equity_path
     )
     full_eval_path = np.maximum(0.0, full_eval_path)
@@ -4002,10 +4102,56 @@ def _simulate_single_wallet_path(
     dd_pct = np.where(running_peak > 0.0, (dd_val / running_peak) * 100.0, 0.0)
     dd_pct = np.clip(dd_pct, -100.0, 0.0)
 
-    money_dd_pct = float(dd_pct.min())
-    max_dd_val = float(dd_val.min())
-    worst_round = float(round_pnls.min())
-    return equity_path, round_pnls, money_dd_pct, max_dd_val, worst_round, wiped_out
+    per_era_wallet_return_pct = np.where(
+        open_era_equity > 1e-12,
+        (round_pnls / np.maximum(open_era_equity, 1e-12)) * 100.0,
+        0.0,
+    )
+    return {
+        "equity_path": equity_path,
+        "open_era_equity": open_era_equity,
+        "round_pnls": round_pnls,
+        "settled_round_pnls": settled_round_pnls,
+        "per_era_wallet_return_pct": per_era_wallet_return_pct,
+        "terminal_unwind_equities": unwind_arr,
+        "money_drawdown_pct": float(dd_pct.min()),
+        "max_drawdown_val": float(dd_val.min()),
+        "worst_round": float(round_pnls.min()),
+        "wiped_out": wiped_out,
+    }
+
+
+def _simulate_single_wallet_path(
+    ret_arr: np.ndarray,
+    start_capital: float,
+    staking_mode: str = "compound",
+    *,
+    concurrent_rounds: float = CLASSIC_CONCURRENT_ROUNDS,
+    settlement_rounds: int = CLASSIC_SETTLEMENT_ROUNDS,
+    stake_fraction: float = 1.0,
+) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool]:
+    """Simulate ONE continuous wallet with overlapping rounds (backward-compatible 6-tuple wrapper).
+
+    Per-round stake = `(TVL / R) * stake_fraction` (`R = 64` daily Classic rounds -> `R_eff = 12.8`
+    weekly-equivalent, or `R = 12` legacy integer weekly slots). Returns
+    `(equity_curve, round_pnls, money_drawdown_pct, max_drawdown_val, worst_round, wiped_out)`.
+    """
+    det = _simulate_single_wallet_path_detailed(
+        ret_arr,
+        start_capital,
+        staking_mode=staking_mode,
+        concurrent_rounds=concurrent_rounds,
+        settlement_rounds=settlement_rounds,
+        stake_fraction=stake_fraction,
+    )
+    return (
+        det["equity_path"],
+        det["round_pnls"],
+        float(det["money_drawdown_pct"]),
+        float(det["max_drawdown_val"]),
+        float(det["worst_round"]),
+        bool(det["wiped_out"]),
+    )
 
 
 def _extract_path_drawdown_markers(eq_path: np.ndarray, start_cap: float) -> Dict[str, Any]:
@@ -4188,7 +4334,7 @@ def compute_afml_risk_adjusted_return(
         0.0,
         1.0,
     ))
-    adj_ret = ret * multiplier if ret >= 0.0 else ret / max(0.1, multiplier)
+    adj_ret = ret * multiplier if ret >= 0.0 else max(-100.0, ret * (2.0 - multiplier))
     overfit_flag = bool(
         (corr_gap is not None and np.isfinite(corr_gap) and float(corr_gap) > 0.10)
         or (dsr is not None and np.isfinite(dsr) and float(dsr) < 0.50)
@@ -4201,16 +4347,184 @@ def compute_afml_risk_adjusted_return(
     }
 
 
+def _compute_wallet_risk_ratios(
+    per_era_wallet_return_pct: np.ndarray,
+    periods_per_year: float,
+    risk_free_rate_annual: float,
+) -> Tuple[float, float]:
+    """Compute annualized Wallet Sharpe and Sortino ratios over per-era wallet return percentages."""
+    returns_decimal = np.asarray(per_era_wallet_return_pct, dtype=np.float64).ravel() / 100.0
+    returns_decimal = returns_decimal[np.isfinite(returns_decimal)]
+    if len(returns_decimal) < 2:
+        return 0.0, 0.0
+    risk_free_per_period = (1.0 + risk_free_rate_annual) ** (1.0 / periods_per_year) - 1.0
+    excess_returns = returns_decimal - risk_free_per_period
+    excess_std = float(np.std(excess_returns, ddof=1))
+    wallet_sharpe_ann = float((np.mean(excess_returns) / excess_std) * np.sqrt(periods_per_year)) if excess_std > 1e-12 else 0.0
+    downside_deviation = float(np.sqrt(np.mean(np.minimum(0.0, excess_returns) ** 2)))
+    if downside_deviation > 1e-12:
+        wallet_sortino_ann = float((np.mean(excess_returns) / downside_deviation) * np.sqrt(periods_per_year))
+    else:
+        mean_excess = float(np.mean(excess_returns))
+        wallet_sortino_ann = 0.0 if abs(mean_excess) <= 1e-12 else float(np.sign(mean_excess) * 10.0)
+    return wallet_sharpe_ann, wallet_sortino_ann
+
+
+def _compute_round_payoff_asymmetry(round_pnls_gbp: np.ndarray) -> Dict[str, float]:
+    """Compute win rate, average win/loss, profit factor, and £ expectancy per round."""
+    clean_pnls = np.asarray(round_pnls_gbp, dtype=np.float64).ravel()
+    clean_pnls = clean_pnls[np.isfinite(clean_pnls)]
+    if len(clean_pnls) == 0:
+        return {"win_rate_pct": 0.0, "avg_win_gbp": 0.0, "avg_loss_gbp": 0.0, "profit_factor": 0.0, "expectancy_gbp_per_round": 0.0}
+    winning_pnls = clean_pnls[clean_pnls > 0.0]
+    losing_pnls = clean_pnls[clean_pnls < 0.0]
+    gross_wins = float(np.sum(winning_pnls)) if len(winning_pnls) else 0.0
+    gross_losses = abs(float(np.sum(losing_pnls))) if len(losing_pnls) else 0.0
+    profit_factor = float(gross_wins / gross_losses) if gross_losses > 1e-12 else (99.99 if gross_wins > 0.0 else 0.0)
+    return {
+        "win_rate_pct": round(float(len(winning_pnls) / len(clean_pnls) * 100.0), 2),
+        "avg_win_gbp": round(float(np.mean(winning_pnls)) if len(winning_pnls) else 0.0, 2),
+        "avg_loss_gbp": round(float(np.mean(losing_pnls)) if len(losing_pnls) else 0.0, 2),
+        "profit_factor": round(min(profit_factor, 99.99), 3),
+        "expectancy_gbp_per_round": round(float(np.mean(clean_pnls)), 2),
+    }
+
+
+def compute_wallet_performance_metrics(
+    *,
+    start_capital: float,
+    end_capital: float,
+    round_pnls_gbp: np.ndarray,
+    per_era_wallet_return_pct: np.ndarray,
+    money_drawdown_pct: float,
+    n_eras: int,
+    periods_per_year: float = 52.0,
+    risk_free_rate_annual: float = DEFAULT_RISK_FREE_RATE_ANNUAL,
+) -> Dict[str, Any]:
+    """Controller computing CAGR, 4%/yr cash hurdle comparison, Wallet Sharpe/Sortino, Calmar, payoff stats, and sanity flag."""
+    start_capital_clean = max(1e-9, float(start_capital))
+    end_capital_clean = max(0.0, float(end_capital))
+    era_count = max(0, int(n_eras))
+    annual_periods = max(1.0, float(periods_per_year))
+    validation_years = float(era_count) / annual_periods if era_count > 0 else 0.0
+    annual_risk_free = max(0.0, float(risk_free_rate_annual))
+    risk_free_end_capital = start_capital_clean * ((1.0 + annual_risk_free) ** validation_years) if validation_years > 0.0 else start_capital_clean
+    cagr_pct = 0.0 if validation_years <= 0.0 else (-100.0 if end_capital_clean <= 0.0 else float(((end_capital_clean / start_capital_clean) ** (1.0 / validation_years) - 1.0) * 100.0))
+    wallet_sharpe_ann, wallet_sortino_ann = _compute_wallet_risk_ratios(per_era_wallet_return_pct, annual_periods, annual_risk_free)
+    abs_drawdown = abs(float(money_drawdown_pct))
+    calmar_ratio = float(cagr_pct / abs_drawdown) if abs_drawdown > 1e-6 else (float(cagr_pct) if abs(cagr_pct) > 1e-6 else 0.0)
+    payoff_stats = _compute_round_payoff_asymmetry(round_pnls_gbp)
+    cagr_sanity_flag = bool(cagr_pct > float(UNREALISTIC_CAGR_WARNING_PCT))
+    cagr_sanity_note = (
+        f"[SANITY WARNING] Simulated CAGR ({cagr_pct:+.1f}%/yr) exceeds {UNREALISTIC_CAGR_WARNING_PCT:.0f}%/yr ceiling — "
+        "check for un-haircutted 1-model BMC proxy inflation, raw CORR vs NCORR gap, or look-ahead leakage."
+        if cagr_sanity_flag
+        else "Within realistic live return range."
+    )
+    return {
+        "n_eras": era_count,
+        "validation_years": round(validation_years, 2),
+        "cagr_pct": round(cagr_pct, 2),
+        "risk_free_rate_annual": round(annual_risk_free, 4),
+        "risk_free_end_capital_gbp": round(risk_free_end_capital, 2),
+        "excess_over_risk_free_gbp": round(end_capital_clean - risk_free_end_capital, 2),
+        "excess_cagr_pct": round(cagr_pct - (annual_risk_free * 100.0), 2),
+        "wallet_sharpe_ann": round(wallet_sharpe_ann, 3),
+        "wallet_sortino_ann": round(wallet_sortino_ann, 3),
+        "calmar_ratio": round(calmar_ratio, 3),
+        **payoff_stats,
+        "cagr_sanity_flag": cagr_sanity_flag,
+        "cagr_sanity_note": cagr_sanity_note,
+    }
+
+
+def _simulate_attribution_stage(
+    per_era_corr: pd.Series,
+    *,
+    stage_basis: StakingBasis,
+    per_era_mmc: Optional[pd.Series],
+    per_era_fnc: Optional[pd.Series],
+    mmc_is_proxy: bool,
+    neutral_churn: Optional[Union[float, pd.Series]],
+    total_capital: float,
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]],
+    stake_fraction: float,
+    friction_pct: float,
+) -> float:
+    """Run one waterfall attribution stage and return its ending wallet capital in £."""
+    result = simulate_variant_pnl(
+        per_era_corr,
+        basis=stage_basis,
+        per_era_mmc=per_era_mmc,
+        per_era_fnc=per_era_fnc,
+        mmc_is_proxy=mmc_is_proxy,
+        total_capital=total_capital,
+        era_dates=era_dates,
+        neutral_churn=neutral_churn,
+        stake_fraction=stake_fraction,
+        round_trip_friction_pct=friction_pct,
+    )
+    return float(result["end_capital"])
+
+
+def compute_staking_pnl_attribution(
+    per_era_corr: pd.Series,
+    *,
+    basis: StakingBasis = DEFAULT_HEADLINE_STAKING_BASIS,
+    per_era_mmc: Optional[pd.Series] = None,
+    per_era_fnc: Optional[pd.Series] = None,
+    mmc_is_proxy: bool = True,
+    neutral_churn: Optional[Union[float, pd.Series]] = None,
+    total_capital: float = DEFAULT_START_CAPITAL_GBP,
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    round_trip_friction_pct: Optional[float] = None,
+    stake_fraction: float = 1.0,
+) -> Dict[str, Any]:
+    """Controller decomposing total staking £ profit into exact additive waterfall components."""
+    effective_friction_pct = float(basis.round_trip_friction_pct if round_trip_friction_pct is None else round_trip_friction_pct)
+    constant_corr_basis = dataclass_replace(basis, mmc_haircut=0.0, use_mmc=False, staking_mode="constant", round_trip_friction_pct=0.0, label="const_corr")
+    constant_corr_mmc_basis = dataclass_replace(basis, staking_mode="constant", round_trip_friction_pct=0.0, label="const_corr_mmc")
+    compounding_clean_basis = dataclass_replace(basis, round_trip_friction_pct=0.0, label="comp_clean")
+    shared = dict(per_era_fnc=per_era_fnc, total_capital=total_capital, era_dates=era_dates, stake_fraction=stake_fraction)
+
+    end_corr = _simulate_attribution_stage(per_era_corr, stage_basis=constant_corr_basis, per_era_mmc=None, mmc_is_proxy=False, neutral_churn=None, friction_pct=0.0, **shared)
+    end_mmc = _simulate_attribution_stage(per_era_corr, stage_basis=constant_corr_mmc_basis, per_era_mmc=per_era_mmc, mmc_is_proxy=mmc_is_proxy, neutral_churn=None, friction_pct=0.0, **shared)
+    end_comp = _simulate_attribution_stage(per_era_corr, stage_basis=compounding_clean_basis, per_era_mmc=per_era_mmc, mmc_is_proxy=mmc_is_proxy, neutral_churn=None, friction_pct=0.0, **shared)
+    end_churn = _simulate_attribution_stage(per_era_corr, stage_basis=compounding_clean_basis, per_era_mmc=per_era_mmc, mmc_is_proxy=mmc_is_proxy, neutral_churn=neutral_churn, friction_pct=0.0, **shared)
+    end_final = _simulate_attribution_stage(per_era_corr, stage_basis=basis, per_era_mmc=per_era_mmc, mmc_is_proxy=mmc_is_proxy, neutral_churn=neutral_churn, friction_pct=effective_friction_pct, **shared)
+
+    start_cap = float(total_capital)
+    components = {
+        "corr_linear_gbp": end_corr - start_cap,
+        "mmc_linear_gbp": end_mmc - end_corr,
+        "compounding_and_clip_gbp": end_comp - end_mmc,
+        "churn_impact_gbp": end_churn - end_comp,
+        "friction_impact_gbp": end_final - end_churn,
+    }
+    attribution_table = pd.DataFrame([
+        {"component": "1. Starting Capital", "amount_gbp": round(start_cap, 2), "cumulative_gbp": round(start_cap, 2)},
+        {"component": "2. CORR / NCORR-Proxy Edge (Linear)", "amount_gbp": round(components["corr_linear_gbp"], 2), "cumulative_gbp": round(end_corr, 2)},
+        {"component": "3. MMC / BMC-Proxy Edge (Linear)", "amount_gbp": round(components["mmc_linear_gbp"], 2), "cumulative_gbp": round(end_mmc, 2)},
+        {"component": "4. Compounding & Clipping Interaction", "amount_gbp": round(components["compounding_and_clip_gbp"], 2), "cumulative_gbp": round(end_comp, 2)},
+        {"component": "5. R1399 Neutral Churn Penalty", "amount_gbp": round(components["churn_impact_gbp"], 2), "cumulative_gbp": round(end_churn, 2)},
+        {"component": f"6. Entry/Exit Spread Friction ({effective_friction_pct:g}%)", "amount_gbp": round(components["friction_impact_gbp"], 2), "cumulative_gbp": round(end_final, 2)},
+        {"component": "7. Net Ending Wallet", "amount_gbp": round(end_final - start_cap, 2), "cumulative_gbp": round(end_final, 2)},
+    ])
+    return {"start_capital_gbp": start_cap, **components, "total_profit_gbp": end_final - start_cap, "end_capital_gbp": end_final, "attribution_table": attribution_table, "basis_label": str(basis.label)}
+
+
 def simulate_stake_pnl(
     per_era_corr: pd.Series,
     per_era_mmc: Optional[pd.Series] = None,
     *,
     per_era_ncorr: Optional[pd.Series] = None,
     per_era_nmmc: Optional[pd.Series] = None,
+    per_era_fnc: Optional[pd.Series] = None,
+    use_fnc_as_ncorr: bool = False,
     mmc_is_proxy: bool = False,
     total_capital: Optional[float] = None,
     initial_stake: float = 1000.0,
-    concurrent_rounds: int = CLASSIC_CONCURRENT_ROUNDS,
+    concurrent_rounds: float = CLASSIC_CONCURRENT_ROUNDS,
     settlement_rounds: int = CLASSIC_SETTLEMENT_ROUNDS,
     corr_weight: Optional[float] = None,
     mmc_weight: Optional[float] = None,
@@ -4226,26 +4540,28 @@ def simulate_stake_pnl(
     nmr_gbp_prices: Optional[pd.Series] = None,
     corr_multiplier: Optional[float] = None,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    round_configs: Optional[Mapping[Any, Mapping[str, Any]]] = None,
     risk_diagnostics: Optional[Mapping[str, Any]] = None,
     stake_fraction: float = 1.0,
     round_trip_friction_pct: float = 0.0,
+    risk_free_rate_annual: float = DEFAULT_RISK_FREE_RATE_ANNUAL,
+    periods_per_year: float = 52.0,
+    simulation_contract: Optional[str] = None,
 ) -> Dict[str, Any]:
     """One-wallet Numerai Classic overlapping-rounds staking simulator (no window resets, no margin).
 
     - Starts with one wallet at `total_capital` (default £1,000, or `initial_stake` alias).
-    - Sizes each weekly round at `(TVL / R) * stake_fraction` (`R = 64` concurrent rounds for Classic,
-      or `R = 12` for 100% weekly capital utilization via `simulate_live_staking_scenarios`; `stake_fraction`
-      in `(0, 1]` holds `1 - stake_fraction` as an unstaked cash buffer). Locked capital stays locked for
-      `settlement_rounds` (~60 trading days = 12 weekly eras) and cannot be reused.
+    - Sizes each weekly round at `(TVL / R) * stake_fraction` (`R = 64` daily Classic rounds ->
+      `R_eff = 12.8` velocity-matched weekly rounds, or `R = 12` legacy integer weekly slots). Locked
+      capital stays locked for `settlement_rounds` (~60 trading days = 12 weekly eras) and cannot be reused.
     - Optional `round_trip_friction_pct` deducts half at entry (GBP->NMR buy spread) and half at exit
       (NMR->GBP sell spread); defaults to `0.0` for frictionless reference comparisons.
-    - Uses era- and date-accurate Numerai Classic rules (`payout_rule='auto'`, passing `era_dates` for v6.0):
-        * Pre-1393 (`< 2026-11-06`): `3 * CORR60 + 15 * MMC60`, clipped `[-100%, +100%]`.
-        * R1393+ (`>= 2026-11-06`): `8 * NCORR + 32 * NMMC`, clipped `[-100%, +200%]`.
-        * R1399+ (`>= 2026-11-14`): neutral churn retention `min(1, 2 / (1 + exp(10 * (churn - 0.1))))` on positive payouts only.
+    - Supports per-round official NumerAPI `round_configs` overrides (`roundScoreConfigs`), FNC as an explicit
+      `NCORR proxy`, and era-/date-accurate Classic rules (`Pre-1393`, `R1393+`, `R1399+` churn).
     - Keeps NMR and GBP separate: simulates staking in NMR, marks equity to market via `nmr_gbp_prices`
       and converts realized round PnL using settlement-week FX (`t + settlement_rounds`).
-    - Equity can never go below 0; `money_drawdown_pct` is always in `[-100, 0]`.
+    - Exposes `open_era_equity`, `per_era_wallet_return_pct` (free of initial flatline & terminal 12x unwind
+      cliff), `settled_round_pnls_gbp`, `terminal_unwind_curve`, and risk-free cash hurdle metrics.
     """
     start_cap_gbp = max(0.0, float(total_capital if total_capital is not None else initial_stake))
     eff_stake_frac = float(np.clip(stake_fraction, 0.0, 1.0))
@@ -4254,12 +4570,16 @@ def simulate_stake_pnl(
     clean_mode = str(staking_mode or "compound").strip().lower()
     if clean_mode not in ("compound", "constant"):
         raise ValueError(f"staking_mode must be 'compound' or 'constant', got {staking_mode!r}")
+    r_val = float(concurrent_rounds)
+    r_out: Union[int, float] = int(round(r_val)) if abs(r_val - round(r_val)) < 1e-9 else round(r_val, 3)
 
     era_returns, meta = _compute_clipped_era_returns(
         per_era_corr,
         per_era_mmc=per_era_mmc,
         per_era_ncorr=per_era_ncorr,
         per_era_nmmc=per_era_nmmc,
+        per_era_fnc=per_era_fnc,
+        use_fnc_as_ncorr=use_fnc_as_ncorr,
         mmc_is_proxy=mmc_is_proxy,
         corr_weight=corr_weight,
         mmc_weight=mmc_weight,
@@ -4272,15 +4592,32 @@ def simulate_stake_pnl(
         stride=stride,
         corr_multiplier=corr_multiplier,
         era_dates=era_dates,
+        round_configs=round_configs,
+    )
+
+    contract_text = simulation_contract or (
+        f"Weekly-era single-wallet simulation (R={r_out}, lock={int(settlement_rounds)}e, "
+        f"mode={clean_mode}, rule={payout_rule}, GBP constant-FX unless FX supplied)"
     )
 
     if len(era_returns) == 0:
         empty_series = pd.Series(dtype=np.float64)
+        empty_perf = compute_wallet_performance_metrics(
+            start_capital=start_cap_gbp,
+            end_capital=start_cap_gbp,
+            round_pnls_gbp=np.empty(0, dtype=np.float64),
+            per_era_wallet_return_pct=np.empty(0, dtype=np.float64),
+            money_drawdown_pct=0.0,
+            n_eras=0,
+            periods_per_year=periods_per_year,
+            risk_free_rate_annual=risk_free_rate_annual,
+        )
         return {
             "start_capital": start_cap_gbp,
             "end_capital": start_cap_gbp,
             "total_profit": 0.0,
             "total_return_pct": 0.0,
+            **empty_perf,
             "worst_round": 0.0,
             "worst_round_gbp": 0.0,
             "money_drawdown_pct": 0.0,
@@ -4291,13 +4628,14 @@ def simulate_stake_pnl(
             "max_drawdown_nmr": 0.0,
             "worst_round_nmr": 0.0,
             "fx_status": "no eras",
+            "simulation_contract": contract_text,
             "final_stake": start_cap_gbp,
             "net_profit": 0.0,
             "worst_era_gbp": 0.0,
             "committed_capital": start_cap_gbp,
-            "concurrent_rounds": int(concurrent_rounds),
+            "concurrent_rounds": r_out,
             "settlement_rounds": int(settlement_rounds),
-            "per_round_stake_initial": start_cap_gbp * eff_stake_frac / float(max(1, int(concurrent_rounds))),
+            "per_round_stake_initial": start_cap_gbp * eff_stake_frac / max(1.0, r_val),
             "stake_fraction": eff_stake_frac,
             "round_trip_friction_pct": clean_friction_pct,
             "friction_cost_gbp": 0.0,
@@ -4306,6 +4644,10 @@ def simulate_stake_pnl(
             **meta,
             "round_returns": empty_series,
             "round_pnls_gbp": empty_series,
+            "settled_round_pnls_gbp": empty_series,
+            "open_era_equity": empty_series,
+            "per_era_wallet_return_pct": empty_series,
+            "terminal_unwind_curve": empty_series,
             "equity_curve": empty_series,
             "equity_curve_nmr": empty_series,
             "drawdown_pct_series": empty_series,
@@ -4343,26 +4685,44 @@ def simulate_stake_pnl(
         fx_arr = np.ones(len(idx), dtype=np.float64)
         fx_status = "no NMR/GBP FX series provided (constant-FX GBP-equivalent)"
 
-    eq_nmr, round_pnls_nmr, nmr_dd_pct, max_dd_nmr, worst_round_nmr, wiped_out = _simulate_single_wallet_path(
+    det = _simulate_single_wallet_path_detailed(
         ret_arr,
         start_nmr,
         staking_mode=clean_mode,
-        concurrent_rounds=concurrent_rounds,
+        concurrent_rounds=r_val,
         settlement_rounds=settlement_rounds,
         stake_fraction=eff_stake_frac,
     )
+    eq_nmr = det["equity_path"]
+    open_eq_nmr = det["open_era_equity"]
+    round_pnls_nmr = det["round_pnls"]
+    settled_pnls_nmr = det["settled_round_pnls"]
+    unwind_eq_nmr = det["terminal_unwind_equities"]
+    nmr_dd_pct = float(det["money_drawdown_pct"])
+    max_dd_nmr = float(det["max_drawdown_val"])
+    worst_round_nmr = float(det["worst_round"])
+    wiped_out = bool(det["wiped_out"])
 
     eq_gbp = np.maximum(0.0, eq_nmr * fx_arr * (1.0 - half_fric))
+    open_eq_gbp = np.maximum(0.0, open_eq_nmr * fx_arr * (1.0 - half_fric))
     friction_cost_gbp = (start_cap_gbp * half_fric) + (float(eq_nmr[-1] * fx_arr[-1]) * half_fric)
     # Convert realized round PnL at settlement-week FX (t + settlement_rounds) rather than open-week FX
     settle_lag = max(1, int(settlement_rounds))
     settle_fx_idx = np.minimum(len(fx_arr) - 1, np.arange(len(fx_arr), dtype=np.int64) + settle_lag)
     round_pnls_gbp = round_pnls_nmr * fx_arr[settle_fx_idx]
+    settled_fx_ext = np.concatenate([fx_arr, np.full(settle_lag, float(fx_arr[-1]), dtype=np.float64)])
+    settled_pnls_gbp = settled_pnls_nmr * settled_fx_ext[: len(settled_pnls_nmr)]
+    unwind_gbp = np.maximum(0.0, unwind_eq_nmr * float(fx_arr[-1]) * (1.0 - half_fric))
+    per_era_wallet_ret_pct = np.where(
+        open_eq_gbp > 1e-12,
+        (round_pnls_gbp / np.maximum(open_eq_gbp, 1e-12)) * 100.0,
+        0.0,
+    )
 
     # Wallet drawdown in GBP (always in [-100, 0]; incorporate unwind drawdown when FX is constant)
     running_peak_gbp = np.maximum.accumulate(np.maximum(start_cap_gbp, eq_gbp))
     dd_gbp_arr = eq_gbp - running_peak_gbp
-    dd_pct_arr = np.where(running_peak_gbp > 0.0, (dd_gbp_arr / running_peak_gbp) * 100.0, 0.0)
+    dd_pct_arr = np.where(running_peak_gbp > 0.0, (dd_gbp_arr / np.maximum(running_peak_gbp, 1e-12)) * 100.0, 0.0)
     dd_pct_arr = np.clip(dd_pct_arr, -100.0, 0.0)
 
     end_cap_gbp = float(eq_gbp[-1])
@@ -4375,6 +4735,17 @@ def simulate_stake_pnl(
 
     end_nmr = float(eq_nmr[-1])
     profit_nmr = end_nmr - start_nmr
+
+    perf_metrics = compute_wallet_performance_metrics(
+        start_capital=start_cap_gbp,
+        end_capital=end_cap_gbp,
+        round_pnls_gbp=round_pnls_gbp,
+        per_era_wallet_return_pct=per_era_wallet_ret_pct,
+        money_drawdown_pct=money_dd_pct,
+        n_eras=len(idx),
+        periods_per_year=periods_per_year,
+        risk_free_rate_annual=risk_free_rate_annual,
+    )
 
     risk_adj = (
         compute_afml_risk_adjusted_return(
@@ -4398,6 +4769,7 @@ def simulate_stake_pnl(
         "end_capital": end_cap_gbp,
         "total_profit": total_profit_gbp,
         "total_return_pct": total_return_pct,
+        **perf_metrics,
         **risk_adj,
         "worst_round": worst_round_gbp,
         "worst_round_gbp": worst_round_gbp,
@@ -4409,14 +4781,15 @@ def simulate_stake_pnl(
         "max_drawdown_nmr": float(max_dd_nmr),
         "worst_round_nmr": float(worst_round_nmr),
         "fx_status": fx_status,
+        "simulation_contract": contract_text,
         # Backwards-compatible scalar keys (strictly one-wallet values)
         "final_stake": end_cap_gbp,
         "net_profit": total_profit_gbp,
         "worst_era_gbp": worst_round_gbp,
         "committed_capital": start_cap_gbp,
-        "concurrent_rounds": int(concurrent_rounds),
+        "concurrent_rounds": r_out,
         "settlement_rounds": int(settlement_rounds),
-        "per_round_stake_initial": start_cap_gbp * eff_stake_frac / float(max(1, int(concurrent_rounds))),
+        "per_round_stake_initial": start_cap_gbp * eff_stake_frac / max(1.0, r_val),
         "stake_fraction": eff_stake_frac,
         "round_trip_friction_pct": clean_friction_pct,
         "friction_cost_gbp": round(float(friction_cost_gbp), 2),
@@ -4425,6 +4798,10 @@ def simulate_stake_pnl(
         **meta,
         "round_returns": era_returns,
         "round_pnls_gbp": pd.Series(round_pnls_gbp, index=idx, dtype=np.float64, name="round_pnl_gbp"),
+        "settled_round_pnls_gbp": pd.Series(settled_pnls_gbp, dtype=np.float64, name="settled_round_pnl_gbp"),
+        "open_era_equity": pd.Series(open_eq_gbp, index=idx, dtype=np.float64, name="open_era_equity_gbp"),
+        "per_era_wallet_return_pct": pd.Series(per_era_wallet_ret_pct, index=idx, dtype=np.float64, name="per_era_wallet_return_pct"),
+        "terminal_unwind_curve": pd.Series(unwind_gbp, dtype=np.float64, name="terminal_unwind_gbp"),
         "equity_curve": pd.Series(eq_gbp, index=idx, dtype=np.float64, name="wallet_gbp"),
         "equity_curve_nmr": pd.Series(eq_nmr, index=idx, dtype=np.float64, name="wallet_nmr"),
         "drawdown_pct_series": pd.Series(dd_pct_arr, index=idx, dtype=np.float64, name="money_drawdown_pct"),
@@ -4440,7 +4817,7 @@ def _pick_representative_mc_path(
     *,
     retain_paths: bool,
     staking_mode: str,
-    concurrent_rounds: int,
+    concurrent_rounds: float,
     settlement_rounds: int,
     stake_fraction: float = 1.0,
 ) -> Optional[Dict[str, Any]]:
@@ -4468,45 +4845,95 @@ def simulate_variant_pnl(
     basis: StakingBasis = DEFAULT_HEADLINE_STAKING_BASIS,
     *,
     per_era_mmc: Optional[pd.Series] = None,
+    per_era_fnc: Optional[pd.Series] = None,
     mmc_is_proxy: bool = False,
     total_capital: float = DEFAULT_START_CAPITAL_GBP,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    round_configs: Optional[Mapping[Any, Mapping[str, Any]]] = None,
     neutral_churn: Optional[Union[float, pd.Series]] = None,
     nmr_gbp_rate: Optional[float] = None,
     nmr_gbp_prices: Optional[pd.Series] = None,
     stake_fraction: float = 1.0,
-    round_trip_friction_pct: float = 0.0,
+    round_trip_friction_pct: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Single-entry-point staking simulator driven by a `StakingBasis` contract."""
     eff_mmc: Optional[pd.Series] = None
+    eff_haircut = float(basis.mmc_haircut)
     if basis.use_mmc and per_era_mmc is not None:
         raw_mmc = pd.Series(per_era_mmc, dtype=np.float64)
         if len(raw_mmc.dropna()) > 0:
-            eff_mmc = raw_mmc * float(basis.mmc_haircut)
+            applied_hc = eff_haircut if (mmc_is_proxy or not bool(getattr(basis, "apply_haircut_to_proxy_only", False))) else 1.0
+            eff_mmc = raw_mmc * applied_hc
             eff_mmc.name = "bmc_proxy" if mmc_is_proxy else "mmc"
+            eff_haircut = applied_hc
 
+    eff_fric = float(
+        getattr(basis, "round_trip_friction_pct", 0.0)
+        if round_trip_friction_pct is None
+        else round_trip_friction_pct
+    )
     res = simulate_stake_pnl(
         per_era_corr,
         per_era_mmc=eff_mmc,
+        per_era_fnc=per_era_fnc,
+        use_fnc_as_ncorr=bool(getattr(basis, "use_fnc_as_ncorr", False)),
         mmc_is_proxy=bool(mmc_is_proxy and eff_mmc is not None),
         total_capital=total_capital,
-        concurrent_rounds=int(basis.concurrent_rounds),
+        concurrent_rounds=float(basis.concurrent_rounds),
         settlement_rounds=int(basis.settlement_rounds),
         payout_factor=float(basis.payout_factor),
         payout_rule=str(basis.payout_rule),
         staking_mode=str(basis.staking_mode),
         era_dates=era_dates,
+        round_configs=round_configs,
         neutral_churn=neutral_churn,
         nmr_gbp_rate=nmr_gbp_rate,
         nmr_gbp_prices=nmr_gbp_prices,
         stake_fraction=stake_fraction,
-        round_trip_friction_pct=round_trip_friction_pct,
+        round_trip_friction_pct=eff_fric,
+        risk_free_rate_annual=float(getattr(basis, "risk_free_rate_annual", DEFAULT_RISK_FREE_RATE_ANNUAL)),
+        simulation_contract=str(getattr(basis, "simulation_contract", "")),
     )
     res["pnl_basis"] = str(basis.label)
     res["payout_rule"] = str(basis.payout_rule)
     res["payout_factor"] = float(basis.payout_factor)
-    res["mmc_haircut"] = float(basis.mmc_haircut)
+    res["mmc_haircut"] = float(eff_haircut)
     return res
+
+
+def _compute_per_era_contrib_arrays(
+    y_arr: np.ndarray,
+    preds_arr: np.ndarray,
+    ref_arr: np.ndarray,
+    eras_arr: np.ndarray,
+    unique_eras: np.ndarray,
+    era_indices: Sequence[np.ndarray],
+) -> pd.Series:
+    """Compute per-era `correlation_contribution` against a reference benchmark/meta vector for permutation null checks."""
+    out_vals: List[float] = []
+    out_idx: List[Any] = []
+    for era_val, idxs in zip(unique_eras, era_indices):
+        if len(idxs) < 5:
+            continue
+        p_e = preds_arr[idxs]
+        r_e = ref_arr[idxs]
+        y_e = y_arr[idxs]
+        mask = np.isfinite(p_e) & np.isfinite(r_e) & np.isfinite(y_e)
+        if int(np.sum(mask)) < 5:
+            continue
+        try:
+            s_val = correlation_contribution(
+                pd.DataFrame({"prediction": p_e[mask]}),
+                pd.Series(r_e[mask]),
+                pd.Series(y_e[mask]),
+            )
+            c_num = float(s_val["prediction"]) if isinstance(s_val, pd.Series) else float(s_val)
+            if np.isfinite(c_num):
+                out_vals.append(c_num)
+                out_idx.append(era_val)
+        except Exception:
+            continue
+    return pd.Series(out_vals, index=out_idx, dtype=np.float64, name="bmc_proxy")
 
 
 def _run_single_staking_null_perm(
@@ -4520,6 +4947,8 @@ def _run_single_staking_null_perm(
     basis: StakingBasis,
     total_capital: float,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]],
+    ref_arr: Optional[np.ndarray] = None,
+    mmc_is_proxy: bool = True,
 ) -> Tuple[float, float]:
     """Run one within-era prediction permutation and return `(end_capital, per_era_mean_return_pct)`."""
     rng = np.random.default_rng(int(seed))
@@ -4527,11 +4956,14 @@ def _run_single_staking_null_perm(
     for idx in era_indices:
         shuf_all[idx] = rng.permutation(preds_arr[idx])
     corr_s = compute_per_era_numerai_corr(y_arr, shuf_all, eras=eras_arr)
+    shuf_mmc: Optional[pd.Series] = None
+    if basis.use_mmc and ref_arr is not None and len(ref_arr) == len(preds_arr):
+        shuf_mmc = _compute_per_era_contrib_arrays(y_arr, shuf_all, ref_arr, eras_arr, unique_eras, era_indices)
     pnl = simulate_variant_pnl(
         corr_s,
         basis=basis,
-        per_era_mmc=None,
-        mmc_is_proxy=False,
+        per_era_mmc=shuf_mmc,
+        mmc_is_proxy=bool(mmc_is_proxy and shuf_mmc is not None),
         total_capital=total_capital,
         era_dates=era_dates,
     )
@@ -4549,19 +4981,25 @@ def compute_staking_null(
     basis: StakingBasis = DEFAULT_HEADLINE_STAKING_BASIS,
     total_capital: float = DEFAULT_START_CAPITAL_GBP,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    ref_signal: Optional[Union[pd.Series, np.ndarray]] = None,
+    mmc_is_proxy: bool = True,
     n_perm: int = 50,
     random_state: int = 42,
     n_jobs: int = 4,
 ) -> Dict[str, Any]:
-    """Compute within-era permutation null distribution of simulated staking £ (no model refits)."""
-    from concurrent.futures import ThreadPoolExecutor
-    import functools
-
+    """Compute within-era permutation null distribution of simulated staking £ (including optional shuffled BMC/MMC variance)."""
     preds_arr = np.asarray(preds, dtype=np.float64).ravel()
     y_arr = np.asarray(y, dtype=np.float64).ravel()
     eras_arr = np.asarray(eras).ravel()
+    ref_arr: Optional[np.ndarray] = None
+    if ref_signal is not None:
+        raw_ref = np.asarray(ref_signal, dtype=np.float64).ravel()
+        if len(raw_ref) == len(preds_arr):
+            ref_arr = raw_ref
     valid = np.isfinite(preds_arr) & np.isfinite(y_arr)
     preds_arr, y_arr, eras_arr = preds_arr[valid], y_arr[valid], eras_arr[valid]
+    if ref_arr is not None:
+        ref_arr = ref_arr[valid]
     if len(preds_arr) == 0:
         return {
             "null_mean_end_capital": float(total_capital),
@@ -4573,6 +5011,7 @@ def compute_staking_null(
             "null_p95_era_return_pct": 0.0,
             "n_perm": 0,
             "pnl_basis": str(basis.label),
+            "includes_mmc_variance": False,
             "end_capitals": np.empty(0, dtype=np.float64),
         }
 
@@ -4590,6 +5029,8 @@ def compute_staking_null(
         basis=basis,
         total_capital=float(total_capital),
         era_dates=era_dates,
+        ref_arr=ref_arr,
+        mmc_is_proxy=bool(mmc_is_proxy),
     )
     workers = min(max(1, int(n_jobs)), k, os.cpu_count() or 1)
     if workers > 1:
@@ -4610,6 +5051,7 @@ def compute_staking_null(
         "null_p95_era_return_pct": round(float(np.percentile(era_rets, 95)), 4),
         "n_perm": k,
         "pnl_basis": str(basis.label),
+        "includes_mmc_variance": bool(basis.use_mmc and ref_arr is not None),
         "end_capitals": caps,
     }
 
@@ -4693,6 +5135,7 @@ def _build_empty_mc_result(
     meta: Mapping[str, Any],
     sampling_method: str = "standard",
     stake_fraction: float = 1.0,
+    risk_free_rate_annual: float = DEFAULT_RISK_FREE_RATE_ANNUAL,
 ) -> Dict[str, Any]:
     """Return a zeroed Monte Carlo result payload when no valid era returns exist."""
     report = _build_mc_plain_english_report(
@@ -4716,6 +5159,11 @@ def _build_empty_mc_result(
         "mc_mean_final_stake": start_cap,
         "mc_p95_final_stake": start_cap,
         "mc_prob_profit_pct": 0.0,
+        "mc_prob_beat_risk_free_pct": 0.0,
+        "mc_prob_beat_risk_free_se_pct": 0.0,
+        "mc_prob_target_before_stop_pct": 0.0,
+        "risk_free_end_capital_gbp": start_cap,
+        "risk_free_rate_annual": float(risk_free_rate_annual),
         "mc_prob_ruin_pct": 0.0,
         "mc_p95_money_drawdown_pct": 0.0,
         "mc_mean_se_gbp": 0.0,
@@ -4725,6 +5173,10 @@ def _build_empty_mc_result(
         "sampling_method": str(sampling_method),
         "stake_fraction": float(np.clip(stake_fraction, 0.0, 1.0)),
         "mc_precision_note": "No valid eras available for Monte Carlo simulation.",
+        "mc_stationarity_caveat": (
+            "Block-bootstrap MC quantifies path/sampling uncertainty conditional on the historical "
+            "validation return sample; it does NOT capture future regime breaks or alpha decay."
+        ),
         "final_stakes": np.empty(0, dtype=np.float64),
         "money_drawdowns_pct": np.empty(0, dtype=np.float64),
         "sim_equity_paths": np.empty((0, 0), dtype=np.float64),
@@ -4759,16 +5211,36 @@ def _draw_block_bootstrap_starts(
     return starts
 
 
+def _check_first_passage_target_before_stop(
+    eq_path: np.ndarray,
+    start_cap: float,
+    target_mult: float,
+    stop_mult: float,
+) -> bool:
+    """Return True if `eq_path` reaches `start_cap * target_mult` strictly before falling to `start_cap * stop_mult`."""
+    up_lvl = float(start_cap) * float(target_mult)
+    dn_lvl = float(start_cap) * float(stop_mult)
+    up_hits = np.flatnonzero(eq_path >= up_lvl)
+    dn_hits = np.flatnonzero(eq_path <= dn_lvl)
+    if len(up_hits) == 0:
+        return False
+    if len(dn_hits) == 0:
+        return True
+    return bool(int(up_hits[0]) < int(dn_hits[0]))
+
+
 def simulate_stake_pnl_monte_carlo(
     per_era_corr: pd.Series,
     per_era_mmc: Optional[pd.Series] = None,
     *,
     per_era_ncorr: Optional[pd.Series] = None,
     per_era_nmmc: Optional[pd.Series] = None,
+    per_era_fnc: Optional[pd.Series] = None,
+    use_fnc_as_ncorr: bool = False,
     mmc_is_proxy: bool = False,
     total_capital: Optional[float] = None,
     initial_stake: float = 1000.0,
-    concurrent_rounds: int = CLASSIC_CONCURRENT_ROUNDS,
+    concurrent_rounds: float = CLASSIC_CONCURRENT_ROUNDS,
     settlement_rounds: int = CLASSIC_SETTLEMENT_ROUNDS,
     corr_weight: Optional[float] = None,
     mmc_weight: Optional[float] = None,
@@ -4788,8 +5260,12 @@ def simulate_stake_pnl_monte_carlo(
     retain_paths: bool = True,
     sampling_method: str = "standard",
     stake_fraction: float = 1.0,
+    risk_free_rate_annual: float = DEFAULT_RISK_FREE_RATE_ANNUAL,
+    periods_per_year: float = 52.0,
+    barrier_target_pct: float = 25.0,
+    barrier_stop_pct: float = -10.0,
 ) -> Dict[str, Any]:
-    """One-wallet circular block-bootstrap Monte Carlo simulator with MCSE precision bounds and optional stratified blocks."""
+    """One-wallet circular block-bootstrap Monte Carlo simulator with MCSE, Risk-Free hurdle, and first-passage barrier odds."""
     start_cap = max(0.0, float(total_capital if total_capital is not None else initial_stake))
     eff_stake_frac = float(np.clip(stake_fraction, 0.0, 1.0))
     clean_sampling = str(sampling_method or "standard").strip().lower()
@@ -4804,6 +5280,8 @@ def simulate_stake_pnl_monte_carlo(
         per_era_mmc=per_era_mmc,
         per_era_ncorr=per_era_ncorr,
         per_era_nmmc=per_era_nmmc,
+        per_era_fnc=per_era_fnc,
+        use_fnc_as_ncorr=use_fnc_as_ncorr,
         mmc_is_proxy=mmc_is_proxy,
         corr_weight=corr_weight,
         mmc_weight=mmc_weight,
@@ -4825,6 +5303,7 @@ def simulate_stake_pnl_monte_carlo(
             meta=meta,
             sampling_method=clean_sampling,
             stake_fraction=eff_stake_frac,
+            risk_free_rate_annual=risk_free_rate_annual,
         )
 
     ret_arr = era_returns.to_numpy(dtype=np.float64)
@@ -4833,6 +5312,8 @@ def simulate_stake_pnl_monte_carlo(
     b_size = min(max(1, int(block_size)), n_t)
     n_blocks = int(np.ceil(float(n_t) / float(b_size)))
     rng = np.random.default_rng(int(random_state))
+    r_val = float(concurrent_rounds)
+    r_out: Union[int, float] = int(round(r_val)) if abs(r_val - round(r_val)) < 1e-9 else round(r_val, 3)
 
     starts = _draw_block_bootstrap_starts(rng, n_t, n_s, n_blocks, clean_sampling)
     offsets = np.arange(b_size, dtype=np.int64)[None, None, :]
@@ -4842,6 +5323,9 @@ def simulate_stake_pnl_monte_carlo(
     final_wallets = np.zeros(n_s, dtype=np.float64)
     worst_dds_pct = np.zeros(n_s, dtype=np.float64)
     ruin_flags = np.zeros(n_s, dtype=bool)
+    barrier_hits = np.zeros(n_s, dtype=bool)
+    target_mult = 1.0 + max(0.01, float(barrier_target_pct) / 100.0)
+    stop_mult = max(0.0, 1.0 - abs(float(barrier_stop_pct)) / 100.0)
     sim_paths = np.zeros((n_s, n_t), dtype=np.float64) if retain_paths else np.empty((0, 0), dtype=np.float64)
 
     for s_idx in range(n_s):
@@ -4849,7 +5333,7 @@ def simulate_stake_pnl_monte_carlo(
             sim_rets[s_idx],
             start_cap,
             staking_mode=clean_mode,
-            concurrent_rounds=concurrent_rounds,
+            concurrent_rounds=r_val,
             settlement_rounds=settlement_rounds,
             stake_fraction=eff_stake_frac,
         )
@@ -4858,12 +5342,13 @@ def simulate_stake_pnl_monte_carlo(
         final_wallets[s_idx] = float(eq_path[-1])
         worst_dds_pct[s_idx] = float(dd_pct)
         ruin_flags[s_idx] = bool(wiped)
+        barrier_hits[s_idx] = _check_first_passage_target_before_stop(eq_path, start_cap, target_mult, stop_mult)
 
     actual_eq, _, actual_dd_pct, _, _, _ = _simulate_single_wallet_path(
         ret_arr,
         start_cap,
         staking_mode=clean_mode,
-        concurrent_rounds=concurrent_rounds,
+        concurrent_rounds=r_val,
         settlement_rounds=settlement_rounds,
         stake_fraction=eff_stake_frac,
     )
@@ -4871,30 +5356,38 @@ def simulate_stake_pnl_monte_carlo(
         np.flatnonzero(final_wallets < start_cap - 1e-9),
         final_wallets, sim_paths, sim_rets, start_cap,
         retain_paths=retain_paths, staking_mode=clean_mode,
-        concurrent_rounds=concurrent_rounds, settlement_rounds=settlement_rounds, stake_fraction=eff_stake_frac,
+        concurrent_rounds=r_val, settlement_rounds=settlement_rounds, stake_fraction=eff_stake_frac,
     )
     example_winning_path = _pick_representative_mc_path(
         np.flatnonzero(final_wallets > start_cap + 1e-9),
         final_wallets, sim_paths, sim_rets, start_cap,
         retain_paths=retain_paths, staking_mode=clean_mode,
-        concurrent_rounds=concurrent_rounds, settlement_rounds=settlement_rounds, stake_fraction=eff_stake_frac,
+        concurrent_rounds=r_val, settlement_rounds=settlement_rounds, stake_fraction=eff_stake_frac,
     )
     del starts, offsets, boot_idx, sim_rets
     gc.collect()
+
+    years = float(n_t) / max(1.0, float(periods_per_year))
+    rf_ann = max(0.0, float(risk_free_rate_annual))
+    rf_end_cap = start_cap * ((1.0 + rf_ann) ** years)
 
     p05_val = float(np.percentile(final_wallets, 5.0))
     med_val = float(np.percentile(final_wallets, 50.0))
     mean_val = float(np.mean(final_wallets))
     p95_val = float(np.percentile(final_wallets, 95.0))
     prob_profit = float(np.mean(final_wallets > start_cap + 1e-9) * 100.0)
+    prob_beat_rf = float(np.mean(final_wallets > rf_end_cap + 1e-9) * 100.0)
+    prob_barrier = float(np.mean(barrier_hits) * 100.0)
     prob_ruin = float(np.mean(ruin_flags) * 100.0)
     p95_dd = float(np.percentile(worst_dds_pct, 5.0))
 
     # Monte Carlo Standard Errors (MCSE): simulation sampling noise shrinks at 1/sqrt(n_sims)
     mc_mean_se_gbp = float(np.std(final_wallets, ddof=1) / np.sqrt(float(n_s))) if n_s > 1 else 0.0
     p_prof_frac = float(np.clip(prob_profit / 100.0, 0.0, 1.0))
+    p_rf_frac = float(np.clip(prob_beat_rf / 100.0, 0.0, 1.0))
     p_ruin_frac = float(np.clip(prob_ruin / 100.0, 0.0, 1.0))
     mc_prob_profit_se_pct = float(np.sqrt(p_prof_frac * (1.0 - p_prof_frac) / float(n_s)) * 100.0)
+    mc_prob_beat_rf_se_pct = float(np.sqrt(p_rf_frac * (1.0 - p_rf_frac) / float(n_s)) * 100.0)
     mc_prob_ruin_se_pct = float(np.sqrt(p_ruin_frac * (1.0 - p_ruin_frac) / float(n_s)) * 100.0)
     se_rng = np.random.default_rng(int(random_state) + 104729)
     p05_boot = np.percentile(se_rng.choice(final_wallets, size=(200, n_s), replace=True), 5.0, axis=1)
@@ -4902,7 +5395,14 @@ def simulate_stake_pnl_monte_carlo(
     mc_precision_note = (
         f"Simulation precision ({n_s:,} paths, {clean_sampling} blocks): "
         f"Mean ±£{mc_mean_se_gbp:.2f} | P(Profit) ±{mc_prob_profit_se_pct:.2f}% | "
-        f"5th Pct ±£{mc_p05_se_gbp:.2f} (halving error requires 4x paths)."
+        f"P(>Cash {rf_ann*100:.0f}%/yr): {prob_beat_rf:.1f}% ±{mc_prob_beat_rf_se_pct:.1f}% | "
+        f"P(+{barrier_target_pct:.0f}% before {barrier_stop_pct:.0f}%): {prob_barrier:.1f}% | "
+        f"5th Pct ±£{mc_p05_se_gbp:.2f}"
+    )
+    mc_stationarity_caveat = (
+        "Uncertainty scope: Block-bootstrap MC captures path/ordering uncertainty conditional on the "
+        "historical validation sample only; review Edge-Decay Stress MC & Lo-Adjusted PSR/DSR for "
+        "score-estimation and non-stationary regime risk."
     )
 
     report = _build_mc_plain_english_report(
@@ -4920,6 +5420,13 @@ def simulate_stake_pnl_monte_carlo(
         "mc_mean_final_stake": mean_val,
         "mc_p95_final_stake": p95_val,
         "mc_prob_profit_pct": prob_profit,
+        "mc_prob_beat_risk_free_pct": round(prob_beat_rf, 2),
+        "mc_prob_beat_risk_free_se_pct": round(mc_prob_beat_rf_se_pct, 4),
+        "mc_prob_target_before_stop_pct": round(prob_barrier, 2),
+        "barrier_target_pct": float(barrier_target_pct),
+        "barrier_stop_pct": float(barrier_stop_pct),
+        "risk_free_end_capital_gbp": round(rf_end_cap, 2),
+        "risk_free_rate_annual": round(rf_ann, 4),
         "mc_prob_ruin_pct": prob_ruin,
         "mc_p95_money_drawdown_pct": p95_dd,
         "mc_mean_se_gbp": round(mc_mean_se_gbp, 4),
@@ -4929,13 +5436,14 @@ def simulate_stake_pnl_monte_carlo(
         "sampling_method": clean_sampling,
         "stake_fraction": eff_stake_frac,
         "mc_precision_note": mc_precision_note,
+        "mc_stationarity_caveat": mc_stationarity_caveat,
         "final_stakes": final_wallets,
         "money_drawdowns_pct": worst_dds_pct,
         "sim_equity_paths": sim_paths,
         "actual_equity_path": actual_eq,
         "n_sims": n_s,
         "block_size": b_size,
-        "concurrent_rounds": int(concurrent_rounds),
+        "concurrent_rounds": r_out,
         "settlement_rounds": int(settlement_rounds),
         "staking_mode": clean_mode,
         "example_losing_path": example_losing_path,
@@ -4943,6 +5451,70 @@ def simulate_stake_pnl_monte_carlo(
         **meta,
         **report,
     }
+
+
+def compute_edge_decay_stress_mc(
+    per_era_corr: pd.Series,
+    *,
+    basis: StakingBasis = DEFAULT_HEADLINE_STAKING_BASIS,
+    per_era_mmc: Optional[pd.Series] = None,
+    per_era_fnc: Optional[pd.Series] = None,
+    mmc_is_proxy: bool = True,
+    neutral_churn: Optional[Union[float, pd.Series]] = None,
+    decay_levels: Sequence[float] = (0.0, 0.25, 0.50),
+    total_capital: float = DEFAULT_START_CAPITAL_GBP,
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    n_sims: int = 300,
+    block_size: int = 12,
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """Evaluate non-stationary live alpha-decay stress tests (e.g. 0%, -25%, -50% edge haircut) via block-bootstrap MC."""
+    corr_s = pd.Series(per_era_corr, dtype=np.float64).dropna().sort_index()
+    if corr_s.empty:
+        return pd.DataFrame()
+    eff_hc = float(basis.mmc_haircut) if (mmc_is_proxy or not bool(getattr(basis, "apply_haircut_to_proxy_only", False))) else 1.0
+    base_mmc = (pd.Series(per_era_mmc, dtype=np.float64) * eff_hc) if (basis.use_mmc and per_era_mmc is not None) else None
+    base_fnc = pd.Series(per_era_fnc, dtype=np.float64) if (basis.use_fnc_as_ncorr and per_era_fnc is not None) else None
+
+    rows: List[Dict[str, Any]] = []
+    for idx_d, decay in enumerate(decay_levels):
+        d_frac = float(np.clip(decay, 0.0, 0.99))
+        scale = 1.0 - d_frac
+        mc_res = simulate_stake_pnl_monte_carlo(
+            corr_s * scale,
+            per_era_mmc=(base_mmc * scale) if base_mmc is not None else None,
+            per_era_fnc=(base_fnc * scale) if base_fnc is not None else None,
+            use_fnc_as_ncorr=bool(basis.use_fnc_as_ncorr and base_fnc is not None),
+            mmc_is_proxy=bool(mmc_is_proxy and base_mmc is not None),
+            total_capital=total_capital,
+            concurrent_rounds=float(basis.concurrent_rounds),
+            settlement_rounds=int(basis.settlement_rounds),
+            payout_factor=float(basis.payout_factor),
+            payout_rule=str(basis.payout_rule),
+            neutral_churn=neutral_churn,
+            staking_mode=str(basis.staking_mode),
+            n_sims=int(n_sims),
+            block_size=int(block_size),
+            random_state=int(random_state) + 37 * idx_d,
+            era_dates=era_dates,
+            retain_paths=False,
+            sampling_method="stratified",
+            risk_free_rate_annual=float(basis.risk_free_rate_annual),
+        )
+        rows.append(
+            {
+                "edge_decay_scenario": f"Baseline (0% decay)" if d_frac <= 1e-9 else f"-{d_frac * 100.0:.0f}% Edge Decay",
+                "edge_retention_pct": round(scale * 100.0, 1),
+                "mc_median_end_gbp": round(float(mc_res["mc_median_final_stake"]), 2),
+                "mc_p05_end_gbp": round(float(mc_res["mc_p05_final_stake"]), 2),
+                "mc_prob_profit_pct": round(float(mc_res["mc_prob_profit_pct"]), 1),
+                "mc_prob_beat_rf_pct": round(float(mc_res["mc_prob_beat_risk_free_pct"]), 1),
+                "mc_p95_worst_dip_pct": round(float(mc_res["mc_p95_money_drawdown_pct"]), 2),
+                "mc_prob_ruin_pct": round(float(mc_res["mc_prob_ruin_pct"]), 2),
+                "risk_free_hurdle_gbp": round(float(mc_res["risk_free_end_capital_gbp"]), 2),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def _compute_wallet_ylim(
@@ -5072,7 +5644,6 @@ def plot_stake_pnl_dashboard(
     save_path: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Plot a clean ONE-WALLET staking equity curve over the full validation period (optionally overlaying Conservative Floor)."""
-    import matplotlib.pyplot as plt
 
     pnl = simulate_stake_pnl(
         per_era_corr,
@@ -5135,7 +5706,19 @@ def plot_stake_pnl_dashboard(
             label="Conservative Floor (CORR only, £)",
         )
     ax.axhline(start_cap, color="#64748b", linestyle="--", linewidth=1.2, alpha=0.85, label=f"Start (£{start_cap:,.0f})")
-    y_series_list = [y_vals]
+    rf_ann = float(pnl.get("risk_free_rate_annual", DEFAULT_RISK_FREE_RATE_ANNUAL))
+    rf_curve = start_cap * ((1.0 + rf_ann) ** (np.arange(len(x_vals), dtype=np.float64) / 52.0))
+    ax.plot(
+        x_vals,
+        rf_curve,
+        color="#b45309",
+        linestyle="--",
+        linewidth=1.5,
+        alpha=0.85,
+        zorder=2,
+        label=f"Risk-Free Cash ({rf_ann*100:.0f}%/yr -> £{float(rf_curve[-1]):,.0f})",
+    )
+    y_series_list = [y_vals, rf_curve]
     if has_cons and conservative_pnl is not None:
         y_series_list.append(conservative_pnl["equity_curve"].to_numpy(dtype=np.float64))
 
@@ -5180,7 +5763,6 @@ def plot_stake_pnl_dashboard(
     overall_max = float(np.max(all_finite)) if len(all_finite) > 0 else start_cap
     overall_min = float(np.min(all_finite)) if len(all_finite) > 0 else start_cap
     if overlay_y_arrays and overall_max > max(model_y_max, start_cap) * 2.5 and overall_min > 0.0:
-        from matplotlib.ticker import FuncFormatter, NullFormatter
 
         ax.set_yscale("log")
         ax.set_ylim(max(1.0, overall_min * 0.85), overall_max * 1.25)
@@ -5271,8 +5853,6 @@ def plot_cumulative_profit_gain(
     save_path: Optional[Any] = None,
 ) -> pd.Series:
     """Plot cumulative extra £ profit of a primary staking equity curve over a baseline curve with zero-baseline shading."""
-    import matplotlib.pyplot as plt
-    from matplotlib.ticker import FuncFormatter
 
     if not isinstance(primary_equity, pd.Series) or not isinstance(baseline_equity, pd.Series):
         return pd.Series(dtype=np.float64)
@@ -5366,6 +5946,11 @@ def _plot_mc_distribution_panel(
         ax_hist.bar(bin_centers, counts, width=np.diff(bin_edges) * 0.92, color=bar_colors, alpha=0.78, edgecolor="white", zorder=2)
 
     ax_hist.axvline(start_cap, color="#0f172a", linestyle="--", linewidth=1.8, zorder=4, label=f"Start (£{start_cap:,.0f})")
+    rf_end = float(mc.get("risk_free_end_capital_gbp", np.nan))
+    rf_ann = float(mc.get("risk_free_rate_annual", DEFAULT_RISK_FREE_RATE_ANNUAL))
+    if np.isfinite(rf_end) and rf_end > start_cap + 1.0:
+        p_rf = float(mc.get("mc_prob_beat_risk_free_pct", 0.0))
+        ax_hist.axvline(rf_end, color="#b45309", linestyle="--", linewidth=1.7, zorder=4, label=f"{rf_ann*100:.0f}%/yr Cash (£{rf_end:,.0f} | Beat={p_rf:.1f}%)")
     ax_hist.axvline(med_val, color="#b91c1c" if med_val < start_cap else "#047857", linestyle="-", linewidth=2.3, zorder=5, label=f"Median / 50th (£{med_val:,.2f})")
     ax_hist.axvline(p05_val, color="#991b1b", linestyle=":", linewidth=1.6, zorder=4, label=f"5th Pct (£{p05_val:,.2f})")
     ax_hist.axvline(p95_val, color="#15803d", linestyle=":", linewidth=1.6, zorder=4, label=f"95th Pct (£{p95_val:,.2f})")
@@ -5386,7 +5971,6 @@ def _plot_mc_pnl_fan_panel(
     n_sims: int,
 ) -> None:
     """Render cumulative P&L paths with 25th/50th/75th percentile fan curves."""
-    from matplotlib.ticker import FuncFormatter
 
     if sim_eq_paths.ndim != 2 or sim_eq_paths.shape[0] == 0 or sim_eq_paths.shape[1] == 0:
         return
@@ -5460,8 +6044,6 @@ def plot_stake_pnl_monte_carlo(
     stake_fraction: float = 1.0,
 ) -> Dict[str, Any]:
     """Plot a plain-English 2-panel ONE-WALLET Monte Carlo risk chart with a verdict-first banner and example paths."""
-    import matplotlib.pyplot as plt
-    import textwrap
 
     mc = simulate_stake_pnl_monte_carlo(
         per_era_corr, per_era_mmc=per_era_mmc, per_era_ncorr=per_era_ncorr, per_era_nmmc=per_era_nmmc,
@@ -5522,10 +6104,12 @@ def plot_stake_pnl_monte_carlo(
     fig.suptitle(f"One-Wallet Monte Carlo — {title}  [{mc['score_basis']}]", fontsize=13.0, fontweight="bold", y=0.985)
     fig.text(0.5, 0.935, textwrap.fill(str(mc["mc_verdict_text"]), width=110), ha="center", va="top", fontsize=9.6, fontweight="bold", color=banner_fg, bbox={"boxstyle": "round,pad=0.45", "facecolor": banner_bg, "edgecolor": banner_edge, "linewidth": 1.6})
     prec_str = str(mc.get("mc_precision_note", ""))
+    caveat_str = str(mc.get("mc_stationarity_caveat", ""))
     footer_line = (
         f"{mc['mc_drawdown_explanation_line']}  |  One-Wallet MC ({mode_label}, TVL/{concurrent_rounds}, "
         f"{settlement_rounds}-era lock, block_size={mc['block_size']}, {mc.get('sampling_method', 'standard')})"
         + (f"\n{prec_str}" if prec_str else "")
+        + (f"\n{caveat_str}" if caveat_str else "")
     )
     fig.text(0.5, 0.012, footer_line, ha="center", va="bottom", fontsize=8.0, color="#334155")
     fig.subplots_adjust(left=0.06, right=0.95, top=0.835, bottom=0.075)
@@ -5551,7 +6135,6 @@ def _save_and_show_mc_overlay_fig(
     suffix: str,
 ) -> None:
     """Save (when requested), show, and close a single Monte Carlo overlay figure."""
-    import matplotlib.pyplot as plt
 
     if save_dir is not None and save_stem is not None:
         out_path = Path(save_dir) / f"{save_stem}_{suffix}.png"
@@ -5576,8 +6159,6 @@ def plot_stake_pnl_monte_carlo_overlay(
     save_stem: Optional[str] = None,
 ) -> None:
     """Plot 3 separate Monte Carlo overlay figures (Distribution, Example Paths, P&L Fan) comparing primary, baseline, and optional SOTA."""
-    import matplotlib.pyplot as plt
-    from matplotlib.ticker import FuncFormatter, NullFormatter
 
     p_finals = np.asarray(primary_mc.get("final_stakes", np.empty(0)), dtype=np.float64)
     b_finals = np.asarray(baseline_mc.get("final_stakes", np.empty(0)), dtype=np.float64)
@@ -5614,6 +6195,10 @@ def plot_stake_pnl_monte_carlo_overlay(
     p_med = float(primary_mc.get("mc_median_final_stake", np.median(p_finals)))
     b_med = float(baseline_mc.get("mc_median_final_stake", np.median(b_finals)))
     ax1.axvline(start_cap, color="#0f172a", linestyle="--", linewidth=1.6, label=f"Start (£{start_cap:,.0f})")
+    rf_end_ov = float(primary_mc.get("risk_free_end_capital_gbp", np.nan))
+    rf_ann_ov = float(primary_mc.get("risk_free_rate_annual", DEFAULT_RISK_FREE_RATE_ANNUAL))
+    if np.isfinite(rf_end_ov) and rf_end_ov > start_cap + 1.0:
+        ax1.axvline(rf_end_ov, color="#b45309", linestyle="--", linewidth=1.8, label=f"{rf_ann_ov*100:.0f}%/yr Risk-Free Cash (£{rf_end_ov:,.0f})")
     ax1.axvline(b_med, color=b_dist_line, linestyle="-.", linewidth=2.0, label=f"{baseline_label} Median (£{b_med:,.2f})")
     ax1.axvline(p_med, color=p_dist_line, linestyle="-", linewidth=2.3, label=f"{primary_label} Median (£{p_med:,.2f})")
     if has_sota:
@@ -6101,8 +6686,6 @@ def _add_era_block_dividers(ax: Any, min_era: int, max_era: int) -> None:
 
 def _add_era_envelope_legend(ax: Any, *, has_interpolated: bool, purple: str, blue: str, deep_blue: str, orange: str, deep_orange: str) -> None:
     """Attach the right-hand legend for the directional era error envelope chart."""
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import Patch
 
     legend_handles = [
         Line2D([], [], color=purple, linestyle=":", linewidth=2.3, label="Data points per era"),
@@ -6130,8 +6713,6 @@ def plot_era_error_envelope(
     save_path: Optional[Any] = None,
 ) -> pd.DataFrame:
     """Plot the directional error envelope across Numerai eras with max overforecast/underforecast peak callouts."""
-    import matplotlib.pyplot as plt
-    from matplotlib.ticker import FuncFormatter
 
     PURPLE, BLUE, DEEP_BLUE, ORANGE, DEEP_ORANGE = "#7446A5", "#5C9ED6", "#1d4ed8", "#EEA04B", "#c2410c"
     envelope_df = compute_era_error_envelope(y_true, y_pred, eras)
@@ -6423,9 +7004,6 @@ def plot_error_bin_waterfall(
     save_path: Optional[Any] = None,
 ) -> None:
     """Plot a 2-panel Error-Bin Waterfall (Overall step-down + Financial Quarter diverging stacked bars)."""
-    import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import Patch
 
     PURPLE = "#7446A5"
     GREEN = "#10b981"
@@ -6600,11 +7178,9 @@ def _apply_clean_residual_axes_style(ax: Any) -> None:
     """Apply CAVU flight-deck horizontal grey gridlines and clean top/right spine removal."""
     ax.yaxis.grid(True, color="grey", alpha=0.25)
     ax.set_axisbelow(True)
-    try:
-        import seaborn as sns
-
+    if sns is not None:
         sns.despine(ax=ax)
-    except ImportError:
+    else:
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
 
@@ -6759,7 +7335,6 @@ def _plot_residual_bin_boxplots(
     prefix_path: Optional[Path],
 ) -> None:
     """Plot residual boxplots by actual target bin for each model variant."""
-    import matplotlib.pyplot as plt
 
     n_models = len(extracted_preds)
     is_discrete_target = 2 <= len(unique_actuals) <= 10
@@ -6830,7 +7405,6 @@ def _plot_decile_calibration_and_era_mae(
     prefix_path: Optional[Path],
 ) -> None:
     """Plot decile calibration curve stacked above per-era MAE trend."""
-    import matplotlib.pyplot as plt
 
     fig2, (ax_cal, ax_mae) = plt.subplots(2, 1, figsize=(13.5, 8.2))
     overall_actual_mean = float(np.mean(actual_all[finite_actual])) if np.any(finite_actual) else 0.5
@@ -6976,7 +7550,6 @@ def plot_residuals_vs_actual(
     save_path: Optional[Any] = None,
 ) -> None:
     """Plot side-by-side Residuals vs Actual scatter panels (default green left, tuned orange right)."""
-    import matplotlib.pyplot as plt
 
     actual_all = np.asarray(y_true, dtype=np.float64).ravel()
     era_all, _ = _normalize_eras_for_grouping(eras)
@@ -7110,74 +7683,83 @@ def simulate_live_staking_scenarios(
     per_era_corr: pd.Series,
     *,
     per_era_mmc: Optional[pd.Series] = None,
+    per_era_fnc: Optional[pd.Series] = None,
     mmc_is_proxy: bool = True,
+    neutral_churn: Optional[Union[float, pd.Series]] = None,
     total_capital: float = DEFAULT_START_CAPITAL_GBP,
     settlement_rounds: int = CLASSIC_SETTLEMENT_ROUNDS,
-    weekly_concurrent_rounds: int = CLASSIC_CONCURRENT_ROUNDS,
+    weekly_concurrent_rounds: float = CLASSIC_WEEKLY_EFFECTIVE_ROUNDS,
     conservative_payout_factor: float = LIVE_PAYOUT_FACTOR,
     live_payout_factor: float = LIVE_PAYOUT_FACTOR,
-    bmc_proxy_haircut: float = 1.0,
-    payout_rule: str = "r1393",
+    bmc_proxy_haircut: float = REALISTIC_BMC_PROXY_HAIRCUT,
+    payout_rule: str = "r1399",
     n_sims: int = 500,
     block_size: int = 12,
     random_state: int = 42,
     title: str = "Model",
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
     retain_paths: bool = False,
-) -> Dict[str, Any]:
-    """Run dual-scenario realistic live staking simulations (Conservative Floor vs. Realistic Live Estimate).
-
-    Uses `payout_rule='r1393'` (current Numerai rules applied counterfactually) and single-haircut
-    `LIVE_PAYOUT_FACTOR` by default, plus textbook (`payout_factor=1.0`) and `pre_1393` sensitivity runs.
-    """
+) -> LiveStakingScenarioBundle:
+    """Run dual-scenario realistic live staking simulations (Score-Only Floor vs. Realistic Live vs. V3 Contract Reference)."""
     eff_haircut = float(bmc_proxy_haircut) if bool(mmc_is_proxy) else 1.0
     haircutted_mmc: Optional[pd.Series] = None
     if per_era_mmc is not None and len(pd.Series(per_era_mmc).dropna()) > 0:
         haircutted_mmc = pd.Series(per_era_mmc, dtype=np.float64) * eff_haircut
         haircutted_mmc.name = "bmc_proxy" if bool(mmc_is_proxy) else "mmc"
 
+    r_val = float(weekly_concurrent_rounds)
     cons_basis = StakingBasis(
         payout_rule=payout_rule,
         payout_factor=float(conservative_payout_factor),
         mmc_haircut=0.0,
         use_mmc=False,
-        concurrent_rounds=int(weekly_concurrent_rounds),
+        concurrent_rounds=r_val,
         settlement_rounds=int(settlement_rounds),
-        label=f"Score-Only {payout_rule.upper()} (CORR only, PF={conservative_payout_factor:g})",
+        use_fnc_as_ncorr=True,
+        label=f"Score-Only {payout_rule.upper()} (CORR/FNC only, PF={conservative_payout_factor:g}, R={r_val:g})",
     )
     live_basis = StakingBasis(
         payout_rule=payout_rule,
         payout_factor=float(live_payout_factor),
         mmc_haircut=eff_haircut,
         use_mmc=True,
-        concurrent_rounds=int(weekly_concurrent_rounds),
+        concurrent_rounds=r_val,
         settlement_rounds=int(settlement_rounds),
-        label=f"Conservative {payout_rule.upper()} (PF={live_payout_factor:g}, {eff_haircut:g}x MMC)",
+        use_fnc_as_ncorr=True,
+        apply_haircut_to_proxy_only=True,
+        label=f"Realistic Live {payout_rule.upper()} (PF={live_payout_factor:g}, {eff_haircut:g}x {'BMC proxy' if mmc_is_proxy else 'MMC'}, R={r_val:g})",
     )
     textbook_basis = StakingBasis(
         payout_rule=payout_rule,
         payout_factor=DEFAULT_PAYOUT_FACTOR,
         mmc_haircut=1.0,
         use_mmc=True,
-        concurrent_rounds=int(weekly_concurrent_rounds),
+        concurrent_rounds=r_val,
         settlement_rounds=int(settlement_rounds),
-        label=f"Textbook {payout_rule.upper()} (PF=1.0, 1.0x MMC)",
+        use_fnc_as_ncorr=True,
+        apply_haircut_to_proxy_only=False,
+        label=f"V3 Contract {payout_rule.upper()} (PF=1.0, 1.0x MMC, R={r_val:g})",
     )
 
     cons_pnl = simulate_variant_pnl(
         per_era_corr,
         basis=cons_basis,
         per_era_mmc=None,
+        per_era_fnc=per_era_fnc,
         mmc_is_proxy=False,
+        neutral_churn=neutral_churn,
         total_capital=total_capital,
         era_dates=era_dates,
     )
     cons_mc = simulate_stake_pnl_monte_carlo(
         per_era_corr,
         per_era_mmc=None,
+        per_era_fnc=per_era_fnc,
+        use_fnc_as_ncorr=True,
         mmc_is_proxy=False,
+        neutral_churn=neutral_churn,
         total_capital=total_capital,
-        concurrent_rounds=weekly_concurrent_rounds,
+        concurrent_rounds=r_val,
         settlement_rounds=settlement_rounds,
         payout_factor=conservative_payout_factor,
         payout_rule=payout_rule,
@@ -7185,7 +7767,7 @@ def simulate_live_staking_scenarios(
         n_sims=n_sims,
         block_size=block_size,
         random_state=random_state,
-        title=f"{title} [Conservative Floor]",
+        title=f"{title} [Score-Only Floor]",
         era_dates=era_dates,
         retain_paths=retain_paths,
     )
@@ -7194,16 +7776,21 @@ def simulate_live_staking_scenarios(
         per_era_corr,
         basis=live_basis,
         per_era_mmc=per_era_mmc,
+        per_era_fnc=per_era_fnc,
         mmc_is_proxy=bool(mmc_is_proxy),
+        neutral_churn=neutral_churn,
         total_capital=total_capital,
         era_dates=era_dates,
     )
     live_mc = simulate_stake_pnl_monte_carlo(
         per_era_corr,
         per_era_mmc=haircutted_mmc,
+        per_era_fnc=per_era_fnc,
+        use_fnc_as_ncorr=True,
         mmc_is_proxy=bool(mmc_is_proxy),
+        neutral_churn=neutral_churn,
         total_capital=total_capital,
-        concurrent_rounds=weekly_concurrent_rounds,
+        concurrent_rounds=r_val,
         settlement_rounds=settlement_rounds,
         payout_factor=live_payout_factor,
         payout_rule=payout_rule,
@@ -7220,7 +7807,9 @@ def simulate_live_staking_scenarios(
         per_era_corr,
         basis=textbook_basis,
         per_era_mmc=per_era_mmc,
+        per_era_fnc=per_era_fnc,
         mmc_is_proxy=bool(mmc_is_proxy),
+        neutral_churn=neutral_churn,
         total_capital=total_capital,
         era_dates=era_dates,
     )
@@ -7234,7 +7823,7 @@ def simulate_live_staking_scenarios(
             payout_factor=float(live_payout_factor),
             conservative_payout_factor=float(conservative_payout_factor),
             bmc_haircut=float(eff_haircut),
-            concurrent_rounds=int(weekly_concurrent_rounds),
+            concurrent_rounds=r_val,
             settlement_rounds=int(settlement_rounds),
             mmc_is_proxy=bool(mmc_is_proxy),
         ),
@@ -7265,7 +7854,7 @@ def build_live_staking_scenarios_df(
             "realistic_live_mc_median_gbp": round(float(l_mc["mc_median_final_stake"]), 2),
             "payout_factor": round(float(m["payout_factor"]), 2),
             "bmc_haircut": round(float(m["bmc_haircut"]), 2),
-            "concurrent_rounds": int(m["concurrent_rounds"]),
+            "concurrent_rounds": round(float(m["concurrent_rounds"]), 2),
         })
     return pd.DataFrame(rows)
 
@@ -7418,12 +8007,12 @@ def _compute_live_round_metrics_for_row(
     live_round_12e_corr = float(np.nan)
     live_round_12e_pos_pct = float(np.nan)
     if len(era_s) >= round_len:
-        rolling_round_sums = era_s.rolling(window=round_len, min_periods=round_len).sum().dropna()
-        if len(rolling_round_sums) > 0:
-            live_round_12e_corr = round(float(rolling_round_sums.mean()), 4)
-            live_round_12e_pos_pct = round(float((rolling_round_sums > 0.0).mean() * 100.0), 1)
+        rolling_round_means = era_s.rolling(window=round_len, min_periods=round_len).mean().dropna()
+        if len(rolling_round_means) > 0:
+            live_round_12e_corr = round(float(rolling_round_means.mean()), 4)
+            live_round_12e_pos_pct = round(float((rolling_round_means > 0.0).mean() * 100.0), 1)
     elif np.isfinite(val_corr):
-        live_round_12e_corr = round(float(val_corr * float(round_len)), 4)
+        live_round_12e_corr = round(float(val_corr), 4)
 
     return {
         "per_era_mean_return_pct": per_era_mean_return_pct,
@@ -7431,6 +8020,7 @@ def _compute_live_round_metrics_for_row(
         "live_round_profit_gbp": live_round_profit_gbp,
         "live_rounds_span": live_rounds_span,
         "live_round_12e_corr": live_round_12e_corr,
+        "rolling_12e_mean_corr": live_round_12e_corr,
         "live_round_12e_pos_pct": live_round_12e_pos_pct,
     }
 
@@ -7505,7 +8095,15 @@ def build_executive_scorecard_tables(
         "live_rounds_span",
     ]
     optional_money_cols = (
+        "cagr_pct",
+        "excess_over_risk_free_gbp",
+        "wallet_sharpe_ann",
+        "wallet_sortino_ann",
+        "calmar_ratio",
+        "win_rate_pct",
+        "profit_factor",
         "pnl_basis",
+        "v3_contract_end_capital",
         "textbook_end_capital",
         "textbook_per_era_mean_return_pct",
         "pre_1393_end_capital",
@@ -7627,11 +8225,12 @@ def display_compact_dataframe(
         "display.expand_frame_repr",
         False,
     ):
-        try:
-            from IPython.display import display as ipython_display
-
-            ipython_display(df)
-        except Exception:
+        if ipython_display is not None:
+            try:
+                ipython_display(df)
+            except Exception:
+                print(df.to_string(index=False))
+        else:
             print(df.to_string(index=False))
 
 
@@ -7662,10 +8261,22 @@ def export_winner_scorecard_json(
     money_keys = (
         "end_capital",
         "total_return_pct",
+        "cagr_pct",
+        "risk_free_end_capital_gbp",
+        "excess_over_risk_free_gbp",
+        "wallet_sharpe_ann",
+        "wallet_sortino_ann",
+        "calmar_ratio",
+        "win_rate_pct",
+        "profit_factor",
         "money_drawdown_pct",
         "max_drawdown_gbp",
         "worst_round_gbp",
         "tuw_max_eras",
+        "pnl_basis",
+        "v3_contract_end_capital",
+        "score_only_gbp",
+        "n_validation_eras",
     )
     science_keys = (
         "train_corr",
@@ -7673,8 +8284,12 @@ def export_winner_scorecard_json(
         "corr_gap",
         "validation_sharpe",
         "validation_lo_sharpe",
+        "annualized_lo_sharpe",
+        "era_sortino",
         "validation_psr",
+        "validation_psr_lo",
         "validation_dsr",
+        "validation_dsr_lo",
         "sanity_status",
     )
     diagnostics_keys = (
@@ -7754,7 +8369,6 @@ def plot_residuals_vs_actual_scatter(
     save_path: Optional[Any] = None,
 ) -> None:
     """Plot side-by-side Residuals vs Actual scatter charts with a dashed y=0 reference line."""
-    import matplotlib.pyplot as plt
 
     if not predictions_by_model:
         return
@@ -7824,7 +8438,6 @@ def plot_model_diagnostics_summary(
     save_path: Optional[Any] = None,
 ) -> None:
     """Plot a NaN-safe 2x2 horizontal diagnostic dashboard from the Layer 3 diagnostics table."""
-    import matplotlib.pyplot as plt
 
     if diagnostics_df is None or diagnostics_df.empty:
         return
@@ -7911,7 +8524,6 @@ def plot_numerai_residual_diagnostics(
     save_path: Optional[Any] = None,
 ) -> pd.DataFrame:
     """Numerai-adapted residual & tail diagnostics computed strictly per-era (Decile Calibration, Era CORR Timeline, Tail Conviction Buckets)."""
-    import matplotlib.pyplot as plt
 
     if not predictions_by_model:
         return pd.DataFrame()
@@ -8063,226 +8675,6 @@ def plot_numerai_residual_diagnostics(
     return summary_df
 
 
-def plot_cumulative_validation_corr(
-    results_by_variant: Mapping[str, Mapping[str, Any]],
-    *,
-    best_variant_name: Optional[str] = None,
-    title: str = "Cumulative Validation CORR Across Variants",
-    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
-    save_path: Optional[Any] = None,
-) -> pd.DataFrame:
-    """Plot Cumulative Validation CORR across all variants with the Train-CV-Locked Winner highlighted."""
-    import matplotlib.pyplot as plt
-
-    if not results_by_variant:
-        raise ValueError("results_by_variant must contain at least one variant.")
-
-    cum_cols: Dict[str, pd.Series] = {}
-    sharpe_map: Dict[str, float] = {}
-    for variant_name, entry in results_by_variant.items():
-        era_s = _extract_variant_era_corrs(entry)
-        if len(era_s) == 0:
-            continue
-        cum_cols[str(variant_name)] = era_s.cumsum()
-        if isinstance(entry, Mapping) and "validation_sharpe" in entry and np.isfinite(float(entry["validation_sharpe"])):
-            sharpe_map[str(variant_name)] = float(entry["validation_sharpe"])
-        else:
-            sharpe_map[str(variant_name)] = float(sharpe_ratio(era_s))
-
-    if not cum_cols:
-        return pd.DataFrame()
-
-    cum_df = pd.DataFrame(cum_cols).sort_index()
-    x_pos = np.arange(len(cum_df), dtype=np.int64)
-    era_labels = cum_df.index.astype(str).to_numpy()
-    tick_step = max(1, len(x_pos) // 10)
-    model_colors = get_distinct_model_colors(list(cum_df.columns), winner_name=best_variant_name)
-    model_styles = get_distinct_model_styles(list(cum_df.columns), winner_name=best_variant_name)
-
-    fig, ax = plt.subplots(figsize=(14.5, 5.2), facecolor="white")
-    ax.set_facecolor("white")
-    ax.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.2, alpha=0.85, zorder=2)
-
-    for variant_name in cum_df.columns:
-        is_winner = best_variant_name is not None and str(variant_name) == str(best_variant_name)
-        color = model_colors[variant_name]
-        linestyle = model_styles[variant_name]
-        y_vals = cum_df[variant_name].to_numpy(dtype=np.float64)
-        final_val = float(y_vals[-1]) if len(y_vals) else 0.0
-        lbl_prefix = "[WINNER] " if is_winner else ""
-        ax.plot(
-            x_pos,
-            y_vals,
-            color=color,
-            linestyle=linestyle,
-            linewidth=2.6 if is_winner else 1.8,
-            alpha=1.0 if is_winner else 0.85,
-            zorder=5 if is_winner else 3,
-            label=f"{lbl_prefix}{variant_name} (SR {sharpe_map[variant_name]:.2f}, End {final_val:+.2f})",
-        )
-        if is_winner and len(x_pos) > 0:
-            ax.scatter([x_pos[-1]], [final_val], color=color, edgecolors="white", s=60, zorder=6)
-
-    ax.set_xticks(x_pos[::tick_step])
-    ax.set_xticklabels(era_labels[::tick_step], rotation=40, ha="right", fontsize=8.5)
-    ax.set_xlabel("Validation Era")
-    ax.set_ylabel("Cumulative Numerai CORR")
-    ax.set_title(title, fontsize=12.5, fontweight="bold", pad=10)
-    _shade_financial_quarters(ax, x_pos, era_dates=era_dates, era_ids=cum_df.index.to_numpy())
-    ax.grid(axis="y", color="#e2e8f0", linewidth=0.8)
-    ax.set_axisbelow(True)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.6)
-
-    fig.tight_layout()
-    if save_path is not None:
-        out_path = Path(save_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(out_path, dpi=140)
-    plt.show()
-    plt.close(fig)
-    del fig
-    gc.collect()
-    return cum_df
-
-
-def plot_rolling_validation_corr(
-    per_era_corr: pd.Series,
-    *,
-    window: int = 20,
-    comparison_corrs: Optional[Mapping[str, pd.Series]] = None,
-    title: str = "Rolling 20-Era Validation CORR",
-    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
-    save_path: Optional[Any] = None,
-) -> pd.Series:
-    """Plot a Rolling 20-Era Validation CORR chart with `y=0` reference and positive/negative regime shading."""
-    import matplotlib.pyplot as plt
-
-    corr_s = pd.Series(per_era_corr, dtype=np.float64).dropna().sort_index()
-    if len(corr_s) == 0:
-        return pd.Series(dtype=np.float64)
-
-    req_window = max(2, int(window))
-    eff_window = min(req_window, len(corr_s))
-    min_p = eff_window if len(corr_s) >= req_window else max(1, eff_window // 2)
-    rolling_s = corr_s.rolling(window=eff_window, min_periods=min_p).mean().dropna()
-    if len(rolling_s) == 0:
-        rolling_s = corr_s.expanding(min_periods=1).mean()
-
-    x_pos = np.arange(len(rolling_s), dtype=np.int64)
-    y_vals = rolling_s.to_numpy(dtype=np.float64)
-    era_labels = rolling_s.index.astype(str).to_numpy()
-    tick_step = max(1, len(x_pos) // 10)
-    overall_mean = float(corr_s.mean())
-    pos_window_pct = float(np.mean(y_vals > 0.0) * 100.0)
-    latest_val = float(y_vals[-1])
-    min_idx = int(np.argmin(y_vals))
-    min_val = float(y_vals[min_idx])
-    min_era = era_labels[min_idx]
-
-    fig, ax = plt.subplots(figsize=(14.5, 5.4), facecolor="white")
-    ax.set_facecolor("white")
-
-    # Optional subtle overlays of non-winner variants
-    all_plotted_vals: List[np.ndarray] = [y_vals]
-    if comparison_corrs:
-        comp_names = list(comparison_corrs.keys())
-        sec_colors = get_distinct_model_colors(comp_names)
-        sec_styles = get_distinct_model_styles(comp_names)
-        for v_name, v_series in comparison_corrs.items():
-            v_clean = pd.Series(v_series, dtype=np.float64).dropna().sort_index()
-            if len(v_clean) == 0:
-                continue
-            v_roll = v_clean.rolling(window=eff_window, min_periods=min_p).mean().reindex(rolling_s.index)
-            if v_roll.notna().any():
-                v_arr = v_roll.to_numpy(dtype=np.float64)
-                all_plotted_vals.append(v_arr[np.isfinite(v_arr)])
-                ax.plot(
-                    x_pos,
-                    v_arr,
-                    color=sec_colors[v_name],
-                    linestyle=sec_styles[v_name] if sec_styles[v_name] != "-" else "--",
-                    linewidth=1.35,
-                    alpha=0.72,
-                    zorder=2,
-                    label=f"{v_name} ({eff_window}-era roll)",
-                )
-
-    ax.axhline(0.0, color="#0f172a", linestyle="--", linewidth=1.5, zorder=3, label="Zero Edge (0.0)")
-    ax.axhline(
-        overall_mean,
-        color="#475569",
-        linestyle=":",
-        linewidth=1.3,
-        zorder=3,
-        label=f"Full-Period Mean ({overall_mean:+.4f})",
-    )
-    ax.fill_between(x_pos, 0.0, y_vals, where=(y_vals >= 0.0), interpolate=True, color="#10b981", alpha=0.28, zorder=2)
-    ax.fill_between(x_pos, 0.0, y_vals, where=(y_vals < 0.0), interpolate=True, color="#ef4444", alpha=0.28, zorder=2)
-    ax.plot(x_pos, y_vals, color="#1d4ed8", linewidth=2.2, zorder=4, label=f"Winner Rolling {eff_window}-Era CORR")
-
-    # Highlight lowest rolling regime trough
-    ax.scatter([min_idx], [min_val], color="#b91c1c", edgecolors="white", s=65, zorder=6)
-    x_off = 10 if min_idx < 0.70 * len(x_pos) else -10
-    ha_min = "left" if x_off > 0 else "right"
-    ax.annotate(
-        f"Trough: {min_val:+.4f} @ Era {min_era}",
-        xy=(min_idx, min_val),
-        xytext=(x_off, -18),
-        textcoords="offset points",
-        ha=ha_min,
-        va="top",
-        fontsize=8.3,
-        fontweight="bold",
-        color="#991b1b",
-        bbox={"boxstyle": "round,pad=0.25", "facecolor": "#fef2f2", "edgecolor": "#dc2626", "alpha": 0.94},
-        arrowprops={"arrowstyle": "->", "color": "#b91c1c", "linewidth": 1.1},
-        zorder=7,
-    )
-
-    combined_vals = np.concatenate([a for a in all_plotted_vals if len(a) > 0])
-    y_min_all = min(float(np.min(combined_vals)), 0.0)
-    y_max_all = max(float(np.max(combined_vals)), 0.0)
-    y_span = max(y_max_all - y_min_all, 0.02)
-    ax.set_ylim(y_min_all - 0.25 * y_span, y_max_all + 0.18 * y_span)
-
-    ax.set_xticks(x_pos[::tick_step])
-    ax.set_xticklabels(era_labels[::tick_step], rotation=40, ha="right", fontsize=8.5)
-    ax.set_xlabel("Validation Era")
-    ax.set_ylabel(f"Rolling {eff_window}-Era Mean CORR")
-    _shade_financial_quarters(ax, x_pos, era_dates=era_dates, era_ids=rolling_s.index.to_numpy())
-    ax.grid(axis="y", color="#e2e8f0", linewidth=0.8)
-    ax.set_axisbelow(True)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.4)
-
-    fig.suptitle(title, fontsize=13.0, fontweight="bold", y=0.98)
-    fig.text(
-        0.5,
-        0.925,
-        f"Window: {eff_window} eras  |  Positive Windows: {pos_window_pct:.1f}%  |  "
-        f"Overall Mean: {overall_mean:+.4f}  |  Latest {eff_window}-Era: {latest_val:+.4f}  |  Worst Trough: {min_val:+.4f} (@ Era {min_era})",
-        ha="center",
-        va="top",
-        fontsize=8.9,
-        fontweight="bold",
-        color="#334155",
-        bbox={"boxstyle": "round,pad=0.30", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1"},
-    )
-    fig.subplots_adjust(left=0.07, right=0.97, top=0.83, bottom=0.17)
-    if save_path is not None:
-        out_path = Path(save_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(out_path, dpi=140)
-    plt.show()
-    plt.close(fig)
-    del fig
-    gc.collect()
-    return rolling_s
-
-
 def _extract_variant_predictions(entry: Any) -> np.ndarray:
     """Extract a 1D float64 prediction array from either a result dict or raw array-like."""
     raw = entry["validation_preds"] if isinstance(entry, Mapping) and "validation_preds" in entry else entry
@@ -8329,7 +8721,6 @@ def plot_top2_residuals_vs_actual(
     save_path: Optional[Any] = None,
 ) -> pd.DataFrame:
     """Plot a clean CAVU flight-deck style side-by-side Residuals vs. Actual Target comparison for the top 2 variants."""
-    import matplotlib.pyplot as plt
 
     del eras  # Accepted for signature parity with plot_residual_diagnostics
     actual_all = np.asarray(y_true, dtype=np.float64).ravel()
@@ -8571,10 +8962,6 @@ def plot_interpretability_share_and_groups(
     """Plot 3D-ii (% of Features Cumulative Importance) and 3D-iii (Feature Group Distribution by Gain/Importance)."""
     if not share_summary or int(share_summary.get("n_total_features", 0)) == 0:
         return
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        plt = None
 
     group_df = share_summary.get("group_summary_df")
     if isinstance(group_df, pd.DataFrame) and not group_df.empty:
@@ -8839,11 +9226,6 @@ def plot_candidate_timing_analysis(
         title="5B. Candidate Scoring & Fit Timing Summary (seconds; Suggested Timeout = max(60s, Q3 + 3*IQR, 2*P95)):",
     )
 
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        return summary_df
-
     for model_name, t_df in timing_records.items():
         if not isinstance(t_df, pd.DataFrame) or t_df.empty:
             continue
@@ -8967,11 +9349,14 @@ def compute_variant_mmc_and_scenarios(
     target_col: str,
     val_era_dates: Optional[pd.Series],
     random_state: int,
-) -> Tuple[str, Optional[pd.Series], Dict[str, Any]]:
-    """Compute per-era MMC/BMC contribution and dual-scenario live staking results for one variant."""
+    neutral_churn: Optional[Union[float, pd.Series]] = None,
+    headline_basis: StakingBasis = DEFAULT_HEADLINE_STAKING_BASIS,
+) -> Tuple[str, Optional[pd.Series], LiveStakingScenarioBundle]:
+    """Compute per-era MMC/BMC contribution and dual-scenario live staking results for one variant on `headline_basis`."""
     staking_is_proxy = bool(contrib_info["mmc_is_proxy"])
     v_entry = results_by_variant[variant_name]
     v_era_corrs = v_entry["validation_era_corrs"]
+    v_era_fnc = v_entry.get("fnc_era_corrs")
     v_preds = v_entry.get("validation_preds")
     if v_preds is not None:
         v_era_contrib = compute_per_era_mmc(
@@ -8988,14 +9373,16 @@ def compute_variant_mmc_and_scenarios(
     v_scenarios = simulate_live_staking_scenarios(
         v_era_corrs,
         per_era_mmc=v_era_contrib,
+        per_era_fnc=v_era_fnc if bool(getattr(headline_basis, "use_fnc_as_ncorr", False)) else None,
         mmc_is_proxy=staking_is_proxy,
+        neutral_churn=neutral_churn,
         total_capital=DEFAULT_START_CAPITAL_GBP,
-        settlement_rounds=CLASSIC_SETTLEMENT_ROUNDS,
-        weekly_concurrent_rounds=CLASSIC_CONCURRENT_ROUNDS,
-        conservative_payout_factor=LIVE_PAYOUT_FACTOR,
-        live_payout_factor=LIVE_PAYOUT_FACTOR,
-        bmc_proxy_haircut=1.0,
-        payout_rule=DEFAULT_HEADLINE_STAKING_BASIS.payout_rule,
+        settlement_rounds=int(headline_basis.settlement_rounds),
+        weekly_concurrent_rounds=float(headline_basis.concurrent_rounds),
+        conservative_payout_factor=float(headline_basis.payout_factor),
+        live_payout_factor=float(headline_basis.payout_factor),
+        bmc_proxy_haircut=float(headline_basis.mmc_haircut),
+        payout_rule=str(headline_basis.payout_rule),
         n_sims=500,
         block_size=12,
         random_state=random_state,
@@ -9085,7 +9472,6 @@ def compute_diebold_mariano_against_baseline(
     baseline_name: str,
 ) -> pd.DataFrame:
     """Compute paired era-level Diebold-Mariano z-stat and two-sided p-value of each model vs. `baseline_name`."""
-    from scipy.stats import norm
 
     if baseline_name not in era_corrs_by_variant:
         return pd.DataFrame(columns=["variant", "baseline", "n_eras", "mean_diff", "dm_stat", "p_value"])
@@ -9122,7 +9508,6 @@ def compute_residual_acf_ljungbox(
     max_lag: int = 6,
 ) -> Dict[str, Any]:
     """Compute lag-1..max_lag residual autocorrelation and Ljung-Box p-value on era-mean residuals."""
-    from statsmodels.stats.diagnostic import acorr_ljungbox
 
     s = pd.Series(era_residuals, dtype=np.float64).dropna()
     eff_lag = min(max(1, int(max_lag)), max(1, len(s) // 3))
@@ -9173,224 +9558,6 @@ def is_extreme_unit_test_bound(variant_name: Any, entry: Optional[Mapping[str, A
     return False
 
 
-def _resolve_reference_ladder_style(name: str, *, best_variant_name: str) -> Tuple[str, str, float, int]:
-    """Return (color, linestyle, linewidth, zorder) for a curve on the 5-rung reference ladder."""
-    low = name.lower()
-    if name == best_variant_name:
-        return ("#1d4ed8", "-", 2.8, 6)
-    if "calibrated noisy oracle" in low:
-        return ("#059669", "-.", 2.1, 5)
-    if "sota benchmark ceiling" in low or "v6 benchmark ceiling" in low:
-        return ("#0d9488", ":", 2.1, 5)
-    if "randomshuffle" in low:
-        return ("#64748b", "--", 1.8, 3)
-    if "calibrated slow-bleed" in low:
-        return ("#d97706", "--", 2.0, 4)
-    if "v6 regime-inverted" in low:
-        return ("#dc2626", ":", 2.0, 4)
-    return ("#7c3aed", "-", 1.6, 3)
-
-
-def plot_reference_ladder_pnl_overlay(
-    stake_pnl_by_variant: Mapping[str, Mapping[str, Any]],
-    *,
-    best_variant_name: str,
-    title: str = "5-Rung Reference Ladder — Staking P&L (£1,000 Start, Realistic Live)",
-    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
-    save_path: Optional[Any] = None,
-    include_variants: Optional[Sequence[str]] = None,
-    log_scale: bool = False,
-    log_floor_gbp: float = 1.0,
-) -> pd.DataFrame:
-    """Plot a clean-scale £ equity-curve overlay comparing plural elite ceilings, singular winner, noise floor, and slow-bleed floors."""
-    import matplotlib.pyplot as plt
-    from matplotlib.ticker import FuncFormatter, NullFormatter
-
-    if not stake_pnl_by_variant:
-        raise ValueError("stake_pnl_by_variant must contain at least one variant.")
-
-    if include_variants is not None:
-        ordered_names = [
-            v for v in include_variants
-            if v in stake_pnl_by_variant and not is_extreme_unit_test_bound(v)
-        ]
-    else:
-        ordered_names = [
-            v for v in stake_pnl_by_variant.keys()
-            if not is_extreme_unit_test_bound(v)
-        ]
-
-    if not ordered_names:
-        return pd.DataFrame()
-
-    fig, ax = plt.subplots(figsize=(14.5, 5.6), facecolor="white")
-    ax.set_facecolor("white")
-
-    eq_cols: Dict[str, pd.Series] = {}
-    first_eq = None
-    for name in ordered_names:
-        pnl = stake_pnl_by_variant[name]
-        eq = pnl.get("equity_curve")
-        if eq is None or len(eq) == 0:
-            continue
-        eq_s = pd.Series(eq, dtype=np.float64)
-        eq_cols[name] = eq_s
-        if first_eq is None:
-            first_eq = eq_s
-
-    if not eq_cols or first_eq is None:
-        plt.close(fig)
-        return pd.DataFrame()
-
-    eq_df = pd.DataFrame(eq_cols)
-    x_pos = np.arange(len(eq_df), dtype=np.int64)
-    era_labels = eq_df.index.astype(str).to_numpy()
-    tick_step = max(1, len(x_pos) // 10)
-    start_cap = float(stake_pnl_by_variant[ordered_names[0]].get("start_capital", 1000.0))
-    ax.axhline(start_cap, color="#0f172a", linestyle=":", linewidth=1.1, alpha=0.7, zorder=2)
-
-    floor_clip = max(float(log_floor_gbp), 1e-6)
-    for name in eq_df.columns:
-        color, linestyle, lw, zord = _resolve_reference_ladder_style(name, best_variant_name=best_variant_name)
-        y_vals = eq_df[name].to_numpy(dtype=np.float64)
-        end_val = float(y_vals[-1]) if len(y_vals) else start_cap
-        ret_pct = ((end_val / max(start_cap, 1e-9)) - 1.0) * 100.0
-        plot_y = np.maximum(y_vals, floor_clip) if log_scale else y_vals
-        prefix = "[MODEL] " if name == best_variant_name else ""
-        ax.plot(
-            x_pos,
-            plot_y,
-            color=color,
-            linestyle=linestyle,
-            linewidth=lw,
-            alpha=0.95 if name == best_variant_name else 0.88,
-            zorder=zord,
-            label=f"{prefix}{name} (£{end_val:,.0f}, {ret_pct:+.1f}%)",
-        )
-        if name == best_variant_name and len(x_pos) > 0:
-            ax.scatter([x_pos[-1]], [float(plot_y[-1])], color=color, edgecolors="white", s=65, zorder=7)
-
-    ax.set_xticks(x_pos[::tick_step])
-    ax.set_xticklabels(era_labels[::tick_step], rotation=40, ha="right", fontsize=8.5)
-    if log_scale:
-        ax.set_yscale("log")
-        ax.set_ylim(bottom=max(floor_clip * 0.8, 0.5))
-        ax.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
-        ax.yaxis.set_minor_formatter(NullFormatter())
-    else:
-        ax.yaxis.set_major_formatter(FuncFormatter(_format_gbp_tick))
-    ax.set_xlabel("Validation Era")
-    ax.set_ylabel("Wallet Equity (£)")
-    ax.set_title(title, fontsize=12.5, fontweight="bold", pad=10)
-    _shade_financial_quarters(ax, x_pos, era_dates=era_dates, era_ids=eq_df.index.to_numpy())
-    ax.grid(axis="y", color="#e2e8f0", linewidth=0.8)
-    ax.set_axisbelow(True)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.93, fontsize=8.5)
-
-    fig.tight_layout()
-    if save_path is not None:
-        fig.savefig(save_path, dpi=180, bbox_inches="tight")
-    plt.show()
-    plt.close(fig)
-    return eq_df
-
-
-def _is_noisy_or_floor_variant(name: str) -> bool:
-    """Return True for noise-floor, slow-bleed, regime-inverted, or extreme bound variants."""
-    if is_extreme_unit_test_bound(name):
-        return True
-    low = str(name).lower()
-    return any(tok in low for tok in ("noise floor", "slow-bleed", "regime-inverted", "randomshuffle", "v6 benchmark ceiling [empirical]"))
-
-
-def plot_per_era_returns_overlay(
-    stake_pnl_by_variant: Mapping[str, Mapping[str, Any]],
-    *,
-    best_variant_name: str,
-    title: str = "Per-Era Simulated Returns (%) — Models & Benchmarks (Excl. Noise/Floors)",
-    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
-    save_path: Optional[Any] = None,
-    include_variants: Optional[Sequence[str]] = None,
-    null_band: Optional[Tuple[float, float]] = None,
-) -> pd.DataFrame:
-    """Plot per-era percentage returns across models and non-noisy benchmarks."""
-    import matplotlib.pyplot as plt
-
-    if not stake_pnl_by_variant:
-        raise ValueError("stake_pnl_by_variant must contain at least one variant.")
-
-    pool = include_variants if include_variants is not None else list(stake_pnl_by_variant.keys())
-    ordered_names = [
-        v for v in pool
-        if v in stake_pnl_by_variant and not _is_noisy_or_floor_variant(v)
-    ]
-    if not ordered_names:
-        return pd.DataFrame()
-
-    ret_cols: Dict[str, pd.Series] = {}
-    for name in ordered_names:
-        pnl = stake_pnl_by_variant[name]
-        eq = pnl.get("equity_curve")
-        if eq is None or len(eq) == 0:
-            continue
-        start_cap = float(pnl.get("start_capital", 1000.0))
-        eq_s = pd.Series(eq, dtype=np.float64)
-        prev = eq_s.shift(1).fillna(start_cap)
-        ret_pct_s = np.where(prev.to_numpy() > 0.0, ((eq_s.to_numpy() / prev.to_numpy()) - 1.0) * 100.0, 0.0)
-        ret_cols[name] = pd.Series(ret_pct_s, index=eq_s.index, dtype=np.float64)
-
-    if not ret_cols:
-        return pd.DataFrame()
-
-    ret_df = pd.DataFrame(ret_cols)
-    fig, ax = plt.subplots(figsize=(14.5, 5.0), facecolor="white")
-    ax.set_facecolor("white")
-    x_pos = np.arange(len(ret_df), dtype=np.int64)
-    era_labels = ret_df.index.astype(str).to_numpy()
-    tick_step = max(1, len(x_pos) // 10)
-    ax.axhline(0.0, color="#0f172a", linestyle=":", linewidth=1.0, alpha=0.75, zorder=2)
-    if null_band is not None and len(null_band) == 2 and all(np.isfinite(v) for v in null_band):
-        lo_b, hi_b = float(min(null_band)), float(max(null_band))
-        ax.axhspan(lo_b, hi_b, color="#cbd5e1", alpha=0.35, zorder=1, label=f"Permutation Null 5–95% ({lo_b:+.3f}%..{hi_b:+.3f}%)")
-
-    for name in ret_df.columns:
-        color, linestyle, lw, zord = _resolve_reference_ladder_style(name, best_variant_name=best_variant_name)
-        y_vals = ret_df[name].to_numpy(dtype=np.float64)
-        mean_r = float(np.nanmean(y_vals)) if len(y_vals) else 0.0
-        prefix = "[MODEL] " if name == best_variant_name else ""
-        ax.plot(
-            x_pos,
-            y_vals,
-            color=color,
-            linestyle=linestyle,
-            linewidth=max(1.2, lw * 0.85),
-            alpha=0.9 if name == best_variant_name else 0.72,
-            zorder=zord,
-            label=f"{prefix}{name} (mean {mean_r:+.3f}%/era)",
-        )
-
-    ax.set_xticks(x_pos[::tick_step])
-    ax.set_xticklabels(era_labels[::tick_step], rotation=40, ha="right", fontsize=8.5)
-    ax.set_xlabel("Validation Era")
-    ax.set_ylabel("Per-Era Return (%)")
-    ax.set_title(title, fontsize=12.5, fontweight="bold", pad=10)
-    _shade_financial_quarters(ax, x_pos, era_dates=era_dates, era_ids=ret_df.index.to_numpy())
-    ax.grid(axis="y", color="#e2e8f0", linewidth=0.8)
-    ax.set_axisbelow(True)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.93, fontsize=8.5)
-
-    fig.tight_layout()
-    if save_path is not None:
-        fig.savefig(save_path, dpi=180, bbox_inches="tight")
-    plt.show()
-    plt.close(fig)
-    return ret_df
-
-
 def enrich_comparison_with_staking_basis(
     comparison_df: pd.DataFrame,
     model_results: Mapping[str, Mapping[str, Any]],
@@ -9398,21 +9565,25 @@ def enrich_comparison_with_staking_basis(
     best_variant_name: str,
     mmc_by_variant: Optional[Mapping[str, Optional[pd.Series]]] = None,
     neutral_churn_by_variant: Optional[Mapping[str, Optional[pd.Series]]] = None,
+    fnc_by_variant: Optional[Mapping[str, Optional[pd.Series]]] = None,
     staking_is_proxy: bool = True,
     val_era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
     y_validation: Optional[Union[pd.Series, np.ndarray]] = None,
     validation_eras: Optional[Union[pd.Series, np.ndarray]] = None,
+    ref_signal: Optional[Union[pd.Series, np.ndarray]] = None,
     headline_basis: StakingBasis = DEFAULT_HEADLINE_STAKING_BASIS,
+    v3_contract_basis: StakingBasis = STAKING_BASIS_V3_CONTRACT,
     total_capital: float = DEFAULT_START_CAPITAL_GBP,
     n_perm: int = 50,
     random_state: int = 42,
     verbose: bool = True,
 ) -> Tuple[pd.DataFrame, Dict[str, Dict[str, Any]], Optional[Dict[str, Any]], Dict[str, Any]]:
-    """Recompute every variant's £ metrics on one `StakingBasis`, add bands/sensitivity/null, and flag CV vs holdout disagreement."""
+    """Recompute every variant's £ metrics on one `StakingBasis`, add V3 Contract/Score-Only/Cash metrics, null, and CV-vs-holdout check."""
     out = comparison_df.copy()
     stake_pnl_by_variant: Dict[str, Dict[str, Any]] = {}
     mmc_map = mmc_by_variant or {}
     churn_map = neutral_churn_by_variant or {}
+    fnc_map = fnc_by_variant or {}
 
     null_summary: Optional[Dict[str, Any]] = None
     if (
@@ -9420,6 +9591,7 @@ def enrich_comparison_with_staking_basis(
         and validation_eras is not None
         and best_variant_name in model_results
         and "validation_preds" in model_results[best_variant_name]
+        and model_results[best_variant_name]["validation_preds"] is not None
         and int(n_perm) > 0
     ):
         null_summary = compute_staking_null(
@@ -9429,6 +9601,8 @@ def enrich_comparison_with_staking_basis(
             basis=headline_basis,
             total_capital=total_capital,
             era_dates=val_era_dates,
+            ref_signal=ref_signal,
+            mmc_is_proxy=staking_is_proxy,
             n_perm=int(n_perm),
             random_state=int(random_state),
         )
@@ -9437,15 +9611,30 @@ def enrich_comparison_with_staking_basis(
         v_name = str(out.loc[idx, "variant"])
         if v_name not in model_results or "validation_era_corrs" not in model_results[v_name]:
             continue
-        era_corrs = model_results[v_name]["validation_era_corrs"]
+        v_entry = model_results[v_name]
+        era_corrs = v_entry["validation_era_corrs"]
         v_mmc = mmc_map.get(v_name)
         v_churn = churn_map.get(v_name)
+        v_fnc = fnc_map.get(v_name)
+        if v_fnc is None and isinstance(v_entry.get("fnc_era_corrs"), pd.Series) and len(v_entry["fnc_era_corrs"]) > 0:
+            v_fnc = v_entry["fnc_era_corrs"]
         n_e = max(1, len(pd.Series(era_corrs).dropna()))
 
         head_pnl = simulate_variant_pnl(
             era_corrs,
             basis=headline_basis,
             per_era_mmc=v_mmc,
+            per_era_fnc=v_fnc,
+            mmc_is_proxy=staking_is_proxy,
+            total_capital=total_capital,
+            era_dates=val_era_dates,
+            neutral_churn=v_churn,
+        )
+        v3_pnl = simulate_variant_pnl(
+            era_corrs,
+            basis=v3_contract_basis,
+            per_era_mmc=v_mmc,
+            per_era_fnc=v_fnc,
             mmc_is_proxy=staking_is_proxy,
             total_capital=total_capital,
             era_dates=val_era_dates,
@@ -9471,20 +9660,34 @@ def enrich_comparison_with_staking_basis(
             era_corrs,
             basis=STAKING_BASIS_SCORE_ONLY,
             per_era_mmc=None,
+            per_era_fnc=v_fnc,
             mmc_is_proxy=False,
             total_capital=total_capital,
             era_dates=val_era_dates,
+            neutral_churn=v_churn,
         )
         stake_pnl_by_variant[v_name] = head_pnl
 
+        out.loc[idx, "n_validation_eras"] = int(n_e)
+        out.loc[idx, "validation_years"] = round(float(head_pnl.get("validation_years", n_e / 52.0)), 2)
         out.loc[idx, "start_capital"] = round(float(head_pnl["start_capital"]), 2)
         out.loc[idx, "end_capital"] = round(float(head_pnl["end_capital"]), 2)
         out.loc[idx, "total_profit"] = round(float(head_pnl["total_profit"]), 2)
         out.loc[idx, "total_return_pct"] = round(float(head_pnl["total_return_pct"]), 2)
+        out.loc[idx, "cagr_pct"] = round(float(head_pnl["cagr_pct"]), 2)
+        out.loc[idx, "risk_free_end_capital_gbp"] = round(float(head_pnl["risk_free_end_capital_gbp"]), 2)
+        out.loc[idx, "excess_over_risk_free_gbp"] = round(float(head_pnl["excess_over_risk_free_gbp"]), 2)
+        out.loc[idx, "wallet_sharpe_ann"] = round(float(head_pnl["wallet_sharpe_ann"]), 3)
+        out.loc[idx, "wallet_sortino_ann"] = round(float(head_pnl["wallet_sortino_ann"]), 3)
+        out.loc[idx, "calmar_ratio"] = round(float(head_pnl["calmar_ratio"]), 3)
+        out.loc[idx, "win_rate_pct"] = round(float(head_pnl["win_rate_pct"]), 2)
+        out.loc[idx, "profit_factor"] = round(float(head_pnl["profit_factor"]), 3)
+        out.loc[idx, "cagr_sanity_flag"] = bool(head_pnl["cagr_sanity_flag"])
         out.loc[idx, "money_drawdown_pct"] = round(float(head_pnl["money_drawdown_pct"]), 2)
         out.loc[idx, "max_drawdown_gbp"] = round(float(head_pnl["max_drawdown_gbp"]), 2)
         out.loc[idx, "worst_round_gbp"] = round(float(head_pnl["worst_round_gbp"]), 2)
         out.loc[idx, "pnl_basis"] = str(head_pnl["pnl_basis"])
+        out.loc[idx, "v3_contract_end_capital"] = round(float(v3_pnl["end_capital"]), 2)
         tb_end = float(tb_pnl["end_capital"])
         out.loc[idx, "textbook_end_capital"] = round(tb_end, 2)
         out.loc[idx, "textbook_per_era_mean_return_pct"] = round(
@@ -9501,9 +9704,11 @@ def enrich_comparison_with_staking_basis(
     disagreement = detect_cv_holdout_disagreement(out, best_variant_name)
     if verbose:
         print(f"  [Staking Basis] Headline = {headline_basis.label}")
+        print(f"  [Contract] {headline_basis.simulation_contract}")
         if null_summary is not None:
+            mmc_tag = "incl. shuffled BMC/MMC" if null_summary.get("includes_mmc_variance") else "CORR-only null"
             print(
-                f"  [Permutation Null | K={null_summary['n_perm']}] "
+                f"  [Permutation Null | K={null_summary['n_perm']} | {mmc_tag}] "
                 f"mean=£{null_summary['null_mean_end_capital']:,.2f} "
                 f"(5–95%: £{null_summary['null_p05_end_capital']:,.2f}..£{null_summary['null_p95_end_capital']:,.2f})"
             )
@@ -9516,6 +9721,10 @@ def compute_walk_forward_yearly_performance(
     *,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
     pnl_result: Optional[Mapping[str, Any]] = None,
+    basis: StakingBasis = DEFAULT_HEADLINE_STAKING_BASIS,
+    per_era_mmc: Optional[pd.Series] = None,
+    mmc_is_proxy: bool = True,
+    neutral_churn: Optional[Union[float, pd.Series]] = None,
     total_capital: float = 1000.0,
 ) -> pd.DataFrame:
     """Aggregate walk-forward per-era CORR and staking equity into calendar-year performance metrics."""
@@ -9524,14 +9733,13 @@ def compute_walk_forward_yearly_performance(
         return pd.DataFrame()
 
     if pnl_result is None or pnl_result.get("equity_curve") is None:
-        pnl_result = simulate_stake_pnl(
+        pnl_result = simulate_variant_pnl(
             clean_corrs,
+            basis=basis,
+            per_era_mmc=per_era_mmc,
+            mmc_is_proxy=mmc_is_proxy,
+            neutral_churn=neutral_churn,
             total_capital=total_capital,
-            concurrent_rounds=12,
-            settlement_rounds=12,
-            payout_factor=0.5,
-            payout_rule="auto",
-            staking_mode="compound",
             era_dates=era_dates,
         )
 
@@ -9599,18 +9807,25 @@ def plot_walk_forward_yearly_performance(
     *,
     era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
     pnl_result: Optional[Mapping[str, Any]] = None,
+    basis: StakingBasis = DEFAULT_HEADLINE_STAKING_BASIS,
+    per_era_mmc: Optional[pd.Series] = None,
+    mmc_is_proxy: bool = True,
+    neutral_churn: Optional[Union[float, pd.Series]] = None,
     variant_name: str = "Walk-Forward Model",
     title: Optional[str] = None,
     total_capital: float = 1000.0,
     save_path: Optional[Any] = None,
 ) -> pd.DataFrame:
     """Plot a 4-panel walk-forward performance breakdown by year (Mean CORR, Sharpe, Annual Return vs DD, Positive Era %)."""
-    import matplotlib.pyplot as plt
 
     yearly_df = compute_walk_forward_yearly_performance(
         era_corrs,
         era_dates=era_dates,
         pnl_result=pnl_result,
+        basis=basis,
+        per_era_mmc=per_era_mmc,
+        mmc_is_proxy=mmc_is_proxy,
+        neutral_churn=neutral_churn,
         total_capital=total_capital,
     )
     if yearly_df.empty:
@@ -9882,7 +10097,6 @@ def plot_rolling_window_staking_comparison(
     save_path: Optional[Any] = None,
 ) -> pd.DataFrame:
     """Plot rolling 104-era window return paths and distribution boxplots across variants."""
-    import matplotlib.pyplot as plt
 
     if window_returns_df is None or window_returns_df.empty:
         return pd.DataFrame()
@@ -9899,7 +10113,7 @@ def plot_rolling_window_staking_comparison(
     box_colors: List[str] = []
 
     for col in window_returns_df.columns:
-        color, ls, lw, zord = _resolve_reference_ladder_style(col, best_variant_name=best_variant_name)
+        color, ls, lw, zord = resolve_reference_ladder_style(col, best_variant_name=best_variant_name)
         vals = window_returns_df[col].to_numpy(dtype=np.float64)
         med = float(np.nanmedian(vals)) if len(vals) else 0.0
         prefix = "[MODEL] " if col == best_variant_name else ""
@@ -9969,7 +10183,6 @@ def plot_paired_alpha_decay_vs_benchmark(
     save_path: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Plot paired era CORR difference (model - v6 benchmark) with block-bootstrap CI, CUSUM, and gap TuW."""
-    import matplotlib.pyplot as plt
 
     bench_s = pd.Series(benchmark_corrs, dtype=np.float64).dropna()
     if best_variant_name not in model_corrs_by_variant or len(bench_s) == 0:
@@ -10069,4 +10282,551 @@ def plot_paired_alpha_decay_vs_benchmark(
         "gap_tuw_max_eras": gap_tuw,
         "rolling_gap": roll_mean,
         "expanding_gap": exp_mean,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Live NumerAPI Round Config, Prior Benchmark Loader & Executive Decision Card
+# ---------------------------------------------------------------------------
+
+
+
+SCORE_CONFIG_COLUMNS: Tuple[str, ...] = (
+    "isPayout",
+    "name",
+    "displayName",
+    "defaultMultiplier",
+    "clipThreshold",
+    "burnClipThreshold",
+    "totalScoreDays",
+)
+LEADERBOARD_METRIC_COLUMNS: Tuple[str, ...] = (
+    "corr60Rep",
+    "mmc60Rep",
+    "return52Weeks",
+    "theoreticalReturn52Weeks",
+)
+PRIOR_SUMMARY_RAW_COLUMNS: Tuple[str, ...] = (
+    "model_tag",
+    "variant",
+    "validation_corr",
+    "validation_sharpe",
+    "end_capital",
+    "cagr_pct",
+    "n_validation_eras",
+    "pnl_basis",
+    "exported_at",
+    "source_path",
+    "modified_time",
+)
+
+
+def build_offline_round_config(tournament: int) -> Dict[str, Any]:
+    """Return offline fallback Numerai Classic V3 round configuration."""
+    return {
+        "source": "offline_fallback",
+        "tournament": int(tournament),
+        "latest_round_number": None,
+        "is_daily": True,
+        "v3_staking": True,
+        "payout_factor": float(OFFICIAL_V3_CONTRACT_PAYOUT_FACTOR),
+        "stake_threshold_nmr": 72000.0,
+        "total_at_risk_nmr": float(np.nan),
+        "total_value_locked_nmr": float(np.nan),
+        "target": "target_jupiter_60",
+        "corr_weight": float(R1393_CORR_WEIGHT),
+        "mmc_weight": float(R1393_MMC_WEIGHT),
+        "clip_min": float(R1393_CLIP_MIN),
+        "clip_max": float(R1393_CLIP_MAX),
+        "total_score_days": 60,
+        "payout_score_names": ["neutral_corr", "neutral_mmc"],
+        "rounds": [],
+        "live_v3_basis": STAKING_BASIS_V3_CONTRACT,
+        "summary_banner": (
+            "Numerai Classic V3 Reference (offline): R1399, 8x NCORR + 32x NMMC, "
+            "clip [-100%, +200%], V3 Contract PF=1.0, 64 daily rounds (R_eff=12.8)"
+        ),
+    }
+
+
+def normalize_score_configs_df(score_configs: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
+    """Normalize raw GraphQL `roundScoreConfigs` records into a typed active-payout DataFrame."""
+    if not score_configs:
+        return pd.DataFrame(columns=SCORE_CONFIG_COLUMNS)
+    normalized = pd.json_normalize(list(score_configs)).reindex(columns=SCORE_CONFIG_COLUMNS)
+    is_payout = normalized["isPayout"].fillna(False).astype(bool)
+    active = normalized.loc[is_payout].copy()
+    raw_name = active["name"].fillna("").astype(str)
+    display_name = active["displayName"].fillna("").astype(str)
+    resolved_display = display_name.where(display_name.str.len() > 0, raw_name)
+    return active.assign(
+        display_name=resolved_display,
+        score_key=(raw_name + " " + resolved_display).str.lower(),
+        multiplier=pd.to_numeric(active["defaultMultiplier"], errors="coerce").fillna(0.0),
+        clip_threshold=pd.to_numeric(active["clipThreshold"], errors="coerce"),
+        burn_clip_threshold=pd.to_numeric(active["burnClipThreshold"], errors="coerce"),
+        total_score_days=pd.to_numeric(active["totalScoreDays"], errors="coerce"),
+    )
+
+
+def parse_payout_score_configs(score_configs: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Extract active payout multipliers, caps, and score window from GraphQL `roundScoreConfigs`."""
+    active_df = normalize_score_configs_df(score_configs)
+    if active_df.empty:
+        return {
+            "corr_weight": float(R1393_CORR_WEIGHT),
+            "mmc_weight": float(R1393_MMC_WEIGHT),
+            "clip_min": float(R1393_CLIP_MIN),
+            "clip_max": float(R1393_CLIP_MAX),
+            "total_score_days": 60,
+            "payout_score_names": [],
+        }
+    corr_mults = active_df.loc[active_df["score_key"].str.contains("corr") & (active_df["multiplier"] > 0.0), "multiplier"]
+    mmc_mults = active_df.loc[active_df["score_key"].str.contains("contribution|mmc") & (active_df["multiplier"] > 0.0), "multiplier"]
+    clip_max_series = active_df["clip_threshold"].dropna()
+    clip_min_series = active_df["burn_clip_threshold"].dropna()
+    score_days_series = active_df["total_score_days"].dropna()
+    return {
+        "corr_weight": float(corr_mults.to_numpy()[-1]) if len(corr_mults) else float(R1393_CORR_WEIGHT),
+        "mmc_weight": float(mmc_mults.to_numpy()[-1]) if len(mmc_mults) else float(R1393_MMC_WEIGHT),
+        "clip_min": -abs(float(clip_min_series.to_numpy()[-1])) if len(clip_min_series) else float(R1393_CLIP_MIN),
+        "clip_max": float(clip_max_series.to_numpy()[-1]) if len(clip_max_series) else float(R1393_CLIP_MAX),
+        "total_score_days": int(score_days_series.to_numpy()[-1]) if len(score_days_series) else 60,
+        "payout_score_names": active_df["display_name"].tolist(),
+    }
+
+
+def build_live_v3_basis(
+    latest_round_number: Optional[int],
+    is_daily: bool,
+    live_payout_factor: float,
+    parsed_scores: Mapping[str, Any],
+) -> StakingBasis:
+    """Build a `StakingBasis` matching the live NumerAPI round contract."""
+    corr_weight = float(parsed_scores["corr_weight"])
+    mmc_weight = float(parsed_scores["mmc_weight"])
+    clip_min = float(parsed_scores["clip_min"])
+    clip_max = float(parsed_scores["clip_max"])
+    cadence_label = "64 daily rounds (R_eff=12.8 weekly)" if is_daily else "weekly rounds"
+    return StakingBasis(
+        payout_rule="r1399",
+        payout_factor=live_payout_factor,
+        mmc_haircut=1.0,
+        use_mmc=True,
+        concurrent_rounds=CLASSIC_WEEKLY_EFFECTIVE_ROUNDS if is_daily else float(CLASSIC_CONCURRENT_ROUNDS),
+        settlement_rounds=CLASSIC_SETTLEMENT_ROUNDS,
+        round_trip_friction_pct=0.0,
+        use_fnc_as_ncorr=True,
+        apply_haircut_to_proxy_only=False,
+        risk_free_rate_annual=DEFAULT_RISK_FREE_RATE_ANNUAL,
+        simulation_contract=(
+            f"Live NumerAPI R{latest_round_number} V3 contract: {corr_weight:g}x NCORR + {mmc_weight:g}x NMMC, "
+            f"PF={live_payout_factor:g}, clip [{clip_min * 100:.0f}%, +{clip_max * 100:.0f}%], {cadence_label}"
+        ),
+        label=f"Live API R{latest_round_number} V3 Contract (PF={live_payout_factor:g}, {corr_weight:g}x/{mmc_weight:g}x)",
+    )
+
+
+def query_numerapi_rounds_payload(tournament: int, limit: int) -> Dict[str, Any]:
+    """Query NumerAPI GraphQL for live Classic rounds and V2 tournament overview."""
+    api_client = numerapi.NumerAPI(verbosity="error")
+    graphql_query = (
+        f"{{ rounds(tournament: {int(tournament)}, limit: {max(1, int(limit))}) "
+        "{ number isDaily v3Staking openTime closeTime resolveTime resolvedStaking payoutFactor stakeThreshold target "
+        "roundScoreConfigs { name displayName isPayout defaultMultiplier clipThreshold burnClipThreshold totalScoreDays } } "
+        f"v2TournamentOverview(tournament: {int(tournament)}) {{ totalAtRisk totalAtStake totalValueLocked }} }}"
+    )
+    response = api_client.raw_query(graphql_query)
+    if isinstance(response, Mapping) and isinstance(response.get("data"), Mapping):
+        return dict(response["data"])
+    return {}
+
+
+def parse_live_round_overview(
+    latest_round: Mapping[str, Any],
+    overview: Mapping[str, Any],
+    fallback: Mapping[str, Any],
+    rounds: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Assemble structured live NumerAPI round configuration from GraphQL round & overview dicts."""
+    round_series = pd.Series(dict(latest_round)).reindex(["number", "isDaily", "v3Staking", "payoutFactor", "stakeThreshold", "target"])
+    overview_series = pd.Series(dict(overview)).reindex(["totalAtRisk", "totalValueLocked"]).apply(pd.to_numeric, errors="coerce")
+    parsed_scores = parse_payout_score_configs(latest_round["roundScoreConfigs"] if "roundScoreConfigs" in latest_round and latest_round["roundScoreConfigs"] else [])
+    live_payout_factor = float(pd.to_numeric(round_series.loc["payoutFactor"], errors="coerce"))
+    live_payout_factor = live_payout_factor if np.isfinite(live_payout_factor) else float(OFFICIAL_V3_CONTRACT_PAYOUT_FACTOR)
+    raw_number = pd.to_numeric(round_series.loc["number"], errors="coerce")
+    latest_round_number = int(raw_number) if np.isfinite(raw_number) else None
+    is_daily = True if pd.isna(round_series.loc["isDaily"]) else bool(round_series.loc["isDaily"])
+    v3_staking = True if pd.isna(round_series.loc["v3Staking"]) else bool(round_series.loc["v3Staking"])
+    total_at_risk_nmr = float(overview_series.loc["totalAtRisk"])
+    total_value_locked_nmr = float(overview_series.loc["totalValueLocked"])
+    raw_threshold = pd.to_numeric(round_series.loc["stakeThreshold"], errors="coerce")
+    stake_threshold_nmr = float(raw_threshold) if np.isfinite(raw_threshold) else 72000.0
+    target_name = "target_jupiter_60" if pd.isna(round_series.loc["target"]) else str(round_series.loc["target"])
+    tvl_summary = (
+        f" | TVL={total_value_locked_nmr:,.0f} NMR (at risk={total_at_risk_nmr:,.0f} NMR)"
+        if np.isfinite(total_value_locked_nmr) and np.isfinite(total_at_risk_nmr)
+        else ""
+    )
+    return {
+        **fallback,
+        **parsed_scores,
+        "source": "numerapi_live",
+        "latest_round_number": latest_round_number,
+        "is_daily": is_daily,
+        "v3_staking": v3_staking,
+        "payout_factor": live_payout_factor,
+        "stake_threshold_nmr": stake_threshold_nmr,
+        "total_at_risk_nmr": total_at_risk_nmr,
+        "total_value_locked_nmr": total_value_locked_nmr,
+        "target": target_name,
+        "rounds": rounds,
+        "live_v3_basis": build_live_v3_basis(latest_round_number, is_daily, live_payout_factor, parsed_scores),
+        "summary_banner": (
+            f"Live NumerAPI Classic R{latest_round_number} ({target_name}, v3={v3_staking}): "
+            f"{parsed_scores['corr_weight']:g}x NCORR + {parsed_scores['mmc_weight']:g}x NMMC, "
+            f"PF={live_payout_factor:g}{tvl_summary}"
+        ),
+    }
+
+
+def fetch_live_numerai_round_config(
+    *,
+    tournament: int = 8,
+    limit: int = 5,
+    allow_network: bool = True,
+) -> Dict[str, Any]:
+    """Controller fetching live Numerai Classic `roundScoreConfigs` & V3 overview with offline fallback."""
+    fallback = build_offline_round_config(tournament)
+    if not allow_network or numerapi is None:
+        return fallback
+    try:
+        payload = query_numerapi_rounds_payload(tournament, limit)
+        rounds = payload["rounds"] if "rounds" in payload and payload["rounds"] else []
+        latest_round = next(iter(rounds), None)
+        if latest_round is None:
+            return fallback
+        overview = payload["v2TournamentOverview"] if "v2TournamentOverview" in payload and payload["v2TournamentOverview"] else {}
+        return parse_live_round_overview(latest_round, overview, fallback, list(rounds))
+    except Exception:
+        return fallback
+
+
+def build_offline_leaderboard_snapshot() -> Dict[str, Any]:
+    """Return offline fallback dictionary for live leaderboard stats."""
+    return {
+        "source": "offline_fallback",
+        "n_models": 0,
+        "median_corr60": float(np.nan),
+        "p75_corr60": float(np.nan),
+        "p90_corr60": float(np.nan),
+        "median_mmc60": float(np.nan),
+        "median_theo_return_52w_pct": float(np.nan),
+        "p75_theo_return_52w_pct": float(np.nan),
+        "median_return_52w_pct": float(np.nan),
+        "summary_line": "Numerai Live Leaderboard unavailable (offline); using local v6 Benchmark Ceiling.",
+    }
+
+
+def summarize_leaderboard_df(leaderboard_df: pd.DataFrame) -> pd.DataFrame:
+    """Compute 50th, 75th, and 90th percentiles across Numerai leaderboard metric columns."""
+    numeric_df = leaderboard_df.reindex(columns=LEADERBOARD_METRIC_COLUMNS).apply(pd.to_numeric, errors="coerce")
+    return numeric_df.quantile([0.50, 0.75, 0.90])
+
+
+def fetch_live_numerai_leaderboard_snapshot(*, limit: int = 500, allow_network: bool = True) -> Dict[str, Any]:
+    """Fetch public live Numerai Classic leaderboard CORR60, MMC60, and 1Y theoretical return percentiles."""
+    fallback = build_offline_leaderboard_snapshot()
+    if not allow_network or numerapi is None:
+        return fallback
+    try:
+        api_client = numerapi.NumerAPI(verbosity="error")
+        graphql_query = (
+            f"{{ v2Leaderboard(limit: {max(10, int(limit))}) "
+            "{ username corr60Rep mmc60Rep return52Weeks theoreticalReturn52Weeks } }"
+        )
+        response = api_client.raw_query(graphql_query)
+        data = response["data"] if isinstance(response, Mapping) and isinstance(response.get("data"), Mapping) else {}
+        leaderboard_rows = data["v2Leaderboard"] if "v2Leaderboard" in data and data["v2Leaderboard"] else []
+        if not leaderboard_rows:
+            return fallback
+        quantiles_df = summarize_leaderboard_df(pd.DataFrame.from_records(leaderboard_rows))
+        median_corr60 = round(float(quantiles_df.loc[0.50, "corr60Rep"]), 5)
+        p75_corr60 = round(float(quantiles_df.loc[0.75, "corr60Rep"]), 5)
+        median_mmc60 = round(float(quantiles_df.loc[0.50, "mmc60Rep"]), 5)
+        median_theo_return = round(float(quantiles_df.loc[0.50, "theoreticalReturn52Weeks"]), 2)
+        return {
+            "source": "numerapi_live",
+            "n_models": int(len(leaderboard_rows)),
+            "median_corr60": median_corr60,
+            "p75_corr60": p75_corr60,
+            "p90_corr60": round(float(quantiles_df.loc[0.90, "corr60Rep"]), 5),
+            "median_mmc60": median_mmc60,
+            "median_theo_return_52w_pct": median_theo_return,
+            "p75_theo_return_52w_pct": round(float(quantiles_df.loc[0.75, "theoreticalReturn52Weeks"]), 2),
+            "median_return_52w_pct": round(float(quantiles_df.loc[0.50, "return52Weeks"]), 2),
+            "summary_line": (
+                f"Numerai Live Top-{len(leaderboard_rows)}: Median CORR60={median_corr60:+.4f} "
+                f"(P75={p75_corr60:+.4f}), MMC60={median_mmc60:+.4f}, 1Y Theo={median_theo_return:+.1f}%/yr"
+            ),
+        }
+    except Exception:
+        return fallback
+
+
+def read_prior_summary_records(
+    results_root: Union[str, Path],
+    exclude_dir: Optional[Union[str, Path]] = None,
+) -> pd.DataFrame:
+    """Read archived `summary_*.json` files under `results_root` into one preliminary master DataFrame."""
+    root_path = Path(results_root)
+    if not root_path.exists():
+        return pd.DataFrame(columns=PRIOR_SUMMARY_RAW_COLUMNS)
+    excluded_directory = Path(exclude_dir).resolve() if exclude_dir is not None else None
+    raw_records: List[Dict[str, Any]] = []
+    for json_path in root_path.rglob("summary_*.json"):
+        if excluded_directory is not None and json_path.parent.resolve() == excluded_directory:
+            continue
+        try:
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(payload, Mapping):
+            record = dict(payload)
+            if not record.get("model_tag"):
+                record["model_tag"] = json_path.stem.removeprefix("summary_")
+            record["source_path"] = str(json_path)
+            record["modified_time"] = float(json_path.stat().st_mtime)
+            raw_records.append(record)
+    if not raw_records:
+        return pd.DataFrame(columns=PRIOR_SUMMARY_RAW_COLUMNS)
+    return pd.DataFrame.from_records(raw_records).reindex(columns=PRIOR_SUMMARY_RAW_COLUMNS)
+
+
+def add_prior_summary_metrics(
+    raw_summaries_df: pd.DataFrame,
+    *,
+    current_model_tag: str = "",
+    default_validation_years: float = 399.0 / 52.0,
+) -> pd.DataFrame:
+    """Pure DataFrame transform deriving typed metrics, fallback CAGR, and legacy-basis flags."""
+    if raw_summaries_df.empty:
+        return pd.DataFrame(columns=["model_tag", "is_same_family", "variant", "validation_corr", "validation_sharpe", "end_capital", "cagr_pct", "pnl_basis", "is_legacy_basis", "exported_at", "source_path", "modified_time"])
+    aligned = raw_summaries_df.reindex(columns=PRIOR_SUMMARY_RAW_COLUMNS).copy()
+    model_tag = aligned["model_tag"].fillna("").astype(str).str.strip().str.lower()
+    variant = aligned["variant"].fillna("").astype(str)
+    variant = variant.where(variant.str.len() > 0, model_tag)
+    end_capital = pd.to_numeric(aligned["end_capital"], errors="coerce")
+    n_eras = pd.to_numeric(aligned["n_validation_eras"], errors="coerce")
+    years = pd.Series(np.where(n_eras > 0.0, n_eras / 52.0, float(default_validation_years)), index=aligned.index)
+    computed_cagr = np.where(end_capital > 0.0, ((end_capital / 1000.0) ** (1.0 / np.maximum(years, 1.0 / 52.0)) - 1.0) * 100.0, np.nan)
+    cagr_pct = pd.to_numeric(aligned["cagr_pct"], errors="coerce").combine_first(pd.Series(computed_cagr, index=aligned.index))
+    basis_label = aligned["pnl_basis"].fillna("").astype(str)
+    basis_label = basis_label.where(basis_label.str.len() > 0, "Archived legacy basis (pre-R1399/R=64)")
+    basis_lower = basis_label.str.lower()
+    current_tag_clean = str(current_model_tag or "").strip().lower()
+    return aligned.assign(
+        model_tag=model_tag,
+        is_same_family=(model_tag == current_tag_clean) if current_tag_clean else False,
+        variant=variant,
+        validation_corr=pd.to_numeric(aligned["validation_corr"], errors="coerce").round(4),
+        validation_sharpe=pd.to_numeric(aligned["validation_sharpe"], errors="coerce").round(4),
+        end_capital=end_capital.round(2),
+        cagr_pct=cagr_pct.round(2),
+        pnl_basis=basis_label,
+        is_legacy_basis=basis_lower.str.contains("legacy") | (~basis_lower.str.contains("r1399")),
+        exported_at=aligned["exported_at"].fillna("").astype(str),
+        modified_time=pd.to_numeric(aligned["modified_time"], errors="coerce").fillna(0.0),
+    )
+
+
+def select_latest_prior_summaries(enriched_df: pd.DataFrame) -> pd.DataFrame:
+    """Pure DataFrame transform retaining the newest archived summary per `model_tag`, ranked by CORR."""
+    if enriched_df.empty:
+        return pd.DataFrame()
+    return (
+        enriched_df.sort_values(by=["exported_at", "modified_time"], ascending=[True, True])
+        .drop_duplicates(subset=["model_tag"], keep="last")
+        .drop(columns=["modified_time", "n_validation_eras"], errors="ignore")
+        .sort_values(by="validation_corr", ascending=False, na_position="last")
+        .reset_index(drop=True)
+    )
+
+
+def load_prior_benchmark_summaries(
+    results_root: Union[str, Path],
+    *,
+    exclude_dir: Optional[Union[str, Path]] = None,
+    current_model_tag: Optional[str] = None,
+    default_validation_years: float = 399.0 / 52.0,
+) -> pd.DataFrame:
+    """Controller loading and deduplicating archived `summary_*.json` files via pure DataFrame pipes."""
+    raw_df = read_prior_summary_records(results_root, exclude_dir=exclude_dir)
+    if raw_df.empty:
+        return pd.DataFrame()
+    return raw_df.pipe(
+        add_prior_summary_metrics,
+        current_model_tag=str(current_model_tag or ""),
+        default_validation_years=default_validation_years,
+    ).pipe(select_latest_prior_summaries)
+
+
+DECISION_NUMERIC_DEFAULTS: pd.Series = pd.Series(
+    {
+        "end_capital": 1000.0,
+        "risk_free_end_capital_gbp": 1000.0,
+        "cagr_pct": 0.0,
+        "money_drawdown_pct": 0.0,
+        "wallet_sharpe_ann": 0.0,
+        "wallet_sortino_ann": 0.0,
+        "calmar_ratio": 0.0,
+        "win_rate_pct": 0.0,
+        "v3_contract_end_capital": np.nan,
+        "score_only_gbp": np.nan,
+        "validation_corr": np.nan,
+        "validation_lo_sharpe": np.nan,
+        "validation_psr_lo": np.nan,
+        "validation_dsr_lo": np.nan,
+    },
+    dtype=np.float64,
+)
+
+
+def build_decision_metrics_series(
+    comparison_df: pd.DataFrame,
+    best_variant_name: str,
+    *,
+    winner_pnl: Optional[Mapping[str, Any]] = None,
+    alpha_beta: Optional[Mapping[str, Any]] = None,
+    stability: Optional[Mapping[str, Any]] = None,
+) -> pd.Series:
+    """Pure alignment combining the winner's `comparison_df` row and `winner_pnl` into one Series."""
+    winner_row = pd.Series(dtype=object)
+    if comparison_df is not None and not comparison_df.empty and "variant" in comparison_df.columns:
+        indexed_df = comparison_df.assign(variant=comparison_df["variant"].astype(str)).drop_duplicates(subset=["variant"], keep="first").set_index("variant")
+        target_label = str(best_variant_name) if str(best_variant_name) in indexed_df.index else str(indexed_df.index[0])
+        winner_row = indexed_df.loc[target_label]
+    combined = pd.Series(dict(winner_pnl or {}), dtype=object).combine_first(winner_row)
+    numeric = pd.to_numeric(combined.reindex(DECISION_NUMERIC_DEFAULTS.index), errors="coerce")
+    if pd.isna(numeric.loc["validation_psr_lo"]) and "validation_psr" in combined.index:
+        numeric.loc["validation_psr_lo"] = pd.to_numeric(combined.loc["validation_psr"], errors="coerce")
+    if pd.isna(numeric.loc["validation_dsr_lo"]) and "validation_dsr" in combined.index:
+        numeric.loc["validation_dsr_lo"] = pd.to_numeric(combined.loc["validation_dsr"], errors="coerce")
+    numeric = numeric.combine_first(DECISION_NUMERIC_DEFAULTS)
+    metrics = numeric.astype(object)
+    metrics.loc["excess_over_risk_free_gbp"] = float(numeric.loc["end_capital"] - numeric.loc["risk_free_end_capital_gbp"])
+    metrics.loc["cagr_sanity_flag"] = bool(combined.loc["cagr_sanity_flag"]) if "cagr_sanity_flag" in combined.index and pd.notna(combined.loc["cagr_sanity_flag"]) else False
+    metrics.loc["cagr_sanity_note"] = (
+        str(combined.loc["cagr_sanity_note"])
+        if "cagr_sanity_note" in combined.index and pd.notna(combined.loc["cagr_sanity_note"])
+        else "Unusually high CAGR (>40%/yr) — inspect proxy/leakage."
+    )
+    metrics.loc["stability_verdict"] = str(stability["verdict"]) if stability and "verdict" in stability else "N/A"
+    metrics.loc["alpha_beta_verdict"] = str(alpha_beta["verdict"]) if alpha_beta and "verdict" in alpha_beta else "N/A"
+    return metrics
+
+
+def classify_decision_verdict(metrics: pd.Series) -> Tuple[str, str]:
+    """Return `(verdict, reason)` from an aligned decision metrics Series."""
+    excess_cash = float(metrics.loc["excess_over_risk_free_gbp"])
+    validation_corr = float(metrics.loc["validation_corr"])
+    validation_psr_lo = float(metrics.loc["validation_psr_lo"])
+    cagr_sanity_flag = bool(metrics.loc["cagr_sanity_flag"])
+    stability_verdict = str(metrics.loc["stability_verdict"])
+    beats_cash = bool(np.isfinite(excess_cash) and excess_cash > 0.0)
+    statistically_strong = bool(np.isfinite(validation_psr_lo) and validation_psr_lo >= 0.90)
+    if (not beats_cash) or (np.isfinite(validation_corr) and validation_corr <= 0.002) or stability_verdict == "OVERFIT_OR_DECAYED":
+        return "NO-GO", "Fails 4%/yr cash hurdle, negligible CORR edge, or decayed severely out-of-sample."
+    if beats_cash and statistically_strong and (not cagr_sanity_flag) and stability_verdict in ("STABLE", "N/A"):
+        return "GO (STAKABLE CANDIDATE)", "Beats 4%/yr risk-free cash with Lo-adjusted significance and stable validation."
+    return "CAUTION (REVIEW BEFORE STAKING)", "Beats cash hurdle, but check CAGR sanity flag, Lo-adjusted significance, or stability decay."
+
+
+def format_decision_card_lines(
+    *,
+    best_variant_name: str,
+    verdict: str,
+    verdict_reason: str,
+    headline_basis: StakingBasis,
+    metrics: pd.Series,
+    attribution: Optional[Mapping[str, Any]],
+    live_round_config: Optional[Mapping[str, Any]],
+) -> List[str]:
+    """Format the plain-English text lines of the Executive Decision Card from `metrics`."""
+    v3_capital = float(metrics.loc["v3_contract_end_capital"])
+    score_only_capital = float(metrics.loc["score_only_gbp"])
+    v3_text = f"£{v3_capital:,.2f}" if np.isfinite(v3_capital) else "N/A"
+    score_only_text = f"£{score_only_capital:,.2f}" if np.isfinite(score_only_capital) else "N/A"
+    lines = [
+        "=" * 94,
+        f"EXECUTIVE DECISION CARD — {best_variant_name}   |   VERDICT: {verdict}",
+        f"Reason  : {verdict_reason}",
+        f"Basis   : {headline_basis.label}",
+        f"Contract: {headline_basis.simulation_contract}",
+    ]
+    if live_round_config is not None and "summary_banner" in live_round_config:
+        lines.append(f"Live API: {live_round_config['summary_banner']}")
+    lines.extend([
+        "-" * 94,
+        f"MONEY   : End £{metrics.loc['end_capital']:,.2f} (CAGR {metrics.loc['cagr_pct']:+.2f}%/yr) vs 4% Cash £{metrics.loc['risk_free_end_capital_gbp']:,.2f} (Excess £{metrics.loc['excess_over_risk_free_gbp']:+,.2f})",
+        f"          V3 PF=1.0: {v3_text} | Score-Only: {score_only_text} | Dip: {metrics.loc['money_drawdown_pct']:.2f}%",
+        f"          Ann Wallet SR: {metrics.loc['wallet_sharpe_ann']:+.2f} | Sortino: {metrics.loc['wallet_sortino_ann']:+.2f} | Calmar: {metrics.loc['calmar_ratio']:.2f} | WinRate: {metrics.loc['win_rate_pct']:.1f}%",
+        f"SCIENCE : Val CORR={metrics.loc['validation_corr']:+.4f} | Lo-SR={metrics.loc['validation_lo_sharpe']:+.3f} (Ann {float(metrics.loc['validation_lo_sharpe']) * np.sqrt(52.0):+.2f}) | Lo-PSR={metrics.loc['validation_psr_lo']:.4f} | Lo-DSR={metrics.loc['validation_dsr_lo']:.4f}",
+        f"          Stability={metrics.loc['stability_verdict']} | Benchmark Alpha-Beta={metrics.loc['alpha_beta_verdict']}",
+    ])
+    if attribution is not None:
+        lines.append(
+            f"WATERFALL: £{attribution['start_capital_gbp']:,.0f} + CORR £{attribution['corr_linear_gbp']:+,.2f} "
+            f"+ MMC/BMC £{attribution['mmc_linear_gbp']:+,.2f} + Comp/Clip £{attribution['compounding_and_clip_gbp']:+,.2f} "
+            f"+ Churn £{attribution['churn_impact_gbp']:+,.2f} + Fric £{attribution['friction_impact_gbp']:+,.2f} = £{attribution['end_capital_gbp']:,.2f}"
+        )
+    if bool(metrics.loc["cagr_sanity_flag"]):
+        lines.append(f"WARNING : {metrics.loc['cagr_sanity_note']}")
+    lines.append("=" * 94)
+    return lines
+
+
+def build_executive_decision_card(
+    comparison_df: pd.DataFrame,
+    *,
+    best_variant_name: str,
+    winner_pnl: Optional[Mapping[str, Any]] = None,
+    headline_basis: StakingBasis = DEFAULT_HEADLINE_STAKING_BASIS,
+    attribution: Optional[Mapping[str, Any]] = None,
+    alpha_beta: Optional[Mapping[str, Any]] = None,
+    stability: Optional[Mapping[str, Any]] = None,
+    live_round_config: Optional[Mapping[str, Any]] = None,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Controller building and printing the plain-English GO / CAUTION / NO-GO Executive Decision Card."""
+    metrics = build_decision_metrics_series(
+        comparison_df,
+        best_variant_name,
+        winner_pnl=winner_pnl,
+        alpha_beta=alpha_beta,
+        stability=stability,
+    )
+    verdict, verdict_reason = classify_decision_verdict(metrics)
+    card_text = "\n".join(
+        format_decision_card_lines(
+            best_variant_name=best_variant_name,
+            verdict=verdict,
+            verdict_reason=verdict_reason,
+            headline_basis=headline_basis,
+            metrics=metrics,
+            attribution=attribution,
+            live_round_config=live_round_config,
+        )
+    )
+    if verbose:
+        print(card_text)
+    return {
+        "verdict": verdict,
+        "verdict_reason": verdict_reason,
+        "card_text": card_text,
+        "end_capital": round(float(metrics.loc["end_capital"]), 2),
+        "cagr_pct": round(float(metrics.loc["cagr_pct"]), 2),
+        "risk_free_end_capital_gbp": round(float(metrics.loc["risk_free_end_capital_gbp"]), 2),
+        "excess_over_risk_free_gbp": round(float(metrics.loc["excess_over_risk_free_gbp"]), 2),
+        "cagr_sanity_flag": bool(metrics.loc["cagr_sanity_flag"]),
     }

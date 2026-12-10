@@ -17,7 +17,7 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 
 from _fixtures import make_synthetic_numerai_panel, write_synthetic_unity_dataset
-from afml_utils import build_era_cv_splits
+from quant_utils import build_era_cv_splits
 from baseline_utils import LocalTickerTarget, run_baseline
 import data_utils
 from data_utils import (
