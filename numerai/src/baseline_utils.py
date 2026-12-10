@@ -3262,13 +3262,7 @@ def display_baseline_interpretability(
 
 
 def _baseline_name_to_slug(baseline_name: Any) -> str:
-    """Map a baseline display name (new or legacy) to a clean filename slug."""
-    low = str(baseline_name).strip().lower()
-    if "bin-snapping" in low or "bin_snapping" in low or "baseline a" in low:
-        return "bin_snapping"
-    if "lag-reversal" in low or "lag_reversal" in low or "baseline e" in low:
-        return "lag_reversal"
-    return "persistence"
+    return str(baseline_name).strip().lower().replace(" ", "_").replace("-", "_")
 
 
 def extract_cv_analysis_artifacts(
