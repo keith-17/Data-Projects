@@ -89,9 +89,12 @@ from utils import (
     deduplicate_param_grid,
     drop_constant_dims,
     evaluate_numerai_predictions,
+    export_diagnostics_predictions,
+    export_winner_scorecard_json,
     get_distinct_model_colors,
     get_distinct_model_styles,
     iter_prefetched_chunks,
+    load_prior_benchmark_summaries,
     make_candidate_scorer,
     normalize_baseline_mode,
     prepare_bayesian_space,
@@ -100,6 +103,7 @@ from utils import (
     simulate_variant_pnl,
     walk_forward_predict,
 )
+import visual_utils
 
 
 UNITY_NOTEBOOKS = (
@@ -1548,6 +1552,232 @@ def _synthetic_unity_cached_loader(*, tr_df, va_df, feat_cols, split="both", **k
 
 def _synthetic_unity_val_subset_loader(eras_subset, *, va_df, **kwargs):
     return va_df.loc[va_df["era"].isin(eras_subset)].reset_index(drop=True)
+
+
+class TestExperimentLogFixes(unittest.TestCase):
+    """Targeted regression tests for workspace_root Path coercion, LocalTickerTarget cold-start scoring, target-aligned MAE/bias, MiniRocket backend, and DL budget/execution."""
+
+    def test_workspace_root_path_handling_in_notebooks_and_reporting_pipeline(self) -> None:
+        for nb_name in UNITY_NOTEBOOKS:
+            nb = json.loads((NOTEBOOKS_DIR / nb_name).read_text(encoding="utf-8"))
+            code_sources = ["".join(c.get("source", [])) for c in nb["cells"] if c.get("cell_type") == "code"]
+            cell1_src = code_sources[0]
+            full_src = "\n".join(code_sources)
+            self.assertIn("current_dir = Path.cwd()", cell1_src, f"{nb_name} Cell 1 must use Path.cwd()")
+            self.assertIn(
+                "results_root=Path(workspace_root) / 'results',",
+                full_src,
+                f"{nb_name} In [16] must defensively coerce workspace_root with Path(...)",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for raw_root in (tmp_dir, Path(tmp_dir)):
+                setup_cfg = build_experiment_setup(
+                    target_col="target",
+                    model_tag="lightgbm",
+                    search_mode="bayes",
+                    workspace_root=raw_root,
+                )
+                self.assertIsInstance(setup_cfg["workspace_root"], Path)
+                self.assertIsInstance(setup_cfg["results_root"], Path)
+                self.assertIsInstance(setup_cfg["results_dir"], Path)
+
+                comp_df = pd.DataFrame(
+                    [
+                        {
+                            "variant": "LightGBM (Tuned)",
+                            "train_corr": 0.032,
+                            "validation_corr": 0.0284,
+                            "validation_sharpe": 1.15,
+                            "end_capital": 1620.0,
+                            "start_capital": 1000.0,
+                            "cagr_pct": 12.5,
+                            "n_validation_eras": 200,
+                            "pnl_basis": "R1399/R=64",
+                        }
+                    ]
+                )
+                results_root_arg = str(Path(tmp_dir) / "results") if isinstance(raw_root, str) else Path(tmp_dir) / "results"
+                current_dir_arg = str(setup_cfg["results_dir"]) if isinstance(raw_root, str) else setup_cfg["results_dir"]
+                prior_dir = Path(tmp_dir) / "results" / "prior_run"
+                json_path = export_winner_scorecard_json(
+                    comp_df,
+                    best_variant_name="LightGBM (Tuned)",
+                    model_tag="baseline",
+                    output_dir=str(prior_dir) if isinstance(raw_root, str) else prior_dir,
+                )
+                self.assertTrue(json_path.is_file())
+
+                loaded_prior = load_prior_benchmark_summaries(
+                    results_root_arg,
+                    exclude_dir=current_dir_arg,
+                    current_model_tag="lightgbm",
+                )
+                self.assertFalse(loaded_prior.empty)
+
+                diag_meta = pd.DataFrame({"era": [1, 1, 2, 2], "numerai_ticker": ["A", "B", "A", "B"]})
+                diag_path = export_diagnostics_predictions(
+                    diag_meta,
+                    np.array([0.1, 0.9, 0.2, 0.8], dtype=np.float64),
+                    str(Path(current_dir_arg) / "validation_predictions.parquet")
+                    if isinstance(raw_root, str)
+                    else Path(current_dir_arg) / "validation_predictions.parquet",
+                    era_col="era",
+                )
+                self.assertTrue(diag_path.is_file())
+
+                overview_df = visual_utils.plot_executive_overview_comparison(
+                    comp_df,
+                    best_variant_name="LightGBM (Tuned)",
+                    model_tag="lightgbm",
+                    results_root=results_root_arg,
+                    current_output_dir=current_dir_arg,
+                    allow_network=False,
+                    save_path=str(Path(current_dir_arg) / "overview.png")
+                    if isinstance(raw_root, str)
+                    else Path(current_dir_arg) / "overview.png",
+                )
+                self.assertFalse(overview_df.empty)
+                self.assertTrue((Path(current_dir_arg) / "overview.png").is_file())
+
+    def test_local_ticker_target_cold_start_fold_vs_degenerate_constant_fold(self) -> None:
+        df, _ = make_synthetic_numerai_panel(n_eras=25, n_tickers=20, n_features=4, seed=17)
+        # Inject mild ticker-level target persistence so non-cold-start folds have non-constant predictions
+        rng = np.random.default_rng(17)
+        tickers = df["numerai_ticker"].astype(str).to_numpy()
+        unique_tickers = np.unique(tickers)
+        ticker_bias = {t: float(rng.uniform(-0.18, 0.18)) for t in unique_tickers}
+        bias_arr = np.array([ticker_bias[t] for t in tickers], dtype=np.float64)
+        df["target"] = np.clip(0.5 + bias_arr + rng.normal(0.0, 0.08, size=len(df)), 0.0, 1.0)
+
+        X_all = df[["era", "numerai_ticker", "feature_alpha_0"]].copy()
+        y_all = df["target"].to_numpy(dtype=np.float64)
+        eras_all = df["era"].to_numpy(dtype=np.int64)
+        splits = build_era_cv_splits(
+            eras_all,
+            cv_strategy="purged_kfold",
+            n_splits=5,
+            target_horizon_eras=2,
+            embargo_eras=2,
+        )
+        self.assertEqual(len(splits), 5)
+
+        # Fold 1 (earliest eras): strictly causal history is empty -> unpenalized 0.0, NOT -1.0
+        f1_train_idx, f1_val_idx = splits[0]
+        X_tr1 = X_all.loc[X_all.index[f1_train_idx]]
+        y_tr1 = y_all[f1_train_idx]
+        X_va1 = X_all.loc[X_all.index[f1_val_idx]]
+        y_va1 = y_all[f1_val_idx]
+
+        reset_cv_metric_log()
+        ltt_f1 = LocalTickerTarget(
+            persistence_mode="last",
+            persistence_lag=2,
+            target_horizon_eras=2,
+            era_col="era",
+            ticker_col="numerai_ticker",
+        )
+        ltt_f1.fit(X_tr1, y_tr1)
+        self.assertTrue(ltt_f1.is_causal_cold_start_fold(X_va1))
+        score_f1 = candidate_score(ltt_f1, X_va1, y_va1)
+        self.assertEqual(score_f1, 0.0)
+
+        # Fold 2 (has valid prior history): LocalTickerTarget produces non-constant signal, not penalized
+        f2_train_idx, f2_val_idx = splits[1]
+        X_tr2 = X_all.loc[X_all.index[f2_train_idx]]
+        y_tr2 = y_all[f2_train_idx]
+        X_va2 = X_all.loc[X_all.index[f2_val_idx]]
+        y_va2 = y_all[f2_val_idx]
+
+        ltt_f2 = LocalTickerTarget(
+            persistence_mode="last",
+            persistence_lag=2,
+            target_horizon_eras=2,
+            era_col="era",
+            ticker_col="numerai_ticker",
+        )
+        ltt_f2.fit(X_tr2, y_tr2)
+        self.assertFalse(ltt_f2.is_causal_cold_start_fold(X_va2))
+        score_f2 = candidate_score(ltt_f2, X_va2, y_va2)
+        self.assertGreater(score_f2, -0.5)
+
+        # Degenerate constant predictor on non-cold-start Fold 2 MUST still be penalized to -1.0
+        zero_rule_f2 = LocalTickerTarget(
+            persistence_mode="zero_rule",
+            persistence_lag=2,
+            target_horizon_eras=2,
+            era_col="era",
+            ticker_col="numerai_ticker",
+        )
+        zero_rule_f2.fit(X_tr2, y_tr2)
+        self.assertFalse(zero_rule_f2.is_causal_cold_start_fold(X_va2))
+        score_zero_f2 = candidate_score(zero_rule_f2, X_va2, y_va2)
+        self.assertEqual(score_zero_f2, -1.0)
+
+    def test_target_scale_aligned_mae_and_bias_preserve_rank_corr(self) -> None:
+        rng = np.random.default_rng(99)
+        eras = np.repeat(np.arange(1, 7), 40)
+        raw_signal = rng.normal(0.0, 1.0, size=len(eras))
+        targets = np.clip(0.5 + 0.12 * raw_signal + rng.normal(0.0, 0.18, size=len(eras)), 0.0, 1.0)
+        # Simulate era_zscore predictions (mean ~0.0, std ~1.0) vs target-scale [0, 1] predictions
+        z_preds = (raw_signal - np.mean(raw_signal)) / np.std(raw_signal)
+        unit_preds = np.clip(0.5 + 0.12 * z_preds, 0.0, 1.0)
+
+        res_z = evaluate_numerai_predictions(targets, z_preds, eras=eras, verbose=False)
+        res_u = evaluate_numerai_predictions(targets, unit_preds, eras=eras, verbose=False)
+
+        self.assertTrue(res_z["prediction_scale_mismatch"])
+        self.assertFalse(res_u["prediction_scale_mismatch"])
+        self.assertAlmostEqual(res_z["numerai_corr"], res_u["numerai_corr"], places=3)
+        self.assertAlmostEqual(res_z["spearman"], res_u["spearman"], places=3)
+        self.assertLess(abs(res_z["forecast_bias"]), 0.05)
+        self.assertGreater(abs(res_z["raw_forecast_bias"]), 0.40)
+        self.assertLess(res_z["mae"], 0.35)
+        self.assertGreater(res_z["raw_mae"], 0.70)
+
+    def test_minirocket_numpy_backend_and_dl_unity_budget_config(self) -> None:
+        mr_nb = json.loads((NOTEBOOKS_DIR / "minirocket_unity.ipynb").read_text(encoding="utf-8"))
+        mr_src = "\n".join("".join(c.get("source", [])) for c in mr_nb["cells"] if c.get("cell_type") == "code")
+        self.assertIn("backend='numpy'", mr_src)
+        self.assertIn("Categorical(['numpy'])", mr_src)
+
+        dl_nb = json.loads((NOTEBOOKS_DIR / "dl_unity.ipynb").read_text(encoding="utf-8"))
+        dl_src = "\n".join("".join(c.get("source", [])) for c in dl_nb["cells"] if c.get("cell_type") == "code")
+        self.assertIsNone(re.search(r"(?m)^\s*n_iter\s*=", dl_src))
+        for token in (
+            "n_iter_mlp = 10",
+            "n_iter_realmlp = 10",
+            "n_iter_tabm = 10",
+            "n_iter_resnet = 10",
+            "DL_N_ITER_BY_MODEL",
+            "model_n_iter = int(DL_N_ITER_BY_MODEL[_tag])",
+            "time_guard_enabled = True",
+            "max_candidate_seconds = 900.0",
+        ):
+            self.assertIn(token, dl_src)
+
+        if TORCH_AVAILABLE:
+            df, feat_cols = make_synthetic_numerai_panel(n_eras=8, n_tickers=24, n_features=6, seed=21)
+            X_tr = df.loc[df["era"] <= 6, ["era"] + feat_cols].copy()
+            y_tr = df.loc[df["era"] <= 6, "target"].to_numpy(dtype=np.float32)
+            X_va = df.loc[df["era"] > 6, ["era"] + feat_cols].copy()
+            y_va = df.loc[df["era"] > 6, "target"].to_numpy(dtype=np.float32)
+
+            t0 = time.perf_counter()
+            est = MLPNumeraiEstimator(
+                hidden_sizes=(32,),
+                n_epochs=2,
+                batch_size=64,
+                prefer_gpu=True,
+                era_col="era",
+                random_state=21,
+            )
+            est.fit(X_tr, y_tr)
+            score = candidate_score(est, X_va, y_va)
+            elapsed = time.perf_counter() - t0
+            self.assertTrue(np.isfinite(score))
+            self.assertGreater(score, -1.0)
+            self.assertLess(elapsed, 30.0)
 
 
 if __name__ == "__main__":

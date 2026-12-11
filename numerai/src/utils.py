@@ -1940,8 +1940,18 @@ def _print_evaluation_report(
         f"Cumulative CORR Drawdown: {res['corr_drawdown']:.4f} pts | Max TuW: {tuw_info['tuw_max_eras']} eras "
         f"({tuw_info['tuw_max_years']:.2f} yr) | HHI (+ / -): {res['hhi_pos']:.4f} / {res['hhi_neg']:.4f}"
     )
-    print(f"Mean Absolute Error (MAE): {res['mae']:.4f}")
-    print(f"Forecast Bias (mean(y - y_hat)): {res['forecast_bias']:.4f}")
+    if res.get("prediction_scale_mismatch", False):
+        print(
+            f"Mean Absolute Error (MAE, target-aligned): {res['mae']:.4f} "
+            f"(raw={res.get('raw_mae', res['mae']):.4f})"
+        )
+        print(
+            f"Forecast Bias (target-aligned mean(y - y_hat)): {res['forecast_bias']:.4f} "
+            f"(raw={res.get('raw_forecast_bias', res['forecast_bias']):.4f})"
+        )
+    else:
+        print(f"Mean Absolute Error (MAE): {res['mae']:.4f}")
+        print(f"Forecast Bias (mean(y - y_hat)): {res['forecast_bias']:.4f}")
     print(f"Directional Hit Rate: {res['directional_hit_rate']:.4f} ({res['directional_accuracy_pct']:.1f}%)")
     print(
         f"Era CORR White-Noise & Regime Tests | Lag-1 ACF: {res['era_corr_lag1_acf']:.4f} | "
@@ -2055,9 +2065,15 @@ def evaluate_numerai_predictions(
     min_trl_out = float(np.round(min_trl, 1)) if np.isfinite(min_trl) else float(np.inf)
     hhi_info = compute_hhi_concentration(numerai_era_corrs)
     tuw_info = compute_drawdown_and_tuw(numerai_era_corrs, is_returns=True)
-    mae_val = float(np.round(mean_absolute_error(targets, preds), 4)) if len(targets) else 0.0
-    forecast_bias = float(np.round(np.mean(targets - preds), 4)) if len(targets) else 0.0
+    raw_mae = float(np.round(mean_absolute_error(targets, preds), 4)) if len(targets) else 0.0
+    raw_forecast_bias = float(np.round(np.mean(targets - preds), 4)) if len(targets) else 0.0
     scale_errs = _compute_target_scaled_error_metrics(targets, preds)
+    if scale_errs["prediction_scale_mismatch"]:
+        mae_val = float(scale_errs["scaled_mae"])
+        forecast_bias = float(scale_errs["scaled_bias"])
+    else:
+        mae_val = raw_mae
+        forecast_bias = raw_forecast_bias
     raw_lag1_acf = _safe_autocorr(numerai_era_corrs.to_numpy(dtype=np.float64), lag=1) if n_eras >= 3 else 0.0
     era_corr_lag1_acf = float(np.round(raw_lag1_acf, 4)) if np.isfinite(raw_lag1_acf) else 0.0
 
@@ -2121,6 +2137,8 @@ def evaluate_numerai_predictions(
         "hhi_neg": float(hhi_info["hhi_neg"]),
         "mae": mae_val,
         "forecast_bias": forecast_bias,
+        "raw_mae": raw_mae,
+        "raw_forecast_bias": raw_forecast_bias,
         **scale_errs,
         "directional_hit_rate": directional_hit_rate,
         "era_corr_lag1_acf": era_corr_lag1_acf,
@@ -2940,7 +2958,9 @@ def build_experiment_setup(
     )
     resolved_era_tag = era_tag if era_tag is not None else f"all_eras_stride{resolved_era_stride}"
     experiment_name = f"numerai_{data_version}_{resolved_era_tag}_{model_tag}"
-    results_dir = Path(workspace_root) / f"results_{experiment_name}_{target_col}_{knobs['clean_search']}"
+    workspace_path = Path(workspace_root)
+    results_dir = workspace_path / f"results_{experiment_name}_{target_col}_{knobs['clean_search']}"
+    results_root = workspace_path / "results"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     configure_error_binning(mode=error_bin_mode, pct_bins=error_pct_bins, zero_tols=error_zero_tols, abs_bins=error_abs_bins)
@@ -3040,6 +3060,8 @@ def build_experiment_setup(
         "wandb_project": wandb_project,
         "lgbm_n_jobs": int(lgbm_n_jobs),
         "lgbm_verbosity": int(lgbm_verbosity),
+        "workspace_root": workspace_path,
+        "results_root": results_root,
         "results_dir": results_dir,
         "timestamp": timestamp,
         "VALIDATION_PARAM_SPACE": validation_param_space,
@@ -3344,7 +3366,22 @@ def candidate_score(
     era_corrs_arr = era_corrs.to_numpy(dtype=np.float64) if len(era_corrs) else np.empty(0, dtype=np.float64)
     all_zero_era_corrs = bool(len(era_corrs_arr) == 0 or float(np.max(np.abs(era_corrs_arr))) <= 1e-12)
     is_const_pred = bool(_is_constant_1d(preds) or all_zero_era_corrs)
-    if is_const_pred:
+    cold_start_fn = getattr(inner_est, "is_causal_cold_start_fold", None)
+    is_cold_start_fold = bool(callable(cold_start_fn) and cold_start_fn(X, eras=eras))
+    if is_const_pred and is_cold_start_fold:
+        _, effective_version, mmc_fallback = compute_versioned_candidate_score(
+            era_corrs,
+            era_mmcs=fold_mmcs,
+            score_version=score_version,
+        )
+        score_val = 0.0
+        mean_corr = 0.0
+        std_corr = 0.0
+        spearman_mean = 0.0
+        sharpe_val = 0.0
+        pos_era_pct = 0.0
+        era_consistency_pct = 0.0
+    elif is_const_pred:
         _, effective_version, mmc_fallback = compute_versioned_candidate_score(
             era_corrs,
             era_mmcs=fold_mmcs,
@@ -3374,8 +3411,13 @@ def candidate_score(
         era_consistency_pct = float(np.mean(era_corrs.to_numpy(dtype=np.float64) > 0.002) * 100.0) if len(era_corrs) else 0.0
 
     if len(targets):
-        mae_val = float(mean_absolute_error(targets, preds))
-        bias_val = float(np.mean(targets - preds))
+        scale_errs = _compute_target_scaled_error_metrics(targets, preds)
+        if scale_errs["prediction_scale_mismatch"]:
+            mae_val = float(scale_errs["scaled_mae"])
+            bias_val = float(scale_errs["scaled_bias"])
+        else:
+            mae_val = float(mean_absolute_error(targets, preds))
+            bias_val = float(np.mean(targets - preds))
         in_unit_scale = (float(np.nanmin(preds)) >= -0.05) and (float(np.nanmax(preds)) <= 1.05) and (0.15 <= float(np.mean(preds)) <= 0.85)
         pred_center = 0.5 if in_unit_scale else float(np.nanmedian(preds))
         non_neutral = np.abs(targets - 0.5) > 1e-9
@@ -3405,7 +3447,8 @@ def candidate_score(
         "score_version": effective_version,
         "requested_score_version": str(score_version or "v0_default").strip().lower(),
         "mmc_missing_fallback": bool(mmc_fallback),
-        "is_constant_pred": bool(is_const_pred),
+        "is_constant_pred": bool(is_const_pred and not is_cold_start_fold),
+        "is_cold_start_fold": bool(is_cold_start_fold),
         "score_value": float(score_val),
         "numerai_corr": mean_corr,
         "era_corr_std": std_corr,
@@ -3430,7 +3473,12 @@ def candidate_score(
     )
     acc_pct = float(bin_shares.get("accurate_pct", np.nan))
     acc_tag = f", Acc {acc_pct:.1f}%" if np.isfinite(acc_pct) else ""
-    const_tag = " [CONSTANT PRED PENALIZED -> -1.0000]" if is_const_pred else ""
+    if is_const_pred and is_cold_start_fold:
+        const_tag = " [CAUSAL COLD-START FOLD -> 0.0000 (unpenalized)]"
+    elif is_const_pred:
+        const_tag = " [CONSTANT PRED PENALIZED -> -1.0000]"
+    else:
+        const_tag = ""
     print(
         f"  [Fold Score | {effective_version}] Score: {score_val:.4f}{const_tag} | "
         f"Science: CORR {mean_corr * 100.0:+.2f}% (std={std_corr:.4f}), Sharpe {sharpe_val:.2f}, "
@@ -6465,15 +6513,17 @@ def build_quick_results_df(
                 score_versions_col.append(str(matched_records[0].get("score_version", "v0_default")))
             else:
                 score_versions_col.append("unknown")
+            non_cold_records = [rec for rec in matched_records if not rec.get("is_cold_start_fold", False)]
+            effective_records = non_cold_records if non_cold_records else matched_records
             for out_col, src_key, decimals in metric_specs:
-                if matched_records:
-                    val = float(np.mean([float(rec.get(src_key, np.nan)) for rec in matched_records]))
+                if effective_records:
+                    val = float(np.mean([float(rec.get(src_key, np.nan)) for rec in effective_records]))
                     agg_cols[out_col].append(round(val, decimals))
                 else:
                     agg_cols[out_col].append(np.nan)
             fold_era_corrs = [
                 rec["era_corrs"]
-                for rec in matched_records
+                for rec in effective_records
                 if isinstance(rec.get("era_corrs"), pd.Series) and len(rec["era_corrs"]) > 0
             ]
             if fold_era_corrs:
@@ -10661,7 +10711,9 @@ def load_prior_benchmark_summaries(
     default_validation_years: float = 399.0 / 52.0,
 ) -> pd.DataFrame:
     """Controller loading and deduplicating archived `summary_*.json` files via pure DataFrame pipes."""
-    raw_df = read_prior_summary_records(results_root, exclude_dir=exclude_dir)
+    resolved_root = Path(results_root)
+    resolved_exclude = Path(exclude_dir) if exclude_dir is not None else None
+    raw_df = read_prior_summary_records(resolved_root, exclude_dir=resolved_exclude)
     if raw_df.empty:
         return pd.DataFrame()
     return raw_df.pipe(

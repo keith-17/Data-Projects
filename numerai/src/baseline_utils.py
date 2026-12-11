@@ -1398,6 +1398,13 @@ class LocalTickerTarget(BaseNumeraiEstimator):
 
         self.ticker_lookup_: Dict[str, float] = {}
         self.ticker_history_: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        if era_values is not None and len(era_values) > 0:
+            era_int_bounds = np.asarray(era_values, dtype=np.int64)
+            self.train_min_era_: Optional[int] = int(np.min(era_int_bounds))
+            self.train_max_era_: Optional[int] = int(np.max(era_int_bounds))
+        else:
+            self.train_min_era_ = None
+            self.train_max_era_ = None
         mode = "none" if self.persistence_mode is None else str(self.persistence_mode).strip().lower()
         self.active_persistence_mode_ = mode
         raw_lag = int(self.persistence_lag) if self.persistence_lag not in (None, "none", "None", "", 0) else 0
@@ -1489,6 +1496,27 @@ class LocalTickerTarget(BaseNumeraiEstimator):
         raw_train_pred = self._causal_persistence_lookup(X_df, era_values)
         self._fit_bias_correction(target_values, raw_train_pred, era_values)
         return self
+
+    def is_causal_cold_start_fold(self, X: Any, eras: Optional[Any] = None) -> bool:
+        """Return True when every query era precedes `train_min_era_ + effective_lag_eras_` (zero strictly causal history)."""
+        if getattr(self, "_aborted_fit_", False):
+            return False
+        mode = getattr(self, "active_persistence_mode_", "none")
+        if mode in ("none", "", "zero_rule"):
+            return False
+        train_min_era = getattr(self, "train_min_era_", None)
+        if train_min_era is None or not getattr(self, "ticker_history_", None):
+            return False
+        if eras is not None:
+            era_arr = pd.to_numeric(pd.Series(np.asarray(eras).ravel()), errors="coerce").dropna().to_numpy(dtype=np.int64)
+        elif isinstance(X, pd.DataFrame) and self.era_col in X.columns:
+            era_arr = pd.to_numeric(X[self.era_col], errors="coerce").dropna().to_numpy(dtype=np.int64)
+        else:
+            return False
+        if len(era_arr) == 0:
+            return False
+        eff_lag = int(getattr(self, "effective_lag_eras_", 0))
+        return bool(int(np.max(era_arr)) - eff_lag < int(train_min_era))
 
     def predict(self, X: Any) -> np.ndarray:
         aborted = self._aborted_predict(X)

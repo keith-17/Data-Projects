@@ -336,9 +336,15 @@ def plot_executive_overview_comparison(
     utils_mod = get_utils_module()
     live_config = dict(live_round_config) if live_round_config is not None else utils_mod.fetch_live_numerai_round_config(allow_network=allow_network)
     live_leaderboard = dict(live_leaderboard_snapshot) if live_leaderboard_snapshot is not None else utils_mod.fetch_live_numerai_leaderboard_snapshot(allow_network=allow_network)
+    resolved_results_root = Path(results_root) if results_root is not None else None
+    resolved_current_output_dir = Path(current_output_dir) if current_output_dir is not None else None
     prior_df = (
-        utils_mod.load_prior_benchmark_summaries(results_root, exclude_dir=current_output_dir, current_model_tag=model_tag)
-        if results_root is not None
+        utils_mod.load_prior_benchmark_summaries(
+            resolved_results_root,
+            exclude_dir=resolved_current_output_dir,
+            current_model_tag=model_tag,
+        )
+        if resolved_results_root is not None
         else pd.DataFrame()
     )
     risk_free_rate = float(getattr(headline_basis, "risk_free_rate_annual", DEFAULT_RISK_FREE_RATE_ANNUAL))
