@@ -304,8 +304,12 @@ class LinearFamilyNumeraiEstimator(BaseNumeraiEstimator):
 
         col_pos = {str(c): i for i, c in enumerate(feature_cols)}
         sel_names = [str(c) for c in self.selected_feature_names_ if str(c) in col_pos]
-        if mtype in ("spline_ridge", "theil_sen", "ard"):
+        if mtype == "quantile":
+            sel_names = sel_names[: min(len(sel_names), 20)]
+        elif mtype in ("spline_ridge", "theil_sen", "ard"):
             sel_names = sel_names[: min(len(sel_names), 25)]
+        elif mtype == "ransac":
+            sel_names = sel_names[: min(len(sel_names), 80)]
         self.selected_features_ = sel_names
         self.selected_indices_ = np.asarray([col_pos[c] for c in sel_names], dtype=np.int64)
 
@@ -342,10 +346,11 @@ class LinearFamilyNumeraiEstimator(BaseNumeraiEstimator):
             w = np.ones(len(y_arr), dtype=np.float64)
 
         self.feature_mean_ = np.mean(X_mat, axis=0)
-        X_c = X_mat - self.feature_mean_
-        self.feature_scale_ = np.std(X_c, axis=0)
+        X_mat -= self.feature_mean_
+        self.feature_scale_ = np.std(X_mat, axis=0)
         self.feature_scale_ = np.where(self.feature_scale_ > 1e-12, self.feature_scale_, 1.0)
-        X_scaled = X_c / self.feature_scale_
+        X_mat /= self.feature_scale_
+        X_scaled = X_mat
 
         if mtype == "fixed_effects" and era_values is not None:
             era_series = pd.Series(np.asarray(era_values).ravel())
@@ -355,9 +360,18 @@ class LinearFamilyNumeraiEstimator(BaseNumeraiEstimator):
             y_fit_target = y_arr
 
         max_rows = max(500, int(self.max_fit_rows or 50_000))
-        if mtype in ("quantile", "theil_sen", "ransac", "ard") and len(y_fit_target) > max_rows:
+        effective_row_caps = {
+            "quantile": min(max_rows, 2_000),
+            "theil_sen": min(max_rows, 4_000),
+            "ard": min(max_rows, 25_000),
+            "ransac": min(max_rows, 25_000),
+            "huber": min(max_rows, 50_000),
+            "linear_svr": min(max_rows, 50_000),
+        }
+        row_cap = effective_row_caps.get(mtype)
+        if row_cap is not None and len(y_fit_target) > row_cap:
             rng = np.random.default_rng(int(self.random_state))
-            sub_idx = np.sort(rng.choice(len(y_fit_target), size=max_rows, replace=False))
+            sub_idx = np.sort(rng.choice(len(y_fit_target), size=row_cap, replace=False))
             X_fit = X_scaled[sub_idx]
             y_fit = y_fit_target[sub_idx]
             w_fit = w[sub_idx]
@@ -417,13 +431,15 @@ class LinearFamilyNumeraiEstimator(BaseNumeraiEstimator):
     def _score_scaled_matrix(self, X_scaled: np.ndarray) -> np.ndarray:
         """Compute raw predictions from a standardized feature matrix."""
         if self.fm_coef_ is not None:
-            return float(self.fm_intercept_) + (X_scaled @ self.fm_coef_)
-        if self.linear_model_ is None:
+            preds = float(self.fm_intercept_) + (X_scaled @ self.fm_coef_)
+        elif self.linear_model_ is None:
             return np.full(len(X_scaled), 0.5, dtype=np.float64)
-        if self.is_classifier_:
+        elif self.is_classifier_:
             proba = np.asarray(self.linear_model_.predict_proba(X_scaled), dtype=np.float64)
-            return proba[:, 1] if proba.shape[1] > 1 else proba[:, 0]
-        return np.asarray(self.linear_model_.predict(X_scaled), dtype=np.float64).ravel()
+            preds = proba[:, 1] if proba.shape[1] > 1 else proba[:, 0]
+        else:
+            preds = np.asarray(self.linear_model_.predict(X_scaled), dtype=np.float64).ravel()
+        return np.where(np.isfinite(preds), preds, 0.5)
 
     def predict(self, X: Any) -> np.ndarray:
         aborted = self._aborted_predict(X)
@@ -458,8 +474,6 @@ def build_linear_pipelines(
     model_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Build scikit-learn Pipelines for Family 1 Linear Models (Ridge control + variants)."""
-    from sklearn.pipeline import Pipeline as SkPipeline
-
     specs: Dict[str, Tuple[str, Dict[str, Any]]] = {
         "Ridge": ("ridge_baseline", {"alpha": 100.0}),
         "ElasticNet": ("elasticnet", {"alpha": 0.01, "l1_ratio": 0.5}),
@@ -510,5 +524,5 @@ def build_linear_pipelines(
                 random_state=random_state,
                 **extra,
             )
-        pipelines[name] = SkPipeline([("estimator", est)])
+        pipelines[name] = Pipeline([("estimator", est)])
     return pipelines

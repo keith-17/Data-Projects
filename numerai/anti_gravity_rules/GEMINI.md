@@ -9,6 +9,10 @@
   - Always use `$env:USERPROFILE\anaconda3\envs\assess_grid_research\Scripts\kaggle.exe` (Kaggle CLI `>= 2.2.5`, OAuth via `~/.kaggle/credentials.json`) for Kaggle pushes and live log streaming (`kaggle kernels logs -f`).
   - Push `src/*.py` updates to Kaggle dataset `keithmarange/numerai-vadym` before pushing notebooks.
   - Push notebooks to the exact original Kaggle kernels:
-    - `notebooks/baseline_unity.ipynb` -> `keithmarange/baseline-unity` (`https://www.kaggle.com/code/keithmarange/baseline-unity`)
-    - `notebooks/lightgbm_unity.ipynb` -> `keithmarange/lightgbm-unity` (`https://www.kaggle.com/code/keithmarange/lightgbm-unity`)
-    - `notebooks/minirocket_unity.ipynb` -> `keithmarange/minirocket-is-retep` (`https://www.kaggle.com/code/keithmarange/minirocket-is-retep`)
+    - `notebooks/baseline.ipynb` -> `keithmarange/baseline-unity` (`https://www.kaggle.com/code/keithmarange/baseline-unity`)
+    - `notebooks/lightgbm.ipynb` -> `keithmarange/lightgbm-unity` (`https://www.kaggle.com/code/keithmarange/lightgbm-unity`)
+    - `notebooks/minirocket.ipynb` -> `keithmarange/minirocket-is-retep` (`https://www.kaggle.com/code/keithmarange/minirocket-is-retep`)
+    - `notebooks/dl.ipynb` -> `keithmarange/dl-unity` (`https://www.kaggle.com/code/keithmarange/dl-unity`)
+    - `notebooks/linear_models.ipynb` -> `keithmarange/linear-models-unity` (`https://www.kaggle.com/code/keithmarange/linear-models-unity`)
+    - `notebooks/econometric_time_series.ipynb` -> `keithmarange/econometric-time-series-unity` (`https://www.kaggle.com/code/keithmarange/econometric-time-series-unity`)
+    - `notebooks/state_sequencing.ipynb` -> `keithmarange/state-sequencing` (`https://www.kaggle.com/code/keithmarange/state-sequencing`)

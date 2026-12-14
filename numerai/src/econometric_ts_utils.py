@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 from sklearn.base import clone
 from sklearn.linear_model import Ridge
+from sklearn.pipeline import Pipeline
 from statsmodels.tsa.arima.model import ARIMA as StatsmodelsARIMA
 from statsmodels.tsa.holtwinters import Holt as StatsmodelsHolt
 from statsmodels.tsa.statespace.sarimax import SARIMAX as StatsmodelsSARIMAX
@@ -284,10 +285,11 @@ class EconometricTSNumeraiEstimator(BaseNumeraiEstimator):
                 era_values = np.asarray(era_values).ravel()[valid_y]
 
         self.feature_mean_ = np.mean(X_mat, axis=0)
-        X_c = X_mat - self.feature_mean_
-        self.feature_scale_ = np.std(X_c, axis=0)
+        X_mat -= self.feature_mean_
+        self.feature_scale_ = np.std(X_mat, axis=0)
         self.feature_scale_ = np.where(self.feature_scale_ > 1e-12, self.feature_scale_, 1.0)
-        X_scaled = X_c / self.feature_scale_
+        X_mat /= self.feature_scale_
+        X_scaled = X_mat
 
         self.intercept_ = float(np.mean(y_arr))
         y_c = y_arr - self.intercept_
@@ -347,8 +349,6 @@ def build_econometric_pipelines(
     model_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Build scikit-learn Pipelines for Family 4A Econometric Time Series Models."""
-    from sklearn.pipeline import Pipeline as SkPipeline
-
     specs: Dict[str, Tuple[str, Dict[str, Any]]] = {
         "ARIMA": ("arima", {"ar_order": 1, "diff_order": 0, "ma_order": 0}),
         "SARIMA": ("sarima", {"ar_order": 1, "seasonal_period": 4}),
@@ -390,5 +390,5 @@ def build_econometric_pipelines(
                 random_state=random_state,
                 **extra,
             )
-        pipelines[name] = SkPipeline([("estimator", est)])
+        pipelines[name] = Pipeline([("estimator", est)])
     return pipelines

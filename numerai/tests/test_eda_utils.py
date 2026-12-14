@@ -1,4 +1,4 @@
-"""Unit and integration tests for Numerai v6.0 Unity two-tier EDA modules and notebooks/eda_unity.ipynb."""
+"""Unit and integration tests for Numerai v6.0 Unity two-tier EDA modules and notebooks/eda.ipynb."""
 
 from __future__ import annotations
 
@@ -117,10 +117,10 @@ TuplePathAndMeta = tuple[Path, list[str]]
 
 
 class TestEdaNotebookStandards(unittest.TestCase):
-    """Verify notebooks/eda_unity.ipynb follows every repository coding standard."""
+    """Verify notebooks/eda.ipynb follows every repository coding standard."""
 
     def test_eda_notebook_compiles_and_obeys_coding_rules(self) -> None:
-        nb_path = NOTEBOOKS_DIR / "eda_unity.ipynb"
+        nb_path = NOTEBOOKS_DIR / "eda.ipynb"
         self.assertTrue(nb_path.is_file(), f"Missing {nb_path}")
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         cells = nb.get("cells", [])
@@ -130,7 +130,7 @@ class TestEdaNotebookStandards(unittest.TestCase):
             if cell.get("cell_type") != "code":
                 continue
             src = "".join(cell.get("source", []))
-            self.assertNotIn("." + "iloc", src, f"Forbidden indexer in eda_unity.ipynb cell {idx}")
+            self.assertNotIn("." + "iloc", src, f"Forbidden indexer in eda.ipynb cell {idx}")
             self.assertIsNone(re.search(r"^\s*(async\s+)?def\s+", src, flags=re.M), f"Function def in cell {idx}")
             self.assertIsNone(re.search(r"\blambda\b", src), f"Anonymous lambda in cell {idx}")
             if idx > 1:
@@ -141,7 +141,7 @@ class TestEdaNotebookStandards(unittest.TestCase):
             cleaned_lines = [line for line in src.splitlines() if not line.lstrip().startswith(("%", "!"))]
             cleaned_src = "\n".join(cleaned_lines)
             if cleaned_src.strip():
-                compile(cleaned_src, f"eda_unity.ipynb:cell_{idx}", "exec")
+                compile(cleaned_src, f"eda.ipynb:cell_{idx}", "exec")
 
 
 class TestComputeProfileAndFeatureGroups(unittest.TestCase):

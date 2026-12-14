@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from sklearn.base import clone
 from sklearn.linear_model import Ridge
+from sklearn.pipeline import Pipeline
 from statsmodels.tsa.statespace.structural import UnobservedComponents
 
 from baseline_utils import BaseNumeraiEstimator, _slice_cols_float64
@@ -328,10 +329,11 @@ class StateSequencingNumeraiEstimator(BaseNumeraiEstimator):
                 era_values = np.asarray(era_values).ravel()[valid_y]
 
         self.feature_mean_ = np.mean(X_mat, axis=0)
-        X_c = X_mat - self.feature_mean_
-        self.feature_scale_ = np.std(X_c, axis=0)
+        X_mat -= self.feature_mean_
+        self.feature_scale_ = np.std(X_mat, axis=0)
         self.feature_scale_ = np.where(self.feature_scale_ > 1e-12, self.feature_scale_, 1.0)
-        X_scaled = X_c / self.feature_scale_
+        X_mat /= self.feature_scale_
+        X_scaled = X_mat
 
         self.intercept_ = float(np.mean(y_arr))
         y_c = y_arr - self.intercept_
@@ -411,8 +413,6 @@ def build_state_sequencing_pipelines(
     model_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Build scikit-learn Pipelines for Family 4B State & Sequencing Models."""
-    from sklearn.pipeline import Pipeline as SkPipeline
-
     specs: Dict[str, Tuple[str, Dict[str, Any]]] = {
         "HMM": ("hmm", {"n_states": 3, "ridge_alpha": 50.0}),
         "MarkovChain": ("markov_chain", {"n_states": 3, "horizon_steps": 1}),
@@ -439,5 +439,5 @@ def build_state_sequencing_pipelines(
             random_state=random_state,
             **extra,
         )
-        pipelines[name] = SkPipeline([("estimator", est)])
+        pipelines[name] = Pipeline([("estimator", est)])
     return pipelines

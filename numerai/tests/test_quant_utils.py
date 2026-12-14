@@ -682,10 +682,10 @@ class TestRiskAndSizingSuite(unittest.TestCase):
         )
 
         for nb_name, results_var in (
-            ("baseline_unity.ipynb", "baseline_results"),
-            ("lightgbm_unity.ipynb", "model_results"),
-            ("minirocket_unity.ipynb", "model_results"),
-            ("dl_unity.ipynb", "model_results"),
+            ("baseline.ipynb", "baseline_results"),
+            ("lightgbm.ipynb", "model_results"),
+            ("minirocket.ipynb", "model_results"),
+            ("dl.ipynb", "model_results"),
         ):
             nb = json.loads((NOTEBOOKS_DIR / nb_name).read_text(encoding="utf-8"))
             target_sources = []

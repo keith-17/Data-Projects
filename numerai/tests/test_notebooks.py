@@ -15,6 +15,9 @@ import unittest
 from functools import partial
 from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, clone
@@ -106,15 +109,39 @@ from utils import (
     simulate_variant_pnl,
     walk_forward_predict,
 )
+import utils as utils_mod
 import visual_utils
 
 
 UNITY_NOTEBOOKS = (
-    "baseline_unity.ipynb",
-    "lightgbm_unity.ipynb",
-    "minirocket_unity.ipynb",
-    "dl_unity.ipynb",
+    "baseline.ipynb",
+    "lightgbm.ipynb",
+    "minirocket.ipynb",
+    "dl.ipynb",
+    "linear_models.ipynb",
+    "econometric_time_series.ipynb",
+    "state_sequencing.ipynb",
 )
+
+STANDARD_DL_STYLE_ANALYSIS_SECTIONS = (
+    "## 1. Executive Scorecard (1A–1B)",
+    "## 2. Core Performance & Money Visuals (2A–2D)",
+    "### NumerAPI v6.0 Dataset Discovery & True MMC vs BMC Proxy Check",
+    "### 2A. Simulated Numerai Staking P&L Dashboard (£)",
+    "### 2B. Monte Carlo Block-Bootstrap Risk Analysis (£)",
+    "### 2C–2D. Cumulative (2C) & Rolling 20-Era (2D) Validation CORR",
+    "## 3. Model Diagnostics & Residual Visuals (3A–3E)",
+    "### 3A. Model Diagnostics Table",
+    "### 3B. Error-Direction Envelope Analysis",
+    "### 3D–3E. Model Interpretability (3D) & Top CV Candidates (3E)",
+    "## 4. AFML Backtest Visual Story (4A–4B)",
+    "### 4A. Statistical Credibility & Regime Dashboard",
+    "### 4B. AFML Backtest Credibility Reference Table",
+    "## 5. Optional Community Companion: 5A. `numereval` (Council of Elders)",
+    "### 5B. Candidate Scoring & Fit Timing Analysis",
+)
+
+_NOTEBOOK_BUILTIN_NAMES = frozenset(dir(builtins)) | frozenset({"display", "get_ipython", "__file__", "__name__"})
 
 
 def _strip_notebook_magics(code: str) -> str:
@@ -321,6 +348,216 @@ def _find_nested_callables_and_lambdas(py_path: object) -> list[str]:
     return violations
 
 
+def _collect_ast_target_names(target: ast.AST) -> set[str]:
+    """Extract all variable identifiers bound by an AST assignment/loop target."""
+    names: set[str] = set()
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.update(_collect_ast_target_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.update(_collect_ast_target_names(target.value))
+    return names
+
+
+def _check_ast_expr_names(
+    node: ast.AST | None,
+    cell_idx: int,
+    defined: set[str],
+    deleted_in_cell: dict[str, tuple[int, int]],
+    local_scopes: tuple[str, ...],
+    comp_vars: frozenset[str],
+    issues: list[str],
+) -> None:
+    """Recursively inspect an AST expression for undefined names and use-after-del errors."""
+    if node is None:
+        return
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+        inner_vars = set(comp_vars)
+        for gen in node.generators:
+            _check_ast_expr_names(gen.iter, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(inner_vars), issues)
+            inner_vars.update(_collect_ast_target_names(gen.target))
+            for if_clause in gen.ifs:
+                _check_ast_expr_names(if_clause, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(inner_vars), issues)
+        if isinstance(node, ast.DictComp):
+            _check_ast_expr_names(node.key, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(inner_vars), issues)
+            _check_ast_expr_names(node.value, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(inner_vars), issues)
+        else:
+            _check_ast_expr_names(node.elt, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(inner_vars), issues)
+        return
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        if node.id not in defined and node.id not in comp_vars and node.id not in local_scopes:
+            if node.id in deleted_in_cell:
+                del_cell, del_line = deleted_in_cell[node.id]
+                issues.append(
+                    f"cell {cell_idx} line {node.lineno}: use-after-del of '{node.id}' (deleted at cell {del_cell} line {del_line})"
+                )
+            else:
+                issues.append(f"cell {cell_idx} line {node.lineno}: undefined name '{node.id}'")
+        return
+    for child in ast.iter_child_nodes(node):
+        _check_ast_expr_names(child, cell_idx, defined, deleted_in_cell, local_scopes, comp_vars, issues)
+
+
+def _walk_ast_stmt_names(
+    stmt: ast.AST,
+    cell_idx: int,
+    defined: set[str],
+    deleted_in_cell: dict[str, tuple[int, int]],
+    setup_keys: set[str],
+    local_scopes: tuple[str, ...],
+    issues: list[str],
+) -> None:
+    """Track variable definitions, deletions, and loads across statements in execution order."""
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        fn = stmt.value.func
+        if (
+            isinstance(fn, ast.Attribute)
+            and fn.attr == "update"
+            and isinstance(fn.value, ast.Call)
+            and isinstance(fn.value.func, ast.Name)
+            and fn.value.func.id == "globals"
+        ):
+            defined.update(setup_keys)
+    if isinstance(stmt, ast.Import):
+        for alias in stmt.names:
+            bound = alias.asname or alias.name.split(".")[0]
+            defined.add(bound)
+            deleted_in_cell.pop(bound, None)
+        return
+    if isinstance(stmt, ast.ImportFrom):
+        for alias in stmt.names:
+            bound = alias.asname or alias.name
+            defined.add(bound)
+            deleted_in_cell.pop(bound, None)
+        return
+    if isinstance(stmt, ast.Delete):
+        for target in stmt.targets:
+            if isinstance(target, ast.Name):
+                if target.id not in defined and target.id not in local_scopes:
+                    issues.append(f"cell {cell_idx} line {stmt.lineno}: del of undefined name '{target.id}'")
+                defined.discard(target.id)
+                deleted_in_cell[target.id] = (cell_idx, stmt.lineno)
+        return
+    if isinstance(stmt, ast.Assign):
+        _check_ast_expr_names(stmt.value, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(), issues)
+        for target in stmt.targets:
+            if isinstance(target, (ast.Subscript, ast.Attribute)):
+                _check_ast_expr_names(target.value, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(), issues)
+                if isinstance(target, ast.Subscript):
+                    _check_ast_expr_names(target.slice, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(), issues)
+            for bound in _collect_ast_target_names(target):
+                defined.add(bound)
+                deleted_in_cell.pop(bound, None)
+        return
+    if isinstance(stmt, ast.AnnAssign):
+        _check_ast_expr_names(stmt.value, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(), issues)
+        for bound in _collect_ast_target_names(stmt.target):
+            defined.add(bound)
+            deleted_in_cell.pop(bound, None)
+        return
+    if isinstance(stmt, ast.AugAssign):
+        _check_ast_expr_names(stmt.target, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(), issues)
+        _check_ast_expr_names(stmt.value, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(), issues)
+        return
+    if isinstance(stmt, ast.For):
+        _check_ast_expr_names(stmt.iter, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(), issues)
+        for bound in _collect_ast_target_names(stmt.target):
+            defined.add(bound)
+            deleted_in_cell.pop(bound, None)
+        for sub_stmt in stmt.body + stmt.orelse:
+            _walk_ast_stmt_names(sub_stmt, cell_idx, defined, deleted_in_cell, setup_keys, local_scopes, issues)
+        return
+    if isinstance(stmt, ast.With):
+        for item in stmt.items:
+            _check_ast_expr_names(item.context_expr, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(), issues)
+            if item.optional_vars is not None:
+                for bound in _collect_ast_target_names(item.optional_vars):
+                    defined.add(bound)
+                    deleted_in_cell.pop(bound, None)
+        for sub_stmt in stmt.body:
+            _walk_ast_stmt_names(sub_stmt, cell_idx, defined, deleted_in_cell, setup_keys, local_scopes, issues)
+        return
+    if isinstance(stmt, ast.If):
+        _check_ast_expr_names(stmt.test, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(), issues)
+        saved_del = dict(deleted_in_cell)
+        for sub_stmt in stmt.body:
+            _walk_ast_stmt_names(sub_stmt, cell_idx, defined, deleted_in_cell, setup_keys, local_scopes, issues)
+        body_del = dict(deleted_in_cell)
+        deleted_in_cell.clear()
+        deleted_in_cell.update(saved_del)
+        for sub_stmt in stmt.orelse:
+            _walk_ast_stmt_names(sub_stmt, cell_idx, defined, deleted_in_cell, setup_keys, local_scopes, issues)
+        if stmt.orelse:
+            both_del = set(body_del) & set(deleted_in_cell)
+            for key in list(deleted_in_cell):
+                if key not in both_del:
+                    deleted_in_cell.pop(key, None)
+        else:
+            for key, val in body_del.items():
+                if key not in saved_del:
+                    deleted_in_cell[key] = val
+        return
+    if isinstance(stmt, ast.Try):
+        for sub_stmt in stmt.body:
+            _walk_ast_stmt_names(sub_stmt, cell_idx, defined, deleted_in_cell, setup_keys, local_scopes, issues)
+        for handler in stmt.handlers:
+            extra_scopes = set(local_scopes)
+            if handler.name:
+                extra_scopes.add(handler.name)
+            for sub_stmt in handler.body:
+                _walk_ast_stmt_names(sub_stmt, cell_idx, defined, deleted_in_cell, setup_keys, tuple(extra_scopes), issues)
+        for sub_stmt in stmt.orelse + stmt.finalbody:
+            _walk_ast_stmt_names(sub_stmt, cell_idx, defined, deleted_in_cell, setup_keys, local_scopes, issues)
+        return
+    _check_ast_expr_names(stmt, cell_idx, defined, deleted_in_cell, local_scopes, frozenset(), issues)
+
+
+def _audit_notebook_name_flow(nb_path: Path, setup_keys: set[str]) -> list[str]:
+    """Audit a notebook top-to-bottom for undefined variable references and use-after-del bugs."""
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    defined = set(_NOTEBOOK_BUILTIN_NAMES)
+    deleted_in_cell: dict[str, tuple[int, int]] = {}
+    issues: list[str] = []
+    for idx, cell in enumerate(nb.get("cells", [])):
+        if cell.get("cell_type") != "code":
+            continue
+        clean = _strip_notebook_magics("".join(cell.get("source", [])))
+        if not clean.strip():
+            continue
+        tree = ast.parse(clean, filename=f"{nb_path.name}:cell_{idx}")
+        for stmt in tree.body:
+            _walk_ast_stmt_names(stmt, idx, defined, deleted_in_cell, setup_keys, (), issues)
+    return [f"{nb_path.name} {msg}" for msg in issues]
+
+
+def _audit_notebook_empty_code_cell_spacing(nb_path: Path) -> list[str]:
+    """Verify every non-empty code cell is immediately followed by an empty code cell."""
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    cells = nb.get("cells", [])
+    violations: list[str] = []
+    for idx, cell in enumerate(cells):
+        if cell.get("cell_type") != "code":
+            continue
+        src = "".join(cell.get("source", []))
+        if not src.strip():
+            continue
+        next_ok = (
+            (idx + 1) < len(cells)
+            and cells[idx + 1].get("cell_type") == "code"
+            and "".join(cells[idx + 1].get("source", [])).strip() == ""
+        )
+        if not next_ok:
+            violations.append(f"{nb_path.name} cell {idx}: non-empty code cell not followed by empty code cell")
+    return violations
+
+
+def _noop_plt_show(*args: object, **kwargs: object) -> None:
+    """No-op replacement for `matplotlib.pyplot.show` during headless unit tests."""
+    return None
+
+
 class TestNotebookStructureAndStandards(unittest.TestCase):
     """Validate structure, syntax, coding standards, and required sections across all Unity notebooks."""
 
@@ -388,7 +625,7 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
                     "# Analysis",
                 )
                 analysis_sections_by_nb = {
-                    "baseline_unity.ipynb": (
+                    "baseline.ipynb": (
                         "## 1. Ranking & Multi-Horizon Accuracy",
                         "### 1A–1B. Executive Scorecard (Money & Science Tables)",
                         "### 1C. Cumulative & Rolling 20-Era Validation CORR",
@@ -406,57 +643,12 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
                         "### 5B. Model Interpretability & Top CV Candidates",
                         "### 5C. Optional Community Companion: `numereval` (Council of Elders)",
                     ),
-                    "lightgbm_unity.ipynb": (
-                        "## 1. Executive Scorecard (1A–1B)",
-                        "## 2. Core Performance & Money Visuals (2A–2D)",
-                        "### NumerAPI v6.0 Dataset Discovery & True MMC vs BMC Proxy Check",
-                        "### 2A. Simulated Numerai Staking P&L Dashboard (£)",
-                        "### 2B. Monte Carlo Block-Bootstrap Risk Analysis (£)",
-                        "### 2C–2D. Cumulative (2C) & Rolling 20-Era (2D) Validation CORR",
-                        "## 3. Model Diagnostics & Residual Visuals (3A–3E)",
-                        "### 3A. Model Diagnostics Table",
-                        "### 3B. Error-Direction Envelope Analysis",
-                        "### 3D–3E. Model Interpretability (3D) & Top CV Candidates (3E)",
-                        "## 4. AFML Backtest Visual Story (4A–4B)",
-                        "### 4A. Statistical Credibility & Regime Dashboard",
-                        "### 4B. AFML Backtest Credibility Reference Table",
-                        "## 5. Optional Community Companion: 5A. `numereval` (Council of Elders)",
-                        "### 5B. Candidate Scoring & Fit Timing Analysis",
-                    ),
-                    "minirocket_unity.ipynb": (
-                        "## 1. Executive Scorecard (1A–1B)",
-                        "## 2. Core Performance & Money Visuals (2A–2D)",
-                        "### NumerAPI v6.0 Dataset Discovery & True MMC vs BMC Proxy Check",
-                        "### 2A. Simulated Numerai Staking P&L Dashboard (£)",
-                        "### 2B. Monte Carlo Block-Bootstrap Risk Analysis (£)",
-                        "### 2C–2D. Cumulative (2C) & Rolling 20-Era (2D) Validation CORR",
-                        "## 3. Model Diagnostics & Residual Visuals (3A–3E)",
-                        "### 3A. Model Diagnostics Table",
-                        "### 3B. Error-Direction Envelope Analysis",
-                        "### 3D–3E. Model Interpretability (3D) & Top CV Candidates (3E)",
-                        "## 4. AFML Backtest Visual Story (4A–4B)",
-                        "### 4A. Statistical Credibility & Regime Dashboard",
-                        "### 4B. AFML Backtest Credibility Reference Table",
-                        "## 5. Optional Community Companion: 5A. `numereval` (Council of Elders)",
-                        "### 5B. Candidate Scoring & Fit Timing Analysis",
-                    ),
-                    "dl_unity.ipynb": (
-                        "## 1. Executive Scorecard (1A–1B)",
-                        "## 2. Core Performance & Money Visuals (2A–2D)",
-                        "### NumerAPI v6.0 Dataset Discovery & True MMC vs BMC Proxy Check",
-                        "### 2A. Simulated Numerai Staking P&L Dashboard (£)",
-                        "### 2B. Monte Carlo Block-Bootstrap Risk Analysis (£)",
-                        "### 2C–2D. Cumulative (2C) & Rolling 20-Era (2D) Validation CORR",
-                        "## 3. Model Diagnostics & Residual Visuals (3A–3E)",
-                        "### 3A. Model Diagnostics Table",
-                        "### 3B. Error-Direction Envelope Analysis",
-                        "### 3D–3E. Model Interpretability (3D) & Top CV Candidates (3E)",
-                        "## 4. AFML Backtest Visual Story (4A–4B)",
-                        "### 4A. Statistical Credibility & Regime Dashboard",
-                        "### 4B. AFML Backtest Credibility Reference Table",
-                        "## 5. Optional Community Companion: 5A. `numereval` (Council of Elders)",
-                        "### 5B. Candidate Scoring & Fit Timing Analysis",
-                    ),
+                    "lightgbm.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
+                    "minirocket.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
+                    "dl.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
+                    "linear_models.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
+                    "econometric_time_series.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
+                    "state_sequencing.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
                 }
                 expected_sections = common_sections + analysis_sections_by_nb.get(nb_name, ())
                 section_positions = []
@@ -482,16 +674,16 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
             "plot_top2_residuals_vs_actual",
         )
         expected_symbols = {
-            "baseline_unity.ipynb": (
+            "baseline.ipynb": (
                 "BestBinLookup",
                 "AutoCorrFlip",
                 "LocalTickerTarget",
                 "clear_extraction_cache",
                 "run_baseline",
             ) + shared_analysis_symbols,
-            "lightgbm_unity.ipynb": ("LightGBMNumeraiEstimator",) + shared_analysis_symbols,
-            "minirocket_unity.ipynb": ("MiniRocketNumeraiEstimator",) + shared_analysis_symbols,
-            "dl_unity.ipynb": (
+            "lightgbm.ipynb": ("LightGBMNumeraiEstimator",) + shared_analysis_symbols,
+            "minirocket.ipynb": ("MiniRocketNumeraiEstimator",) + shared_analysis_symbols,
+            "dl.ipynb": (
                 "MLPNumeraiEstimator",
                 "RealMLPNumeraiEstimator",
                 "TabMNumeraiEstimator",
@@ -499,6 +691,21 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
                 "build_dl_pipelines",
                 "extract_dl_interpretability",
                 "display_dl_interpretability",
+            ) + shared_analysis_symbols,
+            "linear_models.ipynb": (
+                "build_linear_pipelines",
+                "extract_family_interpretability",
+                "display_family_interpretability",
+            ) + shared_analysis_symbols,
+            "econometric_time_series.ipynb": (
+                "build_econometric_pipelines",
+                "extract_family_interpretability",
+                "display_family_interpretability",
+            ) + shared_analysis_symbols,
+            "state_sequencing.ipynb": (
+                "build_state_sequencing_pipelines",
+                "extract_family_interpretability",
+                "display_family_interpretability",
             ) + shared_analysis_symbols,
         }
         for nb_name, symbols in expected_symbols.items():
@@ -508,8 +715,117 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
                 with self.subTest(notebook=nb_name, symbol=sym):
                     self.assertIn(sym, cell1_src)
 
+    def test_all_notebooks_have_zero_undefined_names_or_use_after_del(self) -> None:
+        setup_keys = set(
+            build_experiment_setup(
+                model_tag="baselines",
+                baseline_mode=["ridge"],
+                search_mode="grid",
+                score_version="v1_skepta",
+                data_version="v6.0",
+                era_stride=12,
+                save_results=False,
+            ).keys()
+        )
+        violations: list[str] = []
+        for nb_path in sorted(NOTEBOOKS_DIR.glob("*.ipynb")):
+            violations.extend(_audit_notebook_name_flow(nb_path, setup_keys))
+        self.assertEqual(
+            violations,
+            [],
+            "Undefined names or use-after-del errors detected in notebooks:\n" + "\n".join(violations),
+        )
+
+    def test_all_notebooks_follow_empty_code_cell_spacing(self) -> None:
+        violations: list[str] = []
+        for nb_path in sorted(NOTEBOOKS_DIR.glob("*.ipynb")):
+            violations.extend(_audit_notebook_empty_code_cell_spacing(nb_path))
+        self.assertEqual(
+            violations,
+            [],
+            "Empty-code-cell spacing rule violated:\n" + "\n".join(violations),
+        )
+
+    def test_family_notebooks_have_correct_model_tags_and_no_stale_dl_refs(self) -> None:
+        expected_tags = {
+            "linear_models.ipynb": "linear_models",
+            "econometric_time_series.ipynb": "econometric_ts",
+            "state_sequencing.ipynb": "state_sequencing",
+        }
+        for nb_name, expected_tag in expected_tags.items():
+            nb = json.loads((NOTEBOOKS_DIR / nb_name).read_text(encoding="utf-8"))
+            full_code = "\n".join(
+                "".join(cell.get("source", []))
+                for cell in nb.get("cells", [])
+                if cell.get("cell_type") == "code"
+            )
+            with self.subTest(notebook=nb_name):
+                self.assertIn(f"model_tag='{expected_tag}'", full_code)
+                self.assertNotIn("model_tag='dl'", full_code)
+                self.assertNotIn("'model_tag': 'dl'", full_code)
+                self.assertNotIn("dl_utils", full_code)
+                self.assertNotIn("import torch", full_code)
+                self.assertNotIn("dl_models", full_code)
+                self.assertIn("include_model_slug=True", full_code)
+
+    def test_baseline_cell_150_hp_effect_summary_executes_without_use_after_del(self) -> None:
+        nb = json.loads((NOTEBOOKS_DIR / "baseline.ipynb").read_text(encoding="utf-8"))
+        target_cells = [
+            "".join(cell.get("source", []))
+            for cell in nb.get("cells", [])
+            if cell.get("cell_type") == "code"
+            and "display_top_cv_candidates(cv_analysis_artifacts)" in "".join(cell.get("source", []))
+            and "build_hyperparam_effect_summary(cv_analysis_artifacts)" in "".join(cell.get("source", []))
+        ]
+        self.assertEqual(len(target_cells), 1, "Expected exactly one Cell 150 HP-effect summary cell in baseline.ipynb")
+
+        sample_cv_df = pd.DataFrame(
+            [
+                {
+                    "rank": 1,
+                    "mean_test_score": 0.015,
+                    "mean_numerai_corr": 0.015,
+                    "mean_sharpe": 0.85,
+                    "mean_fit_time": 1.2,
+                    "param_estimator__alpha": 100.0,
+                    "param_estimator__extractor__correlation_method": "pandas_mean",
+                },
+                {
+                    "rank": 2,
+                    "mean_test_score": 0.011,
+                    "mean_numerai_corr": 0.011,
+                    "mean_sharpe": 0.65,
+                    "mean_fit_time": 1.8,
+                    "param_estimator__alpha": 10.0,
+                    "param_estimator__extractor__correlation_method": "spearman",
+                },
+            ]
+        )
+        cv_art = extract_cv_analysis_artifacts({"RidgeBaseline": sample_cv_df}, top_n=5, save_results=False)
+        ns = {
+            "cv_analysis_artifacts": cv_art,
+            "display_top_cv_candidates": display_top_cv_candidates,
+            "build_hyperparam_effect_summary": utils_mod.build_hyperparam_effect_summary,
+            "display_compact_dataframe": utils_mod.display_compact_dataframe,
+            "plot_hyperparam_correlation_bars": visual_utils.plot_hyperparam_correlation_bars,
+            "plot_categorical_knob_dumbbell": visual_utils.plot_categorical_knob_dumbbell,
+            "results_dir": Path(tempfile.gettempdir()),
+            "timestamp": "20261214_000000",
+            "experiment_name": "test_baseline_cell150",
+            "save_plots": False,
+            "gc": gc,
+        }
+        orig_show = plt.show
+        plt.show = _noop_plt_show
+        try:
+            exec(compile(target_cells[0], "baseline.ipynb:cell_150", "exec"), ns)
+        finally:
+            plt.show = orig_show
+        self.assertNotIn("cv_analysis_artifacts", ns)
+        self.assertNotIn("_hp_effects", ns)
+
     def test_minirocket_interpretability_receives_feature_group_mapping(self) -> None:
-        nb = json.loads((NOTEBOOKS_DIR / "minirocket_unity.ipynb").read_text(encoding="utf-8"))
+        nb = json.loads((NOTEBOOKS_DIR / "minirocket.ipynb").read_text(encoding="utf-8"))
         notebook_src = "\n".join("".join(cell.get("source", [])) for cell in nb.get("cells", []))
         self.assertIn(
             "extract_minirocket_interpretability(fitted_default_models, model_name=model_name, "
@@ -519,7 +835,7 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
 
 
 class TestBaselineNotebookUtils(unittest.TestCase):
-    """Unit tests for baseline_unity.ipynb helpers and estimators in src/baseline_utils.py."""
+    """Unit tests for baseline.ipynb helpers and estimators in src/baseline_utils.py."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -770,7 +1086,7 @@ class TestBaselineNotebookUtils(unittest.TestCase):
 
 
 class TestLightGBMNotebookUtils(unittest.TestCase):
-    """Unit tests for lightgbm_unity.ipynb estimator & helpers in src/lgbm_utils.py."""
+    """Unit tests for lightgbm.ipynb estimator & helpers in src/lgbm_utils.py."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -857,7 +1173,7 @@ class TestLightGBMNotebookUtils(unittest.TestCase):
 
 
 class TestMiniRocketNotebookUtils(unittest.TestCase):
-    """Unit tests for minirocket_unity.ipynb estimator & helpers in src/minirocket_utils.py."""
+    """Unit tests for minirocket.ipynb estimator & helpers in src/minirocket_utils.py."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1031,7 +1347,7 @@ class TestMiniRocketNotebookUtils(unittest.TestCase):
 
 
 class TestDeepLearningNotebookUtils(unittest.TestCase):
-    """Unit tests for dl_unity.ipynb estimators & helpers in src/dl_utils.py."""
+    """Unit tests for dl.ipynb estimators & helpers in src/dl_utils.py."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1149,7 +1465,7 @@ class TestDeepLearningNotebookUtils(unittest.TestCase):
         self.assertEqual(len(preds), 65)
         self.assertTrue(np.all(np.isfinite(preds)))
 
-        # Pipeline builder & per-model Grid/Bayesian cells in dl_unity.ipynb
+        # Pipeline builder & per-model Grid/Bayesian cells in dl.ipynb
         ext = NumeraiExtractions(top_k=4)
         pipes = build_dl_pipelines(["MLP", "RealMLP", "TabM", "ResNet"], ext)
         self.assertEqual(list(pipes.keys()), ["MLP", "RealMLP", "TabM", "ResNet"])
@@ -1159,8 +1475,8 @@ class TestDeepLearningNotebookUtils(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_dl_pipelines(["UnknownDL"], ext)
 
-        # Verify dl_unity.ipynb defines separate per-model Grid and Bayesian param cells and validates them cleanly
-        nb = json.loads((NOTEBOOKS_DIR / "dl_unity.ipynb").read_text(encoding="utf-8"))
+        # Verify dl.ipynb defines separate per-model Grid and Bayesian param cells and validates them cleanly
+        nb = json.loads((NOTEBOOKS_DIR / "dl.ipynb").read_text(encoding="utf-8"))
         md_headings = [
             line.strip()
             for cell in nb["cells"]
@@ -1486,7 +1802,7 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
 
     def test_baseline_target_search_routing_with_bayes_mode_produces_valid_grid(self) -> None:
 
-        nb = json.loads((NOTEBOOKS_DIR / "baseline_unity.ipynb").read_text(encoding="utf-8"))
+        nb = json.loads((NOTEBOOKS_DIR / "baseline.ipynb").read_text(encoding="utf-8"))
         routing_src = next(
             "".join(c["source"])
             for c in nb["cells"]
@@ -1533,7 +1849,7 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         self.assertGreaterEqual(len(deduped), 1)
 
     def test_lightgbm_target_search_cell_executes_end_to_end(self) -> None:
-        """Execute lightgbm_unity.ipynb Cell 39 under experiment_type='target_search' on synthetic multi-target data."""
+        """Execute lightgbm.ipynb Cell 39 under experiment_type='target_search' on synthetic multi-target data."""
 
         # Ensure none of the 3 Unity notebooks pass the invalid min_val_era= kwarg to purge_train_before_validation
         for nb_name in UNITY_NOTEBOOKS:
@@ -1558,7 +1874,7 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         mock_loader = partial(_synthetic_unity_cached_loader, tr_df=tr_df, va_df=va_df, feat_cols=feat_cols)
         mock_val_subset = partial(_synthetic_unity_val_subset_loader, va_df=va_df)
 
-        nb = json.loads((NOTEBOOKS_DIR / "lightgbm_unity.ipynb").read_text(encoding="utf-8"))
+        nb = json.loads((NOTEBOOKS_DIR / "lightgbm.ipynb").read_text(encoding="utf-8"))
         cell_39_src = "".join(nb["cells"][39]["source"])
         lgbm_pipe = Pipeline([
             ("estimator", LightGBMNumeraiEstimator(n_estimators=8, min_child_samples=5, n_jobs=1, lgbm_verbosity=-1))
@@ -1661,13 +1977,8 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
             self.assertTrue((Path(tmp_dir) / "20260101_000000_test_lgbm_ts_target_search.csv").is_file())
 
     def test_all_unity_notebooks_enforce_single_source_of_truth_and_ordering_guards(self) -> None:
-        """Guard against premature prediction stripping, stale hardcoded labels, missing DL bounds, and pre-enrichment exports."""
-        for nb_name in (
-            "baseline_unity.ipynb",
-            "lightgbm_unity.ipynb",
-            "minirocket_unity.ipynb",
-            "dl_unity.ipynb",
-        ):
+        """Guard against premature prediction stripping, stale hardcoded labels, missing bounds, and pre-enrichment exports."""
+        for nb_name in UNITY_NOTEBOOKS:
             nb = json.loads((NOTEBOOKS_DIR / nb_name).read_text(encoding="utf-8"))
             code_cells = [
                 (idx, "".join(c.get("source", [])))
@@ -1919,12 +2230,12 @@ class TestExperimentLogFixes(unittest.TestCase):
         self.assertGreater(res_z["raw_mae"], 0.70)
 
     def test_minirocket_numpy_backend_and_dl_unity_budget_config(self) -> None:
-        mr_nb = json.loads((NOTEBOOKS_DIR / "minirocket_unity.ipynb").read_text(encoding="utf-8"))
+        mr_nb = json.loads((NOTEBOOKS_DIR / "minirocket.ipynb").read_text(encoding="utf-8"))
         mr_src = "\n".join("".join(c.get("source", [])) for c in mr_nb["cells"] if c.get("cell_type") == "code")
         self.assertIn("backend='numpy'", mr_src)
         self.assertIn("Categorical(['numpy'])", mr_src)
 
-        dl_nb = json.loads((NOTEBOOKS_DIR / "dl_unity.ipynb").read_text(encoding="utf-8"))
+        dl_nb = json.loads((NOTEBOOKS_DIR / "dl.ipynb").read_text(encoding="utf-8"))
         dl_src = "\n".join("".join(c.get("source", [])) for c in dl_nb["cells"] if c.get("cell_type") == "code")
         self.assertIsNone(re.search(r"(?m)^\s*n_iter\s*=", dl_src))
         for per_model_var in (
@@ -1935,7 +2246,7 @@ class TestExperimentLogFixes(unittest.TestCase):
         ):
             self.assertIsNotNone(
                 re.search(rf"(?m)^\s*{per_model_var}\s*=\s*[1-9]\d*\b", dl_src),
-                f"Expected positive integer budget assignment for {per_model_var} in dl_unity.ipynb",
+                f"Expected positive integer budget assignment for {per_model_var} in dl.ipynb",
             )
         for token in (
             "DL_N_ITER_BY_MODEL",

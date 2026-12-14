@@ -73,9 +73,9 @@ Added directly into the Analysis sections of all three Unity notebooks with both
 
 | Path | Responsibility |
 | :--- | :--- |
-| `notebooks/baseline_unity.ipynb` | End-to-end deterministic baselines (`BestBinLookup`, `AutoCorrFlip`, `LocalTickerTarget`, `GlobalTickerTarget`, `SingleBestFeature`, `RidgeBaseline`, `KalmanFilter`, `RandomShuffle`) + full Analysis & Stress Suite |
-| `notebooks/lightgbm_unity.ipynb` | End-to-end `LightGBMNumeraiEstimator` with shared binned dataset caching + full Analysis & Stress Suite |
-| `notebooks/minirocket_unity.ipynb` | End-to-end pure-NumPy causal `MiniRocketNumeraiEstimator` + full Analysis & Stress Suite |
+| `notebooks/baseline.ipynb` | End-to-end deterministic baselines (`BestBinLookup`, `AutoCorrFlip`, `LocalTickerTarget`, `GlobalTickerTarget`, `SingleBestFeature`, `RidgeBaseline`, `KalmanFilter`, `RandomShuffle`) + full Analysis & Stress Suite |
+| `notebooks/lightgbm.ipynb` | End-to-end `LightGBMNumeraiEstimator` with shared binned dataset caching + full Analysis & Stress Suite |
+| `notebooks/minirocket.ipynb` | End-to-end pure-NumPy causal `MiniRocketNumeraiEstimator` + full Analysis & Stress Suite |
 | `src/config.py` | Centralized Numerai Classic payout constants, `StakingBasis` contracts, and R1393/R1399 dates |
 | `src/data_utils.py` | Unity v6.0 data loading, local Parquet caching, chunked validation streaming, and v6 benchmark/meta discovery |
 | `src/afml_utils.py` | Purged/Combinatorial CV, ONC clustering, PSD correlation & Ledoit–Wolf shrunk covariance, PSR/DSR/PBO, neutralization, and FNC |
@@ -113,9 +113,9 @@ $env:PATH = "$env:USERPROFILE\anaconda3\envs\ds_kaggle;$env:USERPROFILE\anaconda
 
 ### 2. Run a Unity Experiment Notebook (Local or Kaggle)
 1. Open any of the three notebooks under `notebooks/`:
-   - `notebooks/baseline_unity.ipynb`
-   - `notebooks/lightgbm_unity.ipynb`
-   - `notebooks/minirocket_unity.ipynb`
+   - `notebooks/baseline.ipynb`
+   - `notebooks/lightgbm.ipynb`
+   - `notebooks/minirocket.ipynb`
 2. Configure experiment settings in **Setup** (`feature_set`, `era_stride`, `search_mode`, `eval_mode`, `save_plots`).
 3. Run top-to-bottom — data is downloaded automatically via `kagglehub` / `kaggle` API with `numerapi` fallback and cached locally, validation runs in RAM-safe 52-era prefetched chunks, and all executive scorecards, stress dashboards, and `summary_*.json` files are exported to `results/`.
 

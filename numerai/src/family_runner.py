@@ -7,19 +7,15 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
 import pandas as pd
 
 from baseline_utils import clear_extraction_cache, run_baseline
 from config import STAKING_BASIS_REALISTIC_LIVE
-from quant_utils import (
-    build_compact_afml_reference_table,
-    compute_deflated_sharpe_ratio,
-    compute_pbo_cscv,
-)
+from quant_utils import build_compact_afml_reference_table
 from utils import (
     build_afml_diagnostics_df,
     build_feature_importance_share_and_group_summary,
-    build_quick_results_df,
     display_compact_dataframe,
     export_winner_scorecard_json,
     plot_interpretability_share_and_groups,
@@ -138,7 +134,19 @@ def run_model_family_suite(
         clear_extraction_cache()
         gc.collect()
 
-    comparison_df = build_quick_results_df(model_results)
+    summary_rows: List[Dict[str, Any]] = []
+    for variant_key, entry in model_results.items():
+        row = {
+            k: v
+            for k, v in entry.items()
+            if k not in ("validation_preds", "validation_era_corrs", "fnc_era_corrs", "params")
+        }
+        row.setdefault("variant", str(variant_key))
+        summary_rows.append(row)
+    comparison_df = pd.DataFrame(summary_rows)
+    sort_cols = [c for c in ("validation_dsr", "validation_lo_sharpe", "validation_sharpe", "validation_corr") if c in comparison_df.columns]
+    if sort_cols:
+        comparison_df = comparison_df.sort_values(sort_cols, ascending=False, kind="stable").reset_index(drop=True)
     elapsed_s = time.perf_counter() - t0
     print(f"\nCompleted {len(active_models)} model(s) in {elapsed_s:.1f}s.")
     return model_results, comparison_df, cv_trial_stats, best_pipelines
@@ -151,6 +159,7 @@ def run_family_analysis_summary(
     *,
     results_dir: Optional[Path] = None,
     experiment_name: str = "numerai_family",
+    model_tag: str = "family",
     timestamp: str = "",
     save_results: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
@@ -182,12 +191,62 @@ def run_family_analysis_summary(
     if save_results and results_dir is not None:
         results_dir.mkdir(parents=True, exist_ok=True)
         export_winner_scorecard_json(
-            results_dir / f"{timestamp}_{experiment_name}_winner_scorecard.json",
+            comparison_df,
             best_variant_name=best_variant,
-            comparison_df=comparison_df,
-            model_results=dict(model_results),
+            model_tag=str(model_tag),
+            output_dir=results_dir,
+            experiment_meta={
+                "experiment_name": str(experiment_name),
+                "timestamp": str(timestamp),
+            },
         )
     return afml_df, compact_afml_df, best_variant
+
+
+def _extract_estimator_importance_vector(est: Any, n_features: int) -> Optional[np.ndarray]:
+    """Extract a 1D non-negative feature-weight vector aligned with `n_features` from any family estimator."""
+    if n_features <= 0:
+        return None
+    raw_imp = getattr(est, "coef_", None)
+    if raw_imp is None:
+        raw_imp = getattr(est, "fm_coef_", None)
+    linear_model = getattr(est, "linear_model_", None)
+    if raw_imp is None and linear_model is not None:
+        raw_imp = getattr(linear_model, "coef_", None)
+        if raw_imp is None and hasattr(linear_model, "named_steps"):
+            ridge_step = linear_model.named_steps.get("ridge")
+            if ridge_step is not None:
+                raw_imp = getattr(ridge_step, "coef_", None)
+        if raw_imp is None and hasattr(linear_model, "estimator_"):
+            raw_imp = getattr(linear_model.estimator_, "coef_", None)
+        if raw_imp is None and hasattr(linear_model, "x_weights_"):
+            raw_imp = np.linalg.norm(np.asarray(linear_model.x_weights_, dtype=np.float64), axis=1)
+        if raw_imp is None and hasattr(linear_model, "theta_") and hasattr(linear_model, "var_"):
+            theta = np.asarray(linear_model.theta_, dtype=np.float64)
+            var_ = np.asarray(linear_model.var_, dtype=np.float64)
+            if theta.ndim == 2 and theta.shape[0] >= 2 and theta.shape[1] == n_features:
+                raw_imp = np.abs(theta[1] - theta[0]) / np.sqrt(np.maximum(var_[0] + var_[1], 1e-8))
+    if raw_imp is None:
+        return None
+
+    arr = np.abs(np.asarray(raw_imp, dtype=np.float64))
+    if arr.ndim == 2:
+        if arr.shape[1] == n_features:
+            arr = np.mean(arr, axis=0)
+        elif arr.shape[0] == n_features:
+            arr = np.mean(arr, axis=1)
+        else:
+            arr = arr.ravel()
+    else:
+        arr = arr.ravel()
+
+    if arr.size == n_features:
+        return arr
+    if arr.size > n_features and (arr.size % n_features) == 0:
+        return np.mean(arr.reshape(n_features, -1), axis=1)
+    if arr.size == 0:
+        return None
+    return arr[: min(n_features, arr.size)]
 
 
 def extract_family_interpretability(
@@ -198,34 +257,43 @@ def extract_family_interpretability(
     feature_groups: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Extract feature-importance share & group distribution tables for any family estimator."""
-    import numpy as np
-
+    empty_payload: Dict[str, Any] = {
+        "model_name": model_name,
+        "importance_df": pd.DataFrame(),
+        "share_summary": {},
+        "feature_share_df": pd.DataFrame(),
+        "group_share_df": pd.DataFrame(),
+    }
     pipe = fitted_models.get(model_name)
     if pipe is None:
-        return {"model_name": model_name, "feature_share_df": pd.DataFrame(), "group_share_df": pd.DataFrame()}
-    est = pipe.named_steps.get("estimator", pipe)
-    feat_names = list(getattr(est, "selected_features_", []) or [])
-    raw_imp = getattr(est, "coef_", None)
-    if raw_imp is None:
-        raw_imp = getattr(est, "fm_coef_", None)
-    if raw_imp is None and getattr(est, "linear_model_", None) is not None:
-        raw_imp = getattr(est.linear_model_, "coef_", None)
-    if raw_imp is None or len(feat_names) == 0:
-        return {"model_name": model_name, "feature_share_df": pd.DataFrame(), "group_share_df": pd.DataFrame()}
-    imp_arr = np.abs(np.asarray(raw_imp, dtype=np.float64).ravel())
+        return empty_payload
+    est = pipe.named_steps.get("estimator", pipe) if hasattr(pipe, "named_steps") else pipe
+    feat_names = [str(c) for c in (getattr(est, "selected_features_", []) or [])]
+    imp_arr = _extract_estimator_importance_vector(est, len(feat_names))
+    if imp_arr is None or len(feat_names) == 0:
+        return empty_payload
     eff_len = min(len(feat_names), len(imp_arr))
     if eff_len == 0:
-        return {"model_name": model_name, "feature_share_df": pd.DataFrame(), "group_share_df": pd.DataFrame()}
-    feature_share_df, group_share_df = build_feature_importance_share_and_group_summary(
-        feat_names[:eff_len],
-        imp_arr[:eff_len],
+        return empty_payload
+
+    importance_df = (
+        pd.DataFrame({"feature": feat_names[:eff_len], "abs_weight": imp_arr[:eff_len]})
+        .sort_values("abs_weight", ascending=False, kind="stable")
+        .reset_index(drop=True)
+    )
+    share_summary = build_feature_importance_share_and_group_summary(
+        importance_df,
+        feature_col="feature",
+        importance_col="abs_weight",
         feature_groups=feature_groups,
         top_n=max(1, int(top_n)),
     )
     return {
         "model_name": model_name,
-        "feature_share_df": feature_share_df,
-        "group_share_df": group_share_df,
+        "importance_df": importance_df,
+        "share_summary": share_summary,
+        "feature_share_df": share_summary.get("top_share_df", pd.DataFrame()),
+        "group_share_df": share_summary.get("group_summary_df", pd.DataFrame()),
     }
 
 
@@ -240,16 +308,18 @@ def display_family_interpretability(
     """Display compact feature-share & group-distribution tables/plots for a family model."""
     m_name = str(interp.get("model_name", "Model"))
     feat_df = interp.get("feature_share_df")
-    grp_df = interp.get("group_share_df")
+    share_summary = interp.get("share_summary")
     if feat_df is None or len(feat_df) == 0:
         print(f"[3D | {m_name}] No linear/factor importance weights available.")
         return
-    display_compact_dataframe(feat_df.head(15), title=f"3D. Top Feature Share — {m_name}")
-    if grp_df is not None and len(grp_df) > 0:
-        display_compact_dataframe(grp_df, title=f"3D. Feature Group Share — {m_name}")
-    save_path = (
-        results_dir / f"{timestamp}_{experiment_name}_3d_{m_name.lower().replace(' ', '_')}_interpretability.png"
-        if (save_results and results_dir is not None)
-        else None
-    )
-    plot_interpretability_share_and_groups(feat_df, grp_df, title=f"{m_name} — Feature & Group Share", save_path=save_path)
+    display_compact_dataframe(feat_df.head(15), title=f"3D-i. Top Feature Share — {m_name}")
+    if isinstance(share_summary, Mapping) and int(share_summary.get("n_total_features", 0)) > 0:
+        plot_interpretability_share_and_groups(
+            share_summary,
+            model_label=m_name,
+            metric_label="Abs Weight",
+            results_dir=results_dir,
+            timestamp=timestamp,
+            experiment_name=experiment_name,
+            save_results=save_results,
+        )
