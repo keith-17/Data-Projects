@@ -1856,7 +1856,7 @@ class RidgeBaseline(BaseNumeraiEstimator):
             verbose=verbose,
             random_state=random_state,
         )
-        self.alpha = float(alpha)
+        self.alpha = alpha
 
     def fit(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "RidgeBaseline":
         return self._fit_with_fail_safe(
@@ -2016,7 +2016,7 @@ class KalmanFilter(BaseNumeraiEstimator):
         process_noise: float = 1e-4,
         obs_noise: float = 1.0,
         prior_variance: float = 0.05,
-        uncertainty_weighting: str = "inverse_std",
+        uncertainty_weighting: Optional[str] = "inverse_std",
         uncertainty_strength: float = 1.0,
         top_k: Optional[int] = 40,
         correlation_method: Optional[str] = "pandas_mean",
@@ -2052,11 +2052,11 @@ class KalmanFilter(BaseNumeraiEstimator):
             verbose=verbose,
             random_state=random_state,
         )
-        self.process_noise = float(process_noise)
-        self.obs_noise = float(obs_noise)
-        self.prior_variance = float(prior_variance)
-        self.uncertainty_weighting = str(uncertainty_weighting)
-        self.uncertainty_strength = float(uncertainty_strength)
+        self.process_noise = process_noise
+        self.obs_noise = obs_noise
+        self.prior_variance = prior_variance
+        self.uncertainty_weighting = uncertainty_weighting
+        self.uncertainty_strength = uncertainty_strength
 
     def fit(self, X: Any, y: Any, sample_weight: Optional[Any] = None, eras: Optional[Any] = None) -> "KalmanFilter":
         return self._fit_with_fail_safe(
@@ -2179,7 +2179,7 @@ class KalmanFilter(BaseNumeraiEstimator):
     def _predict_with_uncertainty(self, X_scaled: np.ndarray) -> np.ndarray:
         """Compute posterior mean predictions down-weighted by epistemic variance x^T P x."""
         signal = X_scaled @ self.coef_
-        mode = str(self.uncertainty_weighting).strip().lower()
+        mode = "none" if self.uncertainty_weighting is None else str(self.uncertainty_weighting).strip().lower()
         strength = max(0.0, float(self.uncertainty_strength))
         if mode != "none" and strength > 0.0 and hasattr(self, "posterior_cov_"):
             ep_var = np.maximum(np.einsum("ij,jk,ik->i", X_scaled, self.posterior_cov_, X_scaled), 0.0)

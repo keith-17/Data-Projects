@@ -2010,3 +2010,422 @@ def plot_quant_alpha_regime_stability_dashboard(
     fig.suptitle(f"{prefix}Markov Regimes, Benchmark Alpha–Beta, Diversification & Forward Stability — {variant_name}", fontsize=12.5, fontweight="bold", y=0.995)
     finalize_and_save_figure(fig, save_path, dpi=150)
 
+
+def _apply_clean_story_axes(ax: Any, *, grid_axis: str = "x") -> None:
+    """Apply clean Storytelling-with-Data styling: no top/right spines and subtle gridlines."""
+    ax.set_facecolor("white")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#cbd5e1")
+    ax.spines["bottom"].set_color("#334155")
+    ax.grid(axis=grid_axis, color="#e2e8f0", linewidth=0.75, zorder=0)
+    ax.set_axisbelow(True)
+
+
+def _draw_structural_break_top_panel(
+    ax: Any,
+    break_result: Mapping[str, Any],
+    *,
+    era_arr: np.ndarray,
+    gap_vals: np.ndarray,
+    roll_vals: np.ndarray,
+    regime1_label: str,
+    regime2_label: str,
+) -> Tuple[float, float, float]:
+    """Draw the shaded dual-regime gap series, trailing average, regime means, and latest callout."""
+    r1_bg, r1_fg, r1_raw = "#fdf7f0", "#7c5a36", "#b89672"
+    r2_bg, r2_fg, r2_raw = "#f0f7f9", "#1e5b68", "#7aa6b1"
+    break_era = float(break_result["break_era"])
+    split_pos = int(break_result["break_index"])
+    r1_mean = float(break_result["regime1_mean"])
+    r2_mean = float(break_result["regime2_mean"])
+    has_bench = bool(break_result.get("has_benchmark", False))
+    roll_win = int(break_result.get("rolling_window", 20))
+    x_min, x_max = float(era_arr[0]), float(era_arr[-1])
+    x_pad = max(1.0, (x_max - x_min) * 0.025)
+
+    ax.axvspan(x_min - x_pad, break_era, color=r1_bg, alpha=0.85, zorder=0)
+    ax.axvspan(break_era, x_max + x_pad, color=r2_bg, alpha=0.85, zorder=0)
+    ax.axvline(break_era, color="#1e5b68", linewidth=1.3, zorder=3)
+    ax.axhline(0.0, color="#94a3b8", linewidth=0.9, zorder=1)
+    ax.plot(era_arr[:split_pos], gap_vals[:split_pos], color=r1_raw, linewidth=0.9, alpha=0.82, zorder=2, label="Per-era gap" if has_bench else "Per-era CORR")
+    ax.plot(era_arr[split_pos:], gap_vals[split_pos:], color=r2_raw, linewidth=0.9, alpha=0.82, zorder=2)
+    ax.plot(era_arr[:split_pos], roll_vals[:split_pos], color=r1_fg, linewidth=2.4, zorder=4, label=f"{roll_win}-era trailing average")
+    ax.plot(era_arr[split_pos:], roll_vals[split_pos:], color=r2_fg, linewidth=2.4, zorder=4)
+    ax.hlines(r1_mean, x_min, break_era, colors=r1_fg, linestyles="--", linewidth=1.5, zorder=3, label="Regime average")
+    ax.hlines(r2_mean, break_era, x_max, colors=r2_fg, linestyles="--", linewidth=1.5, zorder=3)
+
+    fin_roll = np.flatnonzero(np.isfinite(roll_vals))
+    if len(fin_roll) > 0:
+        last_i = int(fin_roll[-1])
+        ax.scatter([era_arr[last_i]], [roll_vals[last_i]], s=48, facecolor="white", edgecolor=r2_fg, linewidth=2.0, zorder=5)
+        ax.annotate(
+            f"Latest {roll_win}-era\n{roll_vals[last_i]:+.4f}",
+            xy=(era_arr[last_i], roll_vals[last_i]),
+            xytext=(-58, 18),
+            textcoords="offset points",
+            fontsize=8.6,
+            fontweight="bold",
+            color=r2_fg,
+            ha="center",
+            arrowprops={"arrowstyle": "-", "color": r2_fg, "lw": 0.9},
+        )
+
+    y_lo, y_hi = ax.get_ylim()
+    y_span = max(y_hi - y_lo, 0.01)
+    ax.set_ylim(y_lo - 0.06 * y_span, y_hi + 0.22 * y_span)
+    y_top_lim = ax.get_ylim()[1]
+    r1_range = f"Era {int(break_result['regime1_start_era'])}–{int(break_result['regime1_end_era'])}"
+    r2_range = f"Era {int(break_result['regime2_start_era'])}–{int(break_result['regime2_end_era'])}"
+    ax.text(x_min + 0.02 * (x_max - x_min), y_top_lim - 0.055 * y_span, regime1_label, fontsize=11.0, fontweight="bold", color=r1_fg, va="top")
+    ax.text(x_min + 0.02 * (x_max - x_min), y_top_lim - 0.135 * y_span, f"Average ({r1_range}): {r1_mean:+.4f}", fontsize=9.2, color="#334155", va="top")
+    ax.text(break_era + 0.02 * (x_max - x_min), y_top_lim - 0.055 * y_span, regime2_label, fontsize=11.0, fontweight="bold", color=r2_fg, va="top")
+    ax.text(break_era + 0.02 * (x_max - x_min), y_top_lim - 0.135 * y_span, f"Average ({r2_range}): {r2_mean:+.4f}", fontsize=9.2, color="#334155", va="top")
+    ax.set_xlim(x_min - x_pad, x_max + x_pad)
+    ax.set_ylabel("Alpha Gap (CORR)" if has_bench else "Per-Era CORR", fontsize=9.5, color="#334155")
+    ax.grid(axis="y", color="#cbd5e1", linewidth=0.65, alpha=0.7)
+    ax.legend(loc="upper left", bbox_to_anchor=(0.0, 1.13), ncol=3, frameon=False, fontsize=8.8)
+    return x_min, x_max, x_pad
+
+
+def _draw_structural_break_checkpoint_panel(
+    ax: Any,
+    break_result: Mapping[str, Any],
+    *,
+    x_min: float,
+    x_max: float,
+    x_pad: float,
+    bottom_title: Optional[str],
+) -> None:
+    """Draw the synced lower checkpoint panel (Model % of Benchmark or cumulative CORR)."""
+    r1_bg, r1_fg = "#fdf7f0", "#7c5a36"
+    r2_bg, r2_fg = "#f0f7f9", "#1e5b68"
+    break_era = float(break_result["break_era"])
+    has_bench = bool(break_result.get("has_benchmark", False))
+    ax.axvspan(x_min - x_pad, break_era, color=r1_bg, alpha=0.85, zorder=0)
+    ax.axvspan(break_era, x_max + x_pad, color=r2_bg, alpha=0.85, zorder=0)
+    ax.axvline(break_era, color="#1e5b68", linewidth=1.3, zorder=3)
+
+    cp_df = break_result.get("checkpoints_df")
+    if isinstance(cp_df, pd.DataFrame) and not cp_df.empty:
+        cp_x = cp_df["checkpoint_era"].to_numpy(dtype=np.float64)
+        use_rel = has_bench and cp_df["relative_pct"].notna().sum() >= 3
+        cp_y = cp_df["relative_pct"].to_numpy(dtype=np.float64) if use_rel else cp_df["cumulative_gap"].to_numpy(dtype=np.float64)
+        cp_lbls = cp_df["label"].astype(str).tolist()
+        if np.any(cp_x < break_era):
+            ax.plot(cp_x[cp_x < break_era], cp_y[cp_x < break_era], color=r1_fg, marker="o", markersize=4.5, linewidth=1.6, zorder=4)
+        if np.any(cp_x >= break_era):
+            ax.plot(cp_x[cp_x >= break_era], cp_y[cp_x >= break_era], color=r2_fg, marker="o", markersize=4.5, linewidth=1.6, zorder=4)
+        ax.axhline(100.0 if use_rel else 0.0, color="#94a3b8", linestyle=":", linewidth=0.9, zorder=1)
+        fin_cp = np.flatnonzero(np.isfinite(cp_y))
+        if len(fin_cp) > 0:
+            key_indices = sorted({int(fin_cp[0]), int(fin_cp[np.argmin(cp_y[fin_cp])]), int(fin_cp[np.argmax(cp_y[fin_cp])]), int(fin_cp[-1])})
+            for k_i in key_indices:
+                val_txt = f"{cp_lbls[k_i]}  {cp_y[k_i]:.1f}%" if use_rel else f"{cp_lbls[k_i]}  {cp_y[k_i]:+.2f}"
+                c_col = r1_fg if cp_x[k_i] < break_era else r2_fg
+                y_off = 9 if cp_y[k_i] >= float(np.nanmedian(cp_y)) else -14
+                ax.annotate(val_txt, xy=(cp_x[k_i], cp_y[k_i]), xytext=(0, y_off), textcoords="offset points", ha="center", fontsize=8.3, fontweight="bold", color=c_col)
+        b_title = bottom_title or ("Model as % of v6 Benchmark Ceiling by period" if use_rel else "Cumulative per-era CORR across checkpoints")
+        ax.set_title(b_title, loc="left", fontsize=10.2, fontweight="bold", color="#1e293b", pad=6)
+        ax.set_ylabel("% of Bench" if use_rel else "Cum. CORR", fontsize=9.0, color="#334155")
+    ax.set_xlabel(f"Validation Era (vertical line = Era {int(break_era)} structural break)", fontsize=9.2, color="#334155")
+    ax.grid(axis="y", color="#cbd5e1", linewidth=0.65, alpha=0.7)
+
+
+def plot_regime_structural_break(
+    break_result: Mapping[str, Any],
+    *,
+    title: str = "Model Relative Performance Across Regimes",
+    subtitle: Optional[str] = None,
+    regime1_label: str = "Regime 1 · Early Eras",
+    regime2_label: str = "Regime 2 · Recent Eras",
+    bottom_title: Optional[str] = None,
+    save_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """Controller rendering the dual-regime structural break chart with synced checkpoints and HAC break-test footer."""
+    gap_s = break_result.get("gap_series")
+    if not isinstance(gap_s, pd.Series) or len(gap_s) < 8 or break_result.get("break_era") is None:
+        return
+    era_arr = gap_s.index.to_numpy(dtype=np.float64)
+    gap_vals = gap_s.to_numpy(dtype=np.float64)
+    roll_s = break_result.get("rolling_gap_series", pd.Series(dtype=np.float64))
+    roll_vals = roll_s.to_numpy(dtype=np.float64) if isinstance(roll_s, pd.Series) and len(roll_s) == len(gap_s) else np.full(len(gap_s), np.nan)
+
+    fig = plt.figure(figsize=(14.5, 8.2), facecolor="white")
+    gs = fig.add_gridspec(2, 1, height_ratios=[2.35, 1.0], hspace=0.34)
+    ax_top = fig.add_subplot(gs[0])
+    ax_bot = fig.add_subplot(gs[1], sharex=ax_top)
+
+    x_min, x_max, x_pad = _draw_structural_break_top_panel(
+        ax_top, break_result, era_arr=era_arr, gap_vals=gap_vals, roll_vals=roll_vals,
+        regime1_label=regime1_label, regime2_label=regime2_label,
+    )
+    _draw_structural_break_checkpoint_panel(ax_bot, break_result, x_min=x_min, x_max=x_max, x_pad=x_pad, bottom_title=bottom_title)
+
+    has_bench = bool(break_result.get("has_benchmark", False))
+    sub_text = subtitle or ("Per-era model CORR minus benchmark CORR across detected regimes" if has_bench else "Per-era validation CORR across detected regimes")
+    fig.suptitle(title, x=0.06, ha="left", fontsize=14.5, fontweight="bold", color="#0f172a", y=0.985)
+    fig.text(0.06, 0.945, sub_text, ha="left", fontsize=9.8, color="#475569")
+
+    delta = float(break_result["delta_mean"])
+    delta_color = "#1e5b68" if delta >= 0.0 else "#b91c1c"
+    footer_left = f"Era {int(break_result['break_era'])} break test ({break_result.get('break_mode', 'auto')})   |   Full sample (N={int(break_result['n_eras'])} eras)"
+    footer_right = f"Δ = {delta:+.4f}   |   HAC 95% CI: {float(break_result['ci_low']):+.4f} to {float(break_result['ci_high']):+.4f}   |   p = {float(break_result['p_value']):.3f}"
+    fig.text(0.06, 0.015, footer_left, ha="left", fontsize=9.4, fontweight="bold", color="#1e293b")
+    fig.text(0.94, 0.015, footer_right, ha="right", fontsize=9.8, fontweight="bold", color=delta_color)
+    fig.subplots_adjust(left=0.07, right=0.96, top=0.86, bottom=0.10)
+    finalize_and_save_figure(fig, save_path, dpi=150, tight=False)
+
+
+def plot_hyperparam_correlation_bars(
+    numeric_df: pd.DataFrame,
+    *,
+    model_name: Optional[str] = None,
+    top_n: int = 10,
+    min_abs_rho: float = 0.20,
+    title: Optional[str] = None,
+    save_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """Plot Storytelling-with-Data diverging Spearman rho bars for numeric searched hyperparameters."""
+    if numeric_df is None or numeric_df.empty:
+        return
+    df = numeric_df.copy()
+    if model_name is not None and "model" in df.columns:
+        df = df.loc[df["model"].astype(str) == str(model_name)].copy()
+    df = df.loc[df["score_spearman_rho"].notna()].copy()
+    if df.empty:
+        return
+    df["abs_rho"] = df["score_spearman_rho"].abs()
+    filtered = df.loc[df["abs_rho"] >= float(min_abs_rho)].copy()
+    if filtered.empty:
+        filtered = df.copy()
+    filtered = filtered.sort_values("abs_rho", ascending=False).head(int(top_n))
+    filtered = filtered.sort_values("score_spearman_rho", ascending=True).reset_index(drop=True)
+
+    n_cand = int(filtered["n_candidates"].max()) if "n_candidates" in filtered.columns else 0
+    labels = filtered["display_name"].astype(str).tolist()
+    rhos = filtered["score_spearman_rho"].to_numpy(dtype=np.float64)
+    colors = ["#2574a9" if r >= 0.0 else "#c0392b" for r in rhos]
+
+    fig_h = max(3.0, 0.48 * len(labels) + 1.35)
+    fig, ax = plt.subplots(figsize=(10.5, fig_h), facecolor="white")
+    y_pos = np.arange(len(labels))
+    ax.barh(y_pos, rhos, height=0.62, color=colors, edgecolor="none", zorder=3)
+    ax.axvline(0.0, color="#1e293b", linewidth=1.1, zorder=4)
+    for y_i, rho_val in zip(y_pos, rhos):
+        x_off = 0.025 if rho_val >= 0.0 else -0.025
+        ha = "left" if rho_val >= 0.0 else "right"
+        ax.text(rho_val + x_off, y_i, f"{rho_val:+.2f}", va="center", ha=ha, fontsize=9.0, color="#334155")
+
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels, fontsize=9.4, color="#1e293b")
+    ax.set_xlim(-1.08, 1.08)
+    ax.set_xlabel("Rank correlation with CV score across candidates: right helped as it rose, left hurt as it rose", fontsize=9.2, color="#334155")
+    caveat = f", {n_cand} candidates (anecdotes only)" if 0 < n_cand < 10 else (f" ({n_cand} candidates)" if n_cand >= 10 else "")
+    default_title = f"{model_name or 'Search'}: hyperparameter rank correlation with CV score{caveat}"
+    ax.set_title(title or default_title, loc="left", fontsize=11.5, fontweight="bold", color="#1e293b", pad=10)
+    _apply_clean_story_axes(ax, grid_axis="x")
+    ax.spines["left"].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+    finalize_and_save_figure(fig, save_path, dpi=150)
+
+
+def plot_categorical_knob_dumbbell(
+    categorical_df: pd.DataFrame,
+    *,
+    model_name: Optional[str] = None,
+    top_n: int = 12,
+    use_percentile: bool = False,
+    title: Optional[str] = None,
+    save_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """Plot a Storytelling-with-Data red-to-blue dumbbell chart of worst vs best levels for categorical/extractor knobs."""
+    if categorical_df is None or categorical_df.empty:
+        return
+    df = categorical_df.copy()
+    if model_name is not None and "model" in df.columns:
+        df = df.loc[df["model"].astype(str) == str(model_name)].copy()
+    lo_col = "worst_pct" if use_percentile else "worst_mean_score"
+    hi_col = "best_pct" if use_percentile else "best_mean_score"
+    df = df.loc[df[lo_col].notna() & df[hi_col].notna()].copy()
+    if df.empty:
+        return
+    df["plot_spread"] = (df[hi_col] - df[lo_col]).abs()
+    df = df.sort_values("plot_spread", ascending=False).head(int(top_n))
+    df = df.sort_values("plot_spread", ascending=True).reset_index(drop=True)
+
+    labels = df["display_name"].astype(str).tolist()
+    lo_vals = df[lo_col].to_numpy(dtype=np.float64)
+    hi_vals = df[hi_col].to_numpy(dtype=np.float64)
+    worst_lbls = df["worst_value"].astype(str).tolist()
+    best_lbls = df["best_value"].astype(str).tolist()
+    y_pos = np.arange(len(labels))
+
+    fig_h = max(3.6, 0.44 * len(labels) + 1.5)
+    fig, ax = plt.subplots(figsize=(11.2, fig_h), facecolor="white")
+    for y_i in range(len(labels)):
+        ax.hlines(y_i, lo_vals[y_i], hi_vals[y_i], color="#cbd5e1", linewidth=5.5, zorder=2)
+    ax.scatter(lo_vals, y_pos, color="#c0392b", s=68, zorder=4, label="Worst level")
+    ax.scatter(hi_vals, y_pos, color="#2574a9", s=68, zorder=4, label="Best level")
+
+    med_ref = 0.50 if use_percentile else float(np.nanmedian(np.concatenate([lo_vals, hi_vals])))
+    ax.axvline(med_ref, color="#475569", linestyle=":", linewidth=1.2, zorder=1)
+    span = max(float(np.nanmax(hi_vals) - np.nanmin(lo_vals)), 1e-4)
+    pad = span * 0.035
+    for y_i in range(len(labels)):
+        w_txt = worst_lbls[y_i][:22]
+        b_txt = best_lbls[y_i][:22]
+        ax.text(lo_vals[y_i] - pad, y_i, w_txt, va="center", ha="right", fontsize=8.4, color="#475569")
+        ax.text(hi_vals[y_i] + pad, y_i, b_txt, va="center", ha="left", fontsize=8.4, color="#1e293b")
+
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels, fontsize=9.2, color="#1e293b")
+    ax.set_xlim(float(np.nanmin(lo_vals)) - span * 0.32, float(np.nanmax(hi_vals)) + span * 0.34)
+    x_label = "Mean score percentile within family: right is better" if use_percentile else "Mean CV CORR by knob level (red = worst, blue = best): right is better"
+    ax.set_xlabel(x_label, fontsize=9.2, color="#334155")
+    default_title = f"{model_name or 'Extractor & Model Knobs'}: which categorical choices moved CV score"
+    ax.set_title(title or default_title, loc="left", fontsize=11.5, fontweight="bold", color="#1e293b", pad=10)
+    _apply_clean_story_axes(ax, grid_axis="x")
+    ax.spines["left"].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+    finalize_and_save_figure(fig, save_path, dpi=150)
+
+
+def plot_candidate_quality_vs_time_and_spread(
+    candidates_df: pd.DataFrame,
+    *,
+    title: Optional[str] = None,
+    save_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """Plot a 2-panel search diagnostics chart: CV score vs fit time scatter (left) and min-median-best spread (right)."""
+    if candidates_df is None or candidates_df.empty or "score" not in candidates_df.columns:
+        return
+    df = candidates_df.loc[candidates_df["score"].notna()].copy()
+    if df.empty:
+        return
+
+    models = df["model"].astype(str).unique().tolist()
+    palette = ["#2563eb", "#ea580c", "#0d9488", "#7c3aed", "#ca8a04", "#dc2626", "#475569"]
+    fig, (ax_sc, ax_sp) = plt.subplots(1, 2, figsize=(14.2, max(4.2, 0.72 * len(models) + 2.4)), facecolor="white", gridspec_kw={"width_ratios": [1.25, 1.0]})
+
+    # Left panel: Score vs Fit Time scatter
+    has_time = "fit_time_s" in df.columns and df["fit_time_s"].notna().any()
+    for idx, m_name in enumerate(models):
+        sub = df.loc[df["model"].astype(str) == m_name]
+        col = palette[idx % len(palette)]
+        if has_time:
+            sub_t = sub.loc[sub["fit_time_s"].notna()]
+            if not sub_t.empty:
+                ax_sc.scatter(sub_t["fit_time_s"].to_numpy(dtype=np.float64), sub_t["score"].to_numpy(dtype=np.float64), s=52, color=col, alpha=0.88, edgecolor="white", linewidth=0.5, label=m_name, zorder=3)
+        else:
+            ax_sc.scatter(np.arange(len(sub)), sub["score"].to_numpy(dtype=np.float64), s=52, color=col, alpha=0.88, label=m_name, zorder=3)
+    ax_sc.axhline(0.0, color="#1e293b", linewidth=1.0, zorder=2)
+    ax_sc.set_xlabel("Candidate fit time, seconds" if has_time else "Candidate index", fontsize=9.4, color="#334155")
+    ax_sc.set_ylabel("CV Score (CORR)", fontsize=9.4, color="#334155")
+    ax_sc.set_title("Quality vs Fit Time (each dot = 1 search candidate)", loc="left", fontsize=10.8, fontweight="bold", color="#1e293b", pad=8)
+    _apply_clean_story_axes(ax_sc, grid_axis="both")
+    if len(models) > 1:
+        ax_sc.legend(loc="best", frameon=False, fontsize=8.6)
+
+    # Right panel: Search spread (min -> best bar + median dot)
+    y_pos = np.arange(len(models))
+    y_labels: List[str] = []
+    all_mins: List[float] = []
+    all_maxs: List[float] = []
+    for idx, m_name in enumerate(models):
+        scores_m = df.loc[df["model"].astype(str) == m_name, "score"].to_numpy(dtype=np.float64)
+        lo_m, med_m, hi_m = float(np.min(scores_m)), float(np.median(scores_m)), float(np.max(scores_m))
+        all_mins.append(lo_m)
+        all_maxs.append(hi_m)
+        ax_sp.hlines(idx, lo_m, hi_m, color="#cbd5e1", linewidth=6.5, zorder=2)
+        ax_sp.scatter([med_m], [idx], color="#2574a9", s=76, zorder=4)
+        y_labels.append(f"{m_name}\n{len(scores_m)} candidates")
+    span = max(float(max(all_maxs) - min(all_mins)), 0.005)
+    for idx, (lo_m, hi_m) in enumerate(zip(all_mins, all_maxs)):
+        ax_sp.text(lo_m - span * 0.04, idx, f"{lo_m:.4f}", va="center", ha="right", fontsize=8.5, color="#475569")
+        ax_sp.text(hi_m + span * 0.04, idx, f"best {hi_m:.4f}", va="center", ha="left", fontsize=8.6, fontweight="bold", color="#1e293b")
+    ax_sp.axvline(0.0, color="#1e293b", linewidth=1.0, zorder=1)
+    ax_sp.set_yticks(y_pos)
+    ax_sp.set_yticklabels(y_labels, fontsize=9.0, color="#1e293b")
+    ax_sp.set_xlim(min(min(all_mins), 0.0) - span * 0.28, max(max(all_maxs), 0.0) + span * 0.36)
+    ax_sp.set_xlabel("Cross-validation score across candidates (dot = median)", fontsize=9.2, color="#334155")
+    ax_sp.set_title("Search Spread by Model", loc="left", fontsize=10.8, fontweight="bold", color="#1e293b", pad=8)
+    _apply_clean_story_axes(ax_sp, grid_axis="x")
+    ax_sp.spines["left"].set_visible(False)
+    ax_sp.tick_params(axis="y", length=0)
+
+    if title:
+        fig.suptitle(title, x=0.04, ha="left", fontsize=12.5, fontweight="bold", color="#0f172a", y=0.995)
+    finalize_and_save_figure(fig, save_path, dpi=150)
+
+
+def _resolve_ladder_bar_color(label: str) -> str:
+    """Return the semantic accent color for a variant label on the reference ladder."""
+    low = str(label).lower()
+    if "anti-oracle" in low:
+        return "#b91c1c"
+    if "oracle" in low:
+        return "#d97706"
+    if "slow-bleed" in low or "bleed" in low:
+        return "#ea580c"
+    if "benchmark" in low or "sota" in low:
+        return "#0d9488"
+    if "random" in low or "shuffle" in low:
+        return "#64748b"
+    if "ridge" in low:
+        return "#7c3aed"
+    return "#1d4ed8"
+
+
+def plot_reference_ladder_bars(
+    comparison_df: pd.DataFrame,
+    *,
+    value_col: str = "validation_corr",
+    variant_col: str = "variant",
+    title: str = "Reference Ladder: Every Readout Between Noise Floor and Benchmark Ceiling",
+    off_scale_threshold: float = 0.25,
+    save_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """Plot a Storytelling-with-Data horizontal reference ladder with off-scale arrows for Oracle / Anti-Oracle."""
+    if comparison_df is None or comparison_df.empty:
+        return
+    col = value_col if value_col in comparison_df.columns else ("val_numerai_corr" if "val_numerai_corr" in comparison_df.columns else None)
+    if col is None or variant_col not in comparison_df.columns:
+        return
+    df = comparison_df[[variant_col, col]].copy()
+    df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=[col]).sort_values(col, ascending=True).reset_index(drop=True)
+    if df.empty:
+        return
+
+    vals = df[col].to_numpy(dtype=np.float64)
+    labels = df[variant_col].astype(str).tolist()
+    in_scale = vals[np.abs(vals) < float(off_scale_threshold)]
+    hi_lim = max(float(np.max(in_scale)) * 1.38 if len(in_scale) > 0 else 0.05, 0.03)
+    lo_lim = min(float(np.min(in_scale)) * 1.45 if len(in_scale) > 0 else -0.02, -0.015)
+
+    fig, ax = plt.subplots(figsize=(11.5, max(4.0, 0.48 * len(labels) + 1.4)), facecolor="white")
+    y_pos = np.arange(len(labels))
+    for y_i, (lbl, val) in enumerate(zip(labels, vals)):
+        bar_color = _resolve_ladder_bar_color(lbl)
+        if abs(val) >= float(off_scale_threshold):
+            arrow_end = hi_lim * 0.88 if val > 0.0 else lo_lim * 0.88
+            ax.annotate("", xy=(arrow_end, y_i), xytext=(0.0, y_i), arrowprops={"arrowstyle": "-|>", "color": bar_color, "lw": 2.2})
+            ax.text(arrow_end + (hi_lim * 0.02 if val > 0.0 else lo_lim * 0.02), y_i, f"{val:+.4f} off scale", va="center", ha="left" if val > 0.0 else "right", fontsize=8.8, fontweight="bold", color=bar_color)
+        else:
+            ax.barh(y_i, val, height=0.58, color=bar_color, zorder=3)
+            x_off = (hi_lim - lo_lim) * 0.014 * (1.0 if val >= 0.0 else -1.0)
+            ax.text(val + x_off, y_i, f"{val:+.4f}", va="center", ha="left" if val >= 0.0 else "right", fontsize=8.8, color="#1e293b")
+
+    ax.axvline(0.0, color="#1e293b", linewidth=1.1, zorder=4)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels, fontsize=9.1, color="#1e293b")
+    ax.set_xlim(lo_lim * 1.18, hi_lim * 1.18)
+    ax.set_xlabel("Mean Validation CORR", fontsize=9.4, color="#334155")
+    ax.set_title(title, loc="left", fontsize=11.8, fontweight="bold", color="#1e293b", pad=10)
+    _apply_clean_story_axes(ax, grid_axis="x")
+    ax.spines["left"].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+    finalize_and_save_figure(fig, save_path, dpi=150)
+
+

@@ -805,6 +805,34 @@ class TestRiskAndSizingSuite(unittest.TestCase):
         self.assertEqual(pair, ("ModelA", "ModelC"))
         self.assertAlmostEqual(lowest_corr, 0.20, places=6)
 
+    def test_compute_regime_structural_break_detects_step_and_respects_explicit_break(self) -> None:
+        rng = np.random.default_rng(17)
+        eras = np.arange(900, 980)
+        bench = pd.Series(np.full(len(eras), 0.025) + rng.normal(0.0, 0.004, size=len(eras)), index=eras)
+        gap_step = np.concatenate([
+            np.full(40, -0.015) + rng.normal(0.0, 0.004, size=40),
+            np.full(40, +0.015) + rng.normal(0.0, 0.004, size=40),
+        ])
+        model = pd.Series(bench.to_numpy(dtype=np.float64) + gap_step, index=eras)
+        dates = pd.Series(pd.date_range("2022-01-01", periods=len(eras), freq="7D").strftime("%Y-%m-%d"), index=eras)
+
+        res_auto = quant_utils.compute_regime_structural_break(model, bench, era_dates=dates, rolling_window=10)
+        self.assertEqual(res_auto["break_mode"], "auto_sup_wald")
+        self.assertTrue(935 <= int(res_auto["break_era"]) <= 945)
+        self.assertGreater(float(res_auto["delta_mean"]), 0.020)
+        self.assertLess(float(res_auto["p_value"]), 0.01)
+        self.assertLess(float(res_auto["ci_low"]), float(res_auto["delta_mean"]))
+        self.assertGreater(float(res_auto["ci_high"]), float(res_auto["delta_mean"]))
+        self.assertFalse(res_auto["checkpoints_df"].empty)
+
+        res_explicit = quant_utils.compute_regime_structural_break(model, break_era=940, rolling_window=10)
+        self.assertEqual(res_explicit["break_mode"], "explicit")
+        self.assertEqual(int(res_explicit["break_era"]), 940)
+        self.assertFalse(res_explicit["has_benchmark"])
+
+        short_res = quant_utils.compute_regime_structural_break(pd.Series([0.01, 0.02, 0.03], index=[1, 2, 3]))
+        self.assertEqual(short_res["break_mode"], "insufficient_data")
+
 
 if __name__ == "__main__":
     unittest.main()

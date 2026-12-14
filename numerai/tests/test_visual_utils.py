@@ -16,6 +16,8 @@ import numpy as np
 import pandas as pd
 
 import _fixtures  # noqa: F401  (ensures src/ is on sys.path)
+import quant_utils
+import report_utils
 import utils
 import visual_utils
 from visual_utils import (
@@ -195,6 +197,110 @@ class TestVisualMasterDataFrameHelpers(unittest.TestCase):
             visual_utils.plot_reference_ladder_pnl_overlay(stake_map, best_variant_name="Winner [Tuned]", era_dates=dates, paired_oracles=True)
             visual_utils.plot_per_era_returns_overlay(stake_map, best_variant_name="Winner [Tuned]", era_dates=dates, paired_oracles=True)
             self.assertEqual(mock_show.call_count, 5)
+
+    def test_structural_break_hyperparam_reference_ladder_and_report_utils_charts(self) -> None:
+        rng = np.random.default_rng(7)
+        eras = np.arange(900, 960)
+        bench_s = pd.Series(np.full(len(eras), 0.028) + rng.normal(0.0, 0.004, size=len(eras)), index=eras)
+        model_s = pd.Series(
+            bench_s.to_numpy(dtype=np.float64)
+            + np.concatenate([np.full(30, -0.012), np.full(30, 0.008)])
+            + rng.normal(0.0, 0.003, size=len(eras)),
+            index=eras,
+        )
+        dates = pd.Series(pd.date_range("2023-01-01", periods=len(eras), freq="7D").strftime("%Y-%m-%d"), index=eras)
+        break_res = quant_utils.compute_regime_structural_break(model_s, bench_s, era_dates=dates, rolling_window=10)
+
+        cv_lgbm = pd.DataFrame({
+            "mean_test_score": [0.018, 0.021, 0.024, 0.027, 0.030],
+            "mean_fit_time": [100.0, 140.0, 210.0, 320.0, 420.0],
+            "param_estimator__n_estimators": [300, 500, 700, 900, 1100],
+            "param_estimator__extractor__variance_threshold": [0.10, 0.08, 0.06, 0.04, 0.02],
+            "param_estimator__extractor__sparse_selector": ["elasticnet", "elasticnet", None, None, None],
+            "param_estimator__extractor__quantize_scope": ["global", "global", "era", "train_fit", "train_fit"],
+        })
+        cv_mr = pd.DataFrame({
+            "mean_test_score": [0.002, 0.004, 0.006, 0.008],
+            "mean_fit_time": [260.0, 190.0, 110.0, 74.0],
+            "param_estimator__max_channels": [8, 10, 14, 16],
+            "param_estimator__extractor__sparse_selector": [None, "elasticnet", "lasso", "lasso"],
+            "param_estimator__extractor__quantize_scope": ["global", "global", "train_fit", "train_fit"],
+        })
+        artifacts_bundle = {
+            "top_candidates": {"LightGBM": cv_lgbm, "MiniRocket": cv_mr},
+            "timing_records": {"LightGBM": cv_lgbm[["mean_test_score", "mean_fit_time"]], "MiniRocket": cv_mr[["mean_test_score", "mean_fit_time"]]},
+        }
+        hp = utils.build_hyperparam_effect_summary(artifacts_bundle)
+        self.assertFalse(hp["summary_df"].empty)
+        self.assertFalse(hp["numeric_df"].empty)
+        self.assertFalse(hp["categorical_df"].empty)
+        self.assertEqual(len(hp["candidates_df"]), 9)
+        lgbm_var_row = hp["numeric_df"].loc[
+            (hp["numeric_df"]["model"] == "LightGBM") & (hp["numeric_df"]["display_name"] == "ext: variance_threshold")
+        ]
+        self.assertAlmostEqual(float(lgbm_var_row["score_spearman_rho"].to_numpy(dtype=np.float64)[0]), -1.0, places=6)
+
+        econ_df = utils.build_per_round_live_economics_table(0.030, total_capital=1000.0, daily_concurrent_rounds=64.0, corr_multiplier=8.0)
+        self.assertEqual(len(econ_df), 4)
+        self.assertAlmostEqual(float(econ_df.loc[0, "stake_per_round_gbp"]), 15.62, delta=0.02)
+        self.assertAlmostEqual(float(econ_df.loc[0, "per_round_gbp"]), 3.75, delta=0.02)
+        self.assertAlmostEqual(float(econ_df.loc[0, "annual_52_rounds_gross_gbp"]), 195.0, delta=0.2)
+
+        ladder_df = pd.DataFrame({
+            "variant": [
+                "Anti-Oracle [Lower Bound]",
+                "Calibrated Slow-Bleed [Lower Bound]",
+                "RandomShuffle [Noise Floor]",
+                "Ridge [Walk-Forward]",
+                "LightGBM [Walk-Forward]",
+                "v6 Benchmark Ceiling [Empirical]",
+                "Oracle Ceiling [Upper Bound]",
+            ],
+            "validation_corr": [-0.9992, -0.0144, 0.0005, 0.0164, 0.0300, 0.0359, 0.9992],
+        })
+        family_df = pd.DataFrame({
+            "family": ["LightGBM", "TabM", "Ridge (control)"],
+            "default": [0.023, 0.015, 0.005],
+            "tuned": [0.027, 0.013, 0.005],
+            "tuned_walk_forward": [0.030, 0.017, 0.016],
+        })
+        zoo_df = pd.DataFrame({"baseline": ["Ridge", "BestBin", "GlobalTickerTarget"], "walk_forward_corr": [0.0164, 0.0092, 0.0]})
+        fit_df = pd.DataFrame({"family": ["Baseline zoo", "MiniRocket", "LightGBM"], "median_fit_s": [0.1, 106.0, 250.0], "max_fit_s": [0.2, 270.0, 510.0]})
+
+        with patch("matplotlib.pyplot.show") as mock_show, tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            visual_utils.plot_regime_structural_break(break_res, save_path=tmp_path / "break.png")
+            visual_utils.plot_hyperparam_correlation_bars(hp["numeric_df"], model_name="LightGBM", save_path=tmp_path / "hp_rho.png")
+            visual_utils.plot_categorical_knob_dumbbell(hp["categorical_df"], model_name="LightGBM", save_path=tmp_path / "hp_dumb.png")
+            visual_utils.plot_candidate_quality_vs_time_and_spread(hp["candidates_df"], save_path=tmp_path / "q_vs_t.png")
+            visual_utils.plot_reference_ladder_bars(ladder_df, save_path=tmp_path / "ladder.png")
+
+            report_utils.plot_cross_family_walk_forward_bars(family_df, benchmark_ceiling=0.0359, noise_floor=0.0005, save_path=tmp_path / "c1.png")
+            report_utils.plot_cross_family_knob_interaction(
+                {"LightGBM": cv_lgbm, "MiniRocket": cv_mr},
+                param_col="param_estimator__extractor__sparse_selector",
+                save_path=tmp_path / "c7.png",
+            )
+            pooled_df = report_utils.plot_pooled_extractor_percentile_dumbbell(
+                {"LightGBM": cv_lgbm, "MiniRocket": cv_mr},
+                save_path=tmp_path / "c11.png",
+            )
+            self.assertFalse(pooled_df.empty)
+            report_utils.plot_baseline_control_zoo(zoo_df, benchmark_ceiling=0.0359, save_path=tmp_path / "c12.png")
+            report_utils.plot_cross_family_fit_times(fit_df, save_path=tmp_path / "c13.png")
+
+            # Verify load_experiment_run_artifacts reads saved summary JSON + CV CSVs
+            run_dir = tmp_path / "lgbm_run"
+            run_dir.mkdir()
+            (run_dir / "summary_lgbm.json").write_text(json.dumps({"model_tag": "lgbm", "val_corr": 0.03}), encoding="utf-8")
+            cv_lgbm.to_csv(run_dir / "lgbm_cv_results.csv", index=False)
+            loaded = report_utils.load_experiment_run_artifacts([run_dir])
+            self.assertEqual(len(loaded["summaries_df"]), 1)
+            self.assertIn("lgbm_run", loaded["cv_by_run"])
+
+            self.assertEqual(mock_show.call_count, 10)
+            for fname in ("break.png", "hp_rho.png", "hp_dumb.png", "q_vs_t.png", "ladder.png", "c1.png", "c7.png", "c11.png", "c12.png", "c13.png"):
+                self.assertTrue((tmp_path / fname).is_file(), f"Missing saved chart {fname}")
 
 
 if __name__ == "__main__":

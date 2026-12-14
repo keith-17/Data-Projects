@@ -3505,6 +3505,8 @@ def compute_benchmark_alpha_beta(
     }
 
 
+
+
 def compute_stress_correlation_matrix(
     panel_df: pd.DataFrame,
     regime_labels: Optional[pd.Series],
@@ -3683,3 +3685,175 @@ def compute_forward_stability_report(
         "plain_english_summary": summary,
     }
 
+
+def _fit_hac_regime_shift(values: np.ndarray, split_pos: int, max_lag: int = 12) -> Tuple[float, float, float, float, float]:
+    """Fit a two-regime mean-shift regression `y ~ 1 + I(t >= split_pos)` using statsmodels Newey-West HAC SEs."""
+    n = len(values)
+    indicator = np.zeros(n, dtype=np.float64)
+    indicator[split_pos:] = 1.0
+    exog = np.column_stack([np.ones(n, dtype=np.float64), indicator])
+    lag_cap = min(max(0, int(max_lag)), max(0, n - 2))
+    fit = sm.OLS(values, exog).fit(cov_type="HAC", cov_kwds={"maxlags": lag_cap})
+    delta = float(fit.params[1])
+    hac_se = max(float(fit.bse[1]), 1e-12)
+    p_val = float(fit.pvalues[1])
+    ci_bounds = fit.conf_int(alpha=0.05)
+    ci_low = float(ci_bounds[1, 0])
+    ci_high = float(ci_bounds[1, 1])
+    return delta, hac_se, ci_low, ci_high, p_val
+
+
+def _detect_structural_break_index(values: np.ndarray, max_lag: int = 12, trim_frac: float = 0.20) -> int:
+    """Detect the strongest mean-shift index via trimmed Supremum Wald scan with statsmodels HAC SEs."""
+    n = len(values)
+    lo = max(4, int(np.floor(n * trim_frac)))
+    hi = min(n - 4, int(np.ceil(n * (1.0 - trim_frac))))
+    if hi <= lo:
+        return max(1, n // 2)
+    best_idx = n // 2
+    best_stat = -1.0
+    for idx in range(lo, hi + 1):
+        delta, hac_se, _, _, _ = _fit_hac_regime_shift(values, idx, max_lag=max_lag)
+        stat = abs(delta) / hac_se
+        if np.isfinite(stat) and stat > best_stat:
+            best_stat = stat
+            best_idx = idx
+    return int(best_idx)
+
+
+def _resolve_checkpoint_period_labels(
+    era_index: np.ndarray,
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    n_buckets: int = 8,
+) -> np.ndarray:
+    """Resolve calendar-year labels from `era_dates` when available, otherwise balanced era-bucket labels."""
+    n = len(era_index)
+    if era_dates is not None:
+        dt_map = era_dates.to_dict() if isinstance(era_dates, pd.Series) else dict(era_dates)
+        parsed_years: List[str] = []
+        valid_years = 0
+        for era_val in era_index:
+            raw_dt = dt_map.get(era_val)
+            ts = pd.to_datetime(raw_dt, errors="coerce") if raw_dt is not None else pd.NaT
+            if pd.notna(ts):
+                parsed_years.append(str(int(ts.year)))
+                valid_years += 1
+            else:
+                parsed_years.append("")
+        if valid_years >= max(4, int(0.8 * n)):
+            return np.asarray(parsed_years, dtype=object)
+
+    bucket_count = min(max(3, int(n_buckets)), max(1, n // 4))
+    edges = np.linspace(0, n, bucket_count + 1, dtype=int)
+    bucket_labels = np.empty(n, dtype=object)
+    for b_i in range(bucket_count):
+        start_i, end_i = int(edges[b_i]), int(edges[b_i + 1])
+        if end_i > start_i:
+            bucket_labels[start_i:end_i] = f"E{int(era_index[start_i])}"
+    return bucket_labels
+
+
+def _build_structural_break_checkpoints(
+    era_index: np.ndarray,
+    model_vals: np.ndarray,
+    bench_vals: Optional[np.ndarray],
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    n_buckets: int = 8,
+) -> pd.DataFrame:
+    """Aggregate period checkpoints (relative % of benchmark and cumulative gap) for the lower panel."""
+    if len(era_index) == 0:
+        return pd.DataFrame(columns=["checkpoint_era", "label", "model_mean", "benchmark_mean", "relative_pct", "cumulative_gap"])
+    labels = _resolve_checkpoint_period_labels(era_index, era_dates=era_dates, n_buckets=n_buckets)
+    cum_gap = np.cumsum((model_vals - bench_vals) if bench_vals is not None else model_vals)
+    seen_order = list(dict.fromkeys(str(lbl) for lbl in labels if str(lbl)))
+    rows: List[Dict[str, Any]] = []
+    for lbl in seen_order:
+        mask = labels == lbl
+        if not np.any(mask):
+            continue
+        m_mean = float(np.mean(model_vals[mask]))
+        b_mean = float(np.mean(bench_vals[mask])) if bench_vals is not None else float(np.nan)
+        rel_pct = float(100.0 * m_mean / b_mean) if (bench_vals is not None and abs(b_mean) > 1e-6) else float(np.nan)
+        rows.append({
+            "checkpoint_era": float(np.median(era_index[mask])),
+            "label": lbl,
+            "model_mean": m_mean,
+            "benchmark_mean": b_mean,
+            "relative_pct": rel_pct,
+            "cumulative_gap": float(cum_gap[mask][-1]),
+        })
+    return pd.DataFrame(rows)
+
+
+def compute_regime_structural_break(
+    per_era_corr: pd.Series,
+    benchmark_corr: Optional[pd.Series] = None,
+    *,
+    break_era: Optional[Any] = None,
+    era_dates: Optional[Union[pd.Series, Mapping[Any, Any]]] = None,
+    rolling_window: int = 20,
+    max_lag: int = 12,
+) -> Dict[str, Any]:
+    """Compute a dual-regime structural break analysis with statsmodels Newey-West HAC 95% CI and p-value."""
+    model_s = _clean_era_series(per_era_corr)
+    if benchmark_corr is not None:
+        bench_clean = _clean_era_series(benchmark_corr)
+        common_idx = model_s.index.intersection(bench_clean.index)
+        model_s = model_s.loc[common_idx]
+        bench_s: Optional[pd.Series] = bench_clean.loc[common_idx]
+        gap_s = (model_s - bench_s).rename("gap")
+        has_benchmark = True
+    else:
+        bench_s = None
+        gap_s = model_s.rename("gap")
+        has_benchmark = False
+
+    n_eras = len(gap_s)
+    if n_eras < 8:
+        return {
+            "n_eras": n_eras, "has_benchmark": has_benchmark, "gap_series": gap_s,
+            "rolling_gap_series": pd.Series(dtype=np.float64), "break_era": None, "break_index": 0,
+            "break_mode": "insufficient_data", "regime1_mean": float(np.nan), "regime2_mean": float(np.nan),
+            "delta_mean": float(np.nan), "hac_se": float(np.nan), "ci_low": float(np.nan),
+            "ci_high": float(np.nan), "p_value": float(np.nan), "checkpoints_df": pd.DataFrame(),
+            "plain_english_summary": "Insufficient eras (< 8) for structural break test.",
+        }
+
+    era_arr = gap_s.index.to_numpy()
+    gap_vals = gap_s.to_numpy(dtype=np.float64)
+    if break_era is not None:
+        split_pos = int(np.clip(np.searchsorted(era_arr, break_era, side="left"), 3, n_eras - 3))
+        break_mode = "explicit"
+    else:
+        split_pos = _detect_structural_break_index(gap_vals, max_lag=max_lag)
+        break_mode = "auto_sup_wald"
+
+    resolved_break_era = era_arr[split_pos]
+    r1_mean = float(np.mean(gap_vals[:split_pos]))
+    r2_mean = float(np.mean(gap_vals[split_pos:]))
+    delta, hac_se, ci_low, ci_high, p_val = _fit_hac_regime_shift(gap_vals, split_pos, max_lag=max_lag)
+    win = max(2, min(int(rolling_window), n_eras))
+    rolling_gap = gap_s.rolling(window=win, min_periods=max(2, win // 2)).mean().rename("rolling_gap")
+    checkpoints_df = _build_structural_break_checkpoints(
+        era_arr,
+        model_s.to_numpy(dtype=np.float64),
+        bench_s.to_numpy(dtype=np.float64) if bench_s is not None else None,
+        era_dates=era_dates,
+    )
+    sig_word = "statistically significant" if p_val < 0.05 else "not statistically significant"
+    metric_word = "alpha gap vs benchmark" if has_benchmark else "per-era CORR"
+    summary = (
+        f"Structural Break Test at Era {resolved_break_era} ({break_mode}): "
+        f"Regime 1 mean {metric_word}={r1_mean:+.4f} -> Regime 2={r2_mean:+.4f} "
+        f"(Δ={delta:+.4f}, HAC 95% CI [{ci_low:+.4f}, {ci_high:+.4f}], p={p_val:.3f}; {sig_word})."
+    )
+    return {
+        "n_eras": n_eras, "has_benchmark": has_benchmark, "gap_series": gap_s,
+        "rolling_gap_series": rolling_gap, "rolling_window": win, "break_era": resolved_break_era,
+        "break_index": split_pos, "break_mode": break_mode,
+        "regime1_start_era": era_arr[0], "regime1_end_era": era_arr[split_pos - 1],
+        "regime2_start_era": era_arr[split_pos], "regime2_end_era": era_arr[-1],
+        "regime1_mean": r1_mean, "regime2_mean": r2_mean, "delta_mean": delta,
+        "hac_se": hac_se, "ci_low": ci_low, "ci_high": ci_high, "p_value": p_val,
+        "checkpoints_df": checkpoints_df, "plain_english_summary": summary,
+    }

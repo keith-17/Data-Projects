@@ -254,6 +254,90 @@ class TestStakingSimulatorAndChurn(unittest.TestCase):
         self.assertLess(float(np.min(mc_res["sim_equity_paths"] - mc_res["start_capital"])), 0.0)
         self.assertEqual(mock_show.call_count, 2)
 
+    @patch("matplotlib.pyplot.show")
+    def test_one_wallet_plots_forward_per_era_fnc_and_use_fnc_as_ncorr(self, mock_show: MagicMock) -> None:
+        rng = np.random.default_rng(29)
+        eras = np.arange(1000, 1080)
+        per_era_corr = pd.Series(rng.normal(0.004, 0.020, size=len(eras)), index=eras)
+        per_era_mmc = pd.Series(rng.normal(0.002, 0.015, size=len(eras)), index=eras)
+        per_era_fnc = pd.Series(rng.normal(0.035, 0.018, size=len(eras)), index=eras)
+
+        expected_dash_fnc = simulate_stake_pnl(
+            per_era_corr,
+            per_era_mmc=per_era_mmc,
+            per_era_fnc=per_era_fnc,
+            use_fnc_as_ncorr=True,
+            mmc_is_proxy=True,
+            total_capital=1000.0,
+            concurrent_rounds=12.8,
+        )
+        dash_fnc = plot_stake_pnl_dashboard(
+            per_era_corr,
+            per_era_mmc=per_era_mmc,
+            per_era_fnc=per_era_fnc,
+            use_fnc_as_ncorr=True,
+            mmc_is_proxy=True,
+            conservative_pnl=expected_dash_fnc,
+            total_capital=1000.0,
+            concurrent_rounds=12.8,
+            title="Test FNC Dashboard",
+        )
+        dash_no_fnc = plot_stake_pnl_dashboard(
+            per_era_corr,
+            per_era_mmc=per_era_mmc,
+            per_era_fnc=per_era_fnc,
+            use_fnc_as_ncorr=False,
+            mmc_is_proxy=True,
+            total_capital=1000.0,
+            concurrent_rounds=12.8,
+            title="Test No-FNC Dashboard",
+        )
+        self.assertAlmostEqual(float(dash_fnc["end_capital"]), float(expected_dash_fnc["end_capital"]), places=9)
+        self.assertEqual(dash_fnc["score_basis"], expected_dash_fnc["score_basis"])
+        pd.testing.assert_series_equal(dash_fnc["equity_curve"], expected_dash_fnc["equity_curve"])
+        self.assertNotAlmostEqual(float(dash_fnc["end_capital"]), float(dash_no_fnc["end_capital"]), places=3)
+
+        expected_mc_fnc = utils.simulate_stake_pnl_monte_carlo(
+            per_era_corr,
+            per_era_mmc=per_era_mmc,
+            per_era_fnc=per_era_fnc,
+            use_fnc_as_ncorr=True,
+            mmc_is_proxy=True,
+            total_capital=1000.0,
+            concurrent_rounds=12.8,
+            n_sims=40,
+            random_state=42,
+        )
+        mc_fnc = plot_stake_pnl_monte_carlo(
+            per_era_corr,
+            per_era_mmc=per_era_mmc,
+            per_era_fnc=per_era_fnc,
+            use_fnc_as_ncorr=True,
+            mmc_is_proxy=True,
+            total_capital=1000.0,
+            concurrent_rounds=12.8,
+            n_sims=40,
+            random_state=42,
+            title="Test FNC MC",
+        )
+        mc_no_fnc = plot_stake_pnl_monte_carlo(
+            per_era_corr,
+            per_era_mmc=per_era_mmc,
+            per_era_fnc=per_era_fnc,
+            use_fnc_as_ncorr=False,
+            mmc_is_proxy=True,
+            total_capital=1000.0,
+            concurrent_rounds=12.8,
+            n_sims=40,
+            random_state=42,
+            title="Test No-FNC MC",
+        )
+        np.testing.assert_allclose(mc_fnc["final_stakes"], expected_mc_fnc["final_stakes"], rtol=1e-9, atol=1e-9)
+        self.assertAlmostEqual(float(mc_fnc["mc_prob_profit_pct"]), float(expected_mc_fnc["mc_prob_profit_pct"]), places=9)
+        self.assertEqual(mc_fnc["score_basis"], expected_mc_fnc["score_basis"])
+        self.assertFalse(np.allclose(mc_fnc["final_stakes"], mc_no_fnc["final_stakes"]))
+        self.assertEqual(mock_show.call_count, 4)
+
     def test_date_aware_r1393_unwind_drawdown_fx_lag_and_circular_mc(self) -> None:
         # 1. Date-aware R1393+ & R1399+ switching on v6.0 remapped sequential eras (< 1393!)
         remapped_corrs = pd.Series([0.05, 0.05, 0.05], index=[1230, 1245, 1247])

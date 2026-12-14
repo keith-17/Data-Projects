@@ -81,6 +81,7 @@ from quant_utils import (
     compute_min_track_record_length,
     compute_per_era_fnc,
     compute_probabilistic_sharpe_ratio,
+    compute_regime_structural_break,
     summarize_afml_backtest_diagnostics,
 )
 from visual_utils import resolve_reference_ladder_style
@@ -5668,12 +5669,14 @@ def plot_stake_pnl_dashboard(
     per_era_mmc: Optional[pd.Series] = None,
     per_era_ncorr: Optional[pd.Series] = None,
     per_era_nmmc: Optional[pd.Series] = None,
+    per_era_fnc: Optional[pd.Series] = None,
+    use_fnc_as_ncorr: bool = False,
     mmc_is_proxy: bool = False,
     conservative_pnl: Optional[Dict[str, Any]] = None,
     title: str = "Model",
     total_capital: Optional[float] = None,
     initial_stake: float = 1000.0,
-    concurrent_rounds: int = CLASSIC_CONCURRENT_ROUNDS,
+    concurrent_rounds: float = CLASSIC_CONCURRENT_ROUNDS,
     settlement_rounds: int = CLASSIC_SETTLEMENT_ROUNDS,
     corr_weight: Optional[float] = None,
     mmc_weight: Optional[float] = None,
@@ -5698,6 +5701,8 @@ def plot_stake_pnl_dashboard(
         per_era_mmc=per_era_mmc,
         per_era_ncorr=per_era_ncorr,
         per_era_nmmc=per_era_nmmc,
+        per_era_fnc=per_era_fnc,
+        use_fnc_as_ncorr=use_fnc_as_ncorr,
         mmc_is_proxy=mmc_is_proxy,
         total_capital=total_capital,
         initial_stake=initial_stake,
@@ -6066,11 +6071,13 @@ def plot_stake_pnl_monte_carlo(
     per_era_mmc: Optional[pd.Series] = None,
     per_era_ncorr: Optional[pd.Series] = None,
     per_era_nmmc: Optional[pd.Series] = None,
+    per_era_fnc: Optional[pd.Series] = None,
+    use_fnc_as_ncorr: bool = False,
     mmc_is_proxy: bool = False,
     title: str = "Model",
     total_capital: Optional[float] = None,
     initial_stake: float = 1000.0,
-    concurrent_rounds: int = CLASSIC_CONCURRENT_ROUNDS,
+    concurrent_rounds: float = CLASSIC_CONCURRENT_ROUNDS,
     settlement_rounds: int = CLASSIC_SETTLEMENT_ROUNDS,
     corr_weight: Optional[float] = None,
     mmc_weight: Optional[float] = None,
@@ -6095,6 +6102,7 @@ def plot_stake_pnl_monte_carlo(
 
     mc = simulate_stake_pnl_monte_carlo(
         per_era_corr, per_era_mmc=per_era_mmc, per_era_ncorr=per_era_ncorr, per_era_nmmc=per_era_nmmc,
+        per_era_fnc=per_era_fnc, use_fnc_as_ncorr=use_fnc_as_ncorr,
         mmc_is_proxy=mmc_is_proxy, total_capital=total_capital, initial_stake=initial_stake,
         concurrent_rounds=concurrent_rounds, settlement_rounds=settlement_rounds,
         corr_weight=corr_weight, mmc_weight=mmc_weight, payout_factor=payout_factor,
@@ -10882,3 +10890,325 @@ def build_executive_decision_card(
         "excess_over_risk_free_gbp": round(float(metrics.loc["excess_over_risk_free_gbp"]), 2),
         "cagr_sanity_flag": bool(metrics.loc["cagr_sanity_flag"]),
     }
+
+
+def _clean_param_display_name(raw_name: str) -> str:
+    """Format a GridSearchCV/BayesSearchCV param key (`param_estimator__...`) into a compact label."""
+    name = str(raw_name)
+    if name.startswith("param_"):
+        name = name[len("param_"):]
+    if name.startswith("estimator__"):
+        name = name[len("estimator__"):]
+    if name.startswith("extractor__"):
+        return "ext: " + name[len("extractor__"):]
+    return name
+
+
+def _format_param_category_value(val: Any) -> str:
+    """Convert any categorical hyperparameter value (including None, bool, list, tuple) to a stable label."""
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "None"
+    if isinstance(val, (list, tuple)):
+        return "[" + ", ".join(str(x) for x in val) + "]"
+    return str(val)
+
+
+def _is_numeric_param_series(values: Sequence[Any]) -> bool:
+    """Return True if all non-null values in a parameter column are numeric scalars (excluding bool)."""
+    non_null = [v for v in values if v is not None and not (isinstance(v, float) and np.isnan(v))]
+    if len(non_null) < 3:
+        return False
+    for v in non_null:
+        if isinstance(v, (bool, np.bool_)):
+            return False
+        if not isinstance(v, (int, float, np.integer, np.floating)):
+            return False
+    return True
+
+
+def _extract_cv_results_dataframe(raw_obj: Any) -> Optional[pd.DataFrame]:
+    """Normalize a CV results object (DataFrame, dict, or search estimator with `cv_results_`) into a DataFrame."""
+    if raw_obj is None:
+        return None
+    if isinstance(raw_obj, pd.DataFrame):
+        return raw_obj.copy()
+    if isinstance(raw_obj, Mapping):
+        if "cv_results_" in raw_obj and raw_obj["cv_results_"] is not None:
+            return pd.DataFrame(raw_obj["cv_results_"])
+        if "mean_test_score" in raw_obj:
+            return pd.DataFrame(raw_obj)
+        return None
+    cv_attr = getattr(raw_obj, "cv_results_", None)
+    if cv_attr is not None:
+        return pd.DataFrame(cv_attr)
+    return None
+
+
+def _build_candidate_score_rows(
+    model_name: str,
+    valid_scores: np.ndarray,
+    valid_times: np.ndarray,
+    ranks: np.ndarray,
+) -> List[Dict[str, Any]]:
+    """Convert aligned candidate score/time/percentile arrays into flat per-candidate dicts."""
+    rows: List[Dict[str, Any]] = []
+    for i in range(len(valid_scores)):
+        rows.append({
+            "model": str(model_name),
+            "score": float(valid_scores[i]),
+            "fit_time_s": float(valid_times[i]) if np.isfinite(valid_times[i]) else float(np.nan),
+            "score_percentile": float(ranks[i]),
+        })
+    return rows
+
+
+def _summarize_numeric_param_effect(
+    model_name: str,
+    param_col: str,
+    raw_vals: Sequence[Any],
+    valid_scores: np.ndarray,
+    valid_times: np.ndarray,
+) -> Optional[Dict[str, Any]]:
+    """Compute Spearman rank correlation of one numeric searched parameter with CV score and fit time."""
+    num_vals = np.asarray([float(v) if v is not None else np.nan for v in raw_vals], dtype=np.float64)
+    fin = np.isfinite(num_vals)
+    if int(np.sum(fin)) < 3 or len(np.unique(num_vals[fin])) < 2:
+        return None
+    rho_s = float(pd.Series(num_vals[fin]).corr(pd.Series(valid_scores[fin]), method="spearman"))
+    fin_t = fin & np.isfinite(valid_times)
+    rho_t = (
+        float(pd.Series(num_vals[fin_t]).corr(pd.Series(valid_times[fin_t]), method="spearman"))
+        if int(np.sum(fin_t)) >= 3 and len(np.unique(num_vals[fin_t])) >= 2
+        else float(np.nan)
+    )
+    if np.isfinite(rho_s) and rho_s >= 0.35:
+        reading = "helped as it rose"
+    elif np.isfinite(rho_s) and rho_s <= -0.35:
+        reading = "hurt as it rose"
+    else:
+        reading = "no clear effect"
+    return {
+        "model": str(model_name),
+        "parameter": str(param_col).replace("param_", "", 1),
+        "display_name": _clean_param_display_name(str(param_col)),
+        "param_type": "numeric",
+        "n_candidates": int(np.sum(fin)),
+        "score_spearman_rho": round(rho_s, 4) if np.isfinite(rho_s) else float(np.nan),
+        "time_spearman_rho": round(rho_t, 4) if np.isfinite(rho_t) else float(np.nan),
+        "best_value": "", "best_mean_score": float(np.nan), "best_count": 0, "best_mean_time_s": float(np.nan),
+        "worst_value": "", "worst_mean_score": float(np.nan), "worst_count": 0, "worst_mean_time_s": float(np.nan),
+        "score_spread": float(np.nan), "best_pct": float(np.nan), "worst_pct": float(np.nan),
+        "value_range": f"{float(np.min(num_vals[fin])):.4g} to {float(np.max(num_vals[fin])):.4g}",
+        "reading": reading,
+    }
+
+
+def _summarize_categorical_param_effect(
+    model_name: str,
+    param_col: str,
+    raw_vals: Sequence[Any],
+    valid_scores: np.ndarray,
+    valid_times: np.ndarray,
+    ranks: np.ndarray,
+) -> Optional[Dict[str, Any]]:
+    """Compare best vs worst levels of one categorical/extractor searched parameter."""
+    cat_labels = [_format_param_category_value(v) for v in raw_vals]
+    unique_cats = sorted(set(cat_labels))
+    if len(unique_cats) < 2:
+        return None
+    cat_stats: List[Tuple[str, float, float, float, int]] = []
+    for cat in unique_cats:
+        idx_list = [idx for idx, lbl in enumerate(cat_labels) if lbl == cat]
+        cat_times = valid_times[idx_list]
+        fin_ct = cat_times[np.isfinite(cat_times)]
+        mean_t = float(np.mean(fin_ct)) if len(fin_ct) > 0 else float(np.nan)
+        cat_stats.append((cat, float(np.mean(valid_scores[idx_list])), float(np.mean(ranks[idx_list])), mean_t, len(idx_list)))
+    cat_stats.sort(key=itemgetter(1))
+    worst_cat, worst_sc, worst_pct, worst_t, worst_n = cat_stats[0]
+    best_cat, best_sc, best_pct, best_t, best_n = cat_stats[-1]
+    spread = best_sc - worst_sc
+    score_std = max(float(np.std(valid_scores)), 1e-12)
+    reading = "choice mattered" if (spread >= 0.5 * score_std or spread >= 0.002) else "little difference"
+    return {
+        "model": str(model_name),
+        "parameter": str(param_col).replace("param_", "", 1),
+        "display_name": _clean_param_display_name(str(param_col)),
+        "param_type": "categorical",
+        "n_candidates": len(valid_scores),
+        "score_spearman_rho": float(np.nan), "time_spearman_rho": float(np.nan),
+        "best_value": best_cat, "best_mean_score": round(best_sc, 5), "best_count": int(best_n),
+        "best_mean_time_s": round(best_t, 1) if np.isfinite(best_t) else float(np.nan),
+        "worst_value": worst_cat, "worst_mean_score": round(worst_sc, 5), "worst_count": int(worst_n),
+        "worst_mean_time_s": round(worst_t, 1) if np.isfinite(worst_t) else float(np.nan),
+        "score_spread": round(spread, 5), "best_pct": round(best_pct, 4), "worst_pct": round(worst_pct, 4),
+        "value_range": f"{len(unique_cats)} levels",
+        "reading": reading,
+    }
+
+
+def _summarize_single_model_hyperparams(
+    model_name: str,
+    cv_df: pd.DataFrame,
+    score_col: str,
+    time_col: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Analyze every searched hyperparameter in one model's CV results DataFrame."""
+    if score_col not in cv_df.columns or len(cv_df) == 0:
+        return [], []
+    scores = pd.to_numeric(cv_df[score_col], errors="coerce").to_numpy(dtype=np.float64)
+    times = (
+        pd.to_numeric(cv_df[time_col], errors="coerce").to_numpy(dtype=np.float64)
+        if time_col in cv_df.columns
+        else np.full(len(cv_df), np.nan, dtype=np.float64)
+    )
+    valid_mask = np.isfinite(scores)
+    if int(np.sum(valid_mask)) == 0:
+        return [], []
+
+    valid_scores = scores[valid_mask]
+    valid_times = times[valid_mask]
+    ranks = pd.Series(valid_scores).rank(pct=True).to_numpy(dtype=np.float64)
+    cand_rows = _build_candidate_score_rows(model_name, valid_scores, valid_times, ranks)
+
+    effect_rows: List[Dict[str, Any]] = []
+    for p_col in [c for c in cv_df.columns if str(c).startswith("param_")]:
+        raw_vals = cv_df.loc[valid_mask, p_col].tolist()
+        if _is_numeric_param_series(raw_vals):
+            row = _summarize_numeric_param_effect(model_name, str(p_col), raw_vals, valid_scores, valid_times)
+        else:
+            row = _summarize_categorical_param_effect(model_name, str(p_col), raw_vals, valid_scores, valid_times, ranks)
+        if row is not None:
+            effect_rows.append(row)
+    return effect_rows, cand_rows
+
+
+def _resolve_cv_tables_from_input(cv_results_by_model: Mapping[str, Any]) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]]:
+    """Unwrap either a `{model: cv_df}` dict or a `cv_analysis_artifacts` bundle into `(param_tables, timing_tables)`."""
+    if not isinstance(cv_results_by_model, Mapping):
+        return {}, {}
+    artifact_keys = {"top_candidates", "timing_records", "saved_csv_paths", "trial_stats"}
+    if artifact_keys.intersection(cv_results_by_model.keys()):
+        param_tables: Dict[str, pd.DataFrame] = {}
+        saved_paths = cv_results_by_model.get("saved_csv_paths", {})
+        if isinstance(saved_paths, Mapping):
+            for m_name, p_val in saved_paths.items():
+                p_obj = Path(p_val)
+                if p_obj.is_file():
+                    try:
+                        loaded = pd.read_csv(p_obj)
+                        if not loaded.empty:
+                            param_tables[str(m_name)] = loaded
+                    except (OSError, pd.errors.EmptyDataError):
+                        pass
+        top_cands = cv_results_by_model.get("top_candidates", {})
+        if isinstance(top_cands, Mapping):
+            for m_name, raw_obj in top_cands.items():
+                if str(m_name) not in param_tables:
+                    df = _extract_cv_results_dataframe(raw_obj)
+                    if df is not None and not df.empty:
+                        param_tables[str(m_name)] = df
+        timing_tables: Dict[str, pd.DataFrame] = {}
+        t_recs = cv_results_by_model.get("timing_records", {})
+        if isinstance(t_recs, Mapping):
+            for m_name, raw_obj in t_recs.items():
+                df = _extract_cv_results_dataframe(raw_obj)
+                if df is not None and not df.empty:
+                    timing_tables[str(m_name)] = df
+        for m_name, df in param_tables.items():
+            if m_name not in timing_tables or len(df) > len(timing_tables[m_name]):
+                timing_tables[m_name] = df
+        return param_tables, timing_tables
+
+    direct_tables: Dict[str, pd.DataFrame] = {}
+    for m_name, raw_obj in cv_results_by_model.items():
+        df = _extract_cv_results_dataframe(raw_obj)
+        if df is not None and not df.empty:
+            direct_tables[str(m_name)] = df
+    return direct_tables, direct_tables
+
+
+def build_hyperparam_effect_summary(
+    cv_results_by_model: Mapping[str, Any],
+    *,
+    score_col: str = "mean_test_score",
+    time_col: str = "mean_fit_time",
+) -> Dict[str, pd.DataFrame]:
+    """Build parameter sensitivity (Spearman rho & categorical best/worst) and candidate timing tables."""
+    param_tables, timing_tables = _resolve_cv_tables_from_input(cv_results_by_model)
+    all_effects: List[Dict[str, Any]] = []
+    all_cands: List[Dict[str, Any]] = []
+    for model_name, cv_df in param_tables.items():
+        eff_rows, _ = _summarize_single_model_hyperparams(
+            str(model_name), cv_df, score_col=score_col, time_col=time_col
+        )
+        all_effects.extend(eff_rows)
+    for model_name, t_df in timing_tables.items():
+        _, cand_rows = _summarize_single_model_hyperparams(
+            str(model_name), t_df, score_col=score_col, time_col=time_col
+        )
+        all_cands.extend(cand_rows)
+
+    summary_df = pd.DataFrame(all_effects)
+    candidates_df = pd.DataFrame(all_cands)
+    if summary_df.empty:
+        return {
+            "summary_df": summary_df,
+            "numeric_df": pd.DataFrame(),
+            "categorical_df": pd.DataFrame(),
+            "candidates_df": candidates_df,
+        }
+    numeric_df = summary_df.loc[summary_df["param_type"] == "numeric"].copy()
+    if not numeric_df.empty:
+        numeric_df["abs_rho"] = numeric_df["score_spearman_rho"].abs()
+        numeric_df = numeric_df.sort_values("abs_rho", ascending=False).drop(columns=["abs_rho"]).reset_index(drop=True)
+    categorical_df = summary_df.loc[summary_df["param_type"] == "categorical"].copy()
+    if not categorical_df.empty:
+        categorical_df = categorical_df.sort_values("score_spread", ascending=False).reset_index(drop=True)
+    return {
+        "summary_df": summary_df.reset_index(drop=True),
+        "numeric_df": numeric_df,
+        "categorical_df": categorical_df,
+        "candidates_df": candidates_df.reset_index(drop=True),
+    }
+
+
+def build_per_round_live_economics_table(
+    headline_corr: float,
+    *,
+    total_capital: float = DEFAULT_START_CAPITAL_GBP,
+    daily_concurrent_rounds: float = CLASSIC_DAILY_CONCURRENT_ROUNDS,
+    corr_multiplier: float = 8.0,
+    payout_factor: float = 1.0,
+    rounds_per_year: int = 52,
+    retention_scenarios: Sequence[Tuple[str, float]] = (
+        ("NCORR holds at 100% of validation, NMMC zero", 1.0),
+        ("NCORR halves live (50% retention)", 0.5),
+        ("NCORR at 33% live retention", 1.0 / 3.0),
+    ),
+) -> pd.DataFrame:
+    """Build a plain-English per-live-round (£/round & 52-round gross) scenario table at R=64 daily deployment."""
+    cap = max(0.0, float(total_capital))
+    r_daily = max(1.0, float(daily_concurrent_rounds))
+    stake_per_round = cap / r_daily
+    corr_val = float(headline_corr) if np.isfinite(headline_corr) else 0.0
+    mult = float(corr_multiplier) * float(payout_factor)
+    rows: List[Dict[str, Any]] = []
+    for label, frac in retention_scenarios:
+        eff_corr = corr_val * float(frac)
+        round_ret = float(np.clip(mult * eff_corr, -1.0, 2.0))
+        per_round_gbp = stake_per_round * round_ret
+        annual_gbp = per_round_gbp * float(rounds_per_year)
+        rows.append({
+            "live_scenario": f"{label} ({eff_corr:+.4f})",
+            "stake_per_round_gbp": round(stake_per_round, 2),
+            "per_round_gbp": round(per_round_gbp, 2),
+            "annual_52_rounds_gross_gbp": round(annual_gbp, 2),
+        })
+    rows.append({
+        "live_scenario": "Worst-case bad round (-100% round burn cap)",
+        "stake_per_round_gbp": round(stake_per_round, 2),
+        "per_round_gbp": round(-stake_per_round, 2),
+        "annual_52_rounds_gross_gbp": float(np.nan),
+    })
+    return pd.DataFrame(rows)
+

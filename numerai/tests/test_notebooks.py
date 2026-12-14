@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import builtins
 import gc
+import importlib
+import inspect
 import json
 import re
 import tempfile
@@ -15,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.base import clone
+from sklearn.base import BaseEstimator, clone
 from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from skopt.space import Categorical, Integer, Real
@@ -34,6 +36,7 @@ from baseline_utils import (
     BaseNumeraiEstimator,
     BestBinLookup,
     GlobalTickerTarget,
+    KalmanFilter,
     LocalTickerTarget,
     RidgeBaseline,
     SingleBestFeature,
@@ -112,6 +115,183 @@ UNITY_NOTEBOOKS = (
     "minirocket_unity.ipynb",
     "dl_unity.ipynb",
 )
+
+
+def _strip_notebook_magics(code: str) -> str:
+    """Replace Jupyter line magics and shell escapes with blank lines while preserving line numbers."""
+    lines: list[str] = []
+    for line in code.splitlines(True):
+        if line.lstrip().startswith(("%", "!")):
+            lines.append("\n")
+        else:
+            lines.append(line)
+    return "".join(lines)
+
+
+def _load_src_modules() -> dict[str, object]:
+    """Import all top-level Python modules in `src/` keyed by module stem."""
+    src_dir = REPO_ROOT / "src"
+    modules: dict[str, object] = {}
+    for py_path in sorted(src_dir.glob("*.py")):
+        if py_path.name.startswith("_"):
+            continue
+        modules[py_path.stem] = importlib.import_module(py_path.stem)
+    return modules
+
+
+def _collect_notebook_src_imports(
+    nb_path: Path,
+    src_modules: dict[str, object],
+) -> tuple[dict[str, tuple[str, object]], list[str]]:
+    """Collect imported `src/*` symbols from a notebook and report any missing module attributes."""
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    imported: dict[str, tuple[str, object]] = {}
+    missing: list[str] = []
+    for cell_idx, cell in enumerate(nb.get("cells", [])):
+        if cell.get("cell_type") != "code":
+            continue
+        clean_src = _strip_notebook_magics("".join(cell.get("source", [])))
+        tree = ast.parse(clean_src, filename=f"{nb_path.name}:cell_{cell_idx}")
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or not node.module:
+                continue
+            mod_name = node.module.split(".")[-1]
+            if mod_name not in src_modules:
+                continue
+            mod = src_modules[mod_name]
+            for alias in node.names:
+                asname = alias.asname or alias.name
+                if hasattr(mod, alias.name):
+                    imported[asname] = (f"{mod_name}.{alias.name}", getattr(mod, alias.name))
+                else:
+                    missing.append(f"{nb_path.name} cell {cell_idx}: {mod_name}.{alias.name} not found")
+    return imported, missing
+
+
+def _validate_call_node_against_signature(
+    node: ast.Call,
+    qual_name: str,
+    target_obj: object,
+    location: str,
+) -> list[str]:
+    """Validate an AST call node's positional and keyword arguments against `inspect.signature(target_obj)`."""
+    if not callable(target_obj):
+        return []
+    try:
+        sig = inspect.signature(target_obj)
+    except (TypeError, ValueError):
+        return []
+    violations: list[str] = []
+    params = sig.parameters
+    accepts_varkw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    has_star = any(isinstance(arg, ast.Starred) for arg in node.args)
+    has_dstar = any(kw.arg is None for kw in node.keywords)
+    kw_args = {kw.arg: object() for kw in node.keywords if kw.arg is not None}
+    if not accepts_varkw:
+        for kw_name in kw_args:
+            if kw_name not in params:
+                violations.append(f"{location}: {qual_name}() unexpected keyword argument '{kw_name}'")
+    if not has_star and not has_dstar:
+        pos_args = [object() for arg in node.args if not isinstance(arg, ast.Starred)]
+        try:
+            sig.bind(*pos_args, **kw_args)
+        except TypeError as exc:
+            violations.append(f"{location}: {qual_name}() signature mismatch: {exc}")
+    return violations
+
+
+def _audit_notebook_call_signatures(nb_path: Path, src_modules: dict[str, object]) -> list[str]:
+    """Check every call to imported `src/*` functions/classes across all code cells of a notebook."""
+    imported, violations = _collect_notebook_src_imports(nb_path, src_modules)
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    for cell_idx, cell in enumerate(nb.get("cells", [])):
+        if cell.get("cell_type") != "code":
+            continue
+        clean_src = _strip_notebook_magics("".join(cell.get("source", [])))
+        tree = ast.parse(clean_src, filename=f"{nb_path.name}:cell_{cell_idx}")
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id in imported:
+                qual_name, target_obj = imported[node.func.id]
+                violations.extend(
+                    _validate_call_node_against_signature(
+                        node,
+                        qual_name,
+                        target_obj,
+                        f"{nb_path.name} cell {cell_idx} line {node.lineno}",
+                    )
+                )
+    return violations
+
+
+def _audit_src_internal_call_signatures(py_path: Path, src_modules: dict[str, object]) -> list[str]:
+    """Check internal calls to top-level `src/*` callables within a `src/` Python module."""
+    mod_name = py_path.stem
+    mod = src_modules.get(mod_name)
+    if mod is None:
+        return []
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    env: dict[str, tuple[str, object]] = {}
+    for top in tree.body:
+        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and hasattr(mod, top.name):
+            env[top.name] = (f"{mod_name}.{top.name}", getattr(mod, top.name))
+        elif isinstance(top, ast.ImportFrom) and top.module:
+            src_mod_name = top.module.split(".")[-1]
+            if src_mod_name in src_modules:
+                src_mod = src_modules[src_mod_name]
+                for alias in top.names:
+                    asname = alias.asname or alias.name
+                    if hasattr(src_mod, alias.name):
+                        env[asname] = (f"{src_mod_name}.{alias.name}", getattr(src_mod, alias.name))
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in env:
+            qual_name, target_obj = env[node.func.id]
+            violations.extend(
+                _validate_call_node_against_signature(
+                    node,
+                    qual_name,
+                    target_obj,
+                    f"src/{py_path.name}:{node.lineno}",
+                )
+            )
+    return violations
+
+
+def _find_estimator_init_param_mutations(src_modules: dict[str, object]) -> list[str]:
+    """Detect sklearn BaseEstimator subclasses in `src/` whose `__init__` mutates constructor params."""
+    violations: list[str] = []
+    for mod_name, mod in sorted(src_modules.items()):
+        py_path = REPO_ROOT / "src" / f"{mod_name}.py"
+        if not py_path.is_file():
+            continue
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            cls_obj = getattr(mod, node.name, None)
+            if not (isinstance(cls_obj, type) and issubclass(cls_obj, BaseEstimator)):
+                continue
+            for item in node.body:
+                if not (isinstance(item, ast.FunctionDef) and item.name == "__init__"):
+                    continue
+                param_names = {arg.arg for arg in item.args.args[1:]} | {arg.arg for arg in item.args.kwonlyargs}
+                for stmt in ast.walk(item):
+                    if not isinstance(stmt, ast.Assign):
+                        continue
+                    for target in stmt.targets:
+                        if (
+                            isinstance(target, ast.Attribute)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == "self"
+                            and target.attr in param_names
+                        ):
+                            if not (isinstance(stmt.value, ast.Name) and stmt.value.id == target.attr):
+                                violations.append(
+                                    f"src/{mod_name}.py:{stmt.lineno} {node.name}.__init__ mutates '{target.attr}'"
+                                )
+    return violations
 
 
 def _find_nested_callables_and_lambdas(py_path: object) -> list[str]:
@@ -1336,6 +1516,7 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
             "GRID_RIDGE_PARAM_SPACE": grid_space,
             "GRID_KALMAN_FILTER_PARAM_SPACE": grid_space,
             "GRID_GLOBAL_TICKER_TARGET_PARAM_SPACE": grid_space,
+            "GRID_EXTRACTOR_PARAM_SPACE": {},
             "BAYESIAN_PARAM_SPACE_BIN_SNAPPING": bayes_space,
             "BAYESIAN_PARAM_SPACE_LAG_REVERSAL": bayes_space,
             "BAYESIAN_PARAM_SPACE_PERSISTENCE": bayes_space,
@@ -1344,6 +1525,8 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
             "BAYESIAN_RIDGE_PARAM_SPACE": bayes_space,
             "BAYESIAN_KALMAN_FILTER_PARAM_SPACE": bayes_space,
             "BAYESIAN_GLOBAL_TICKER_TARGET_PARAM_SPACE": bayes_space,
+            "BAYESIAN_EXTRACTOR_PARAM_SPACE": {},
+            "Categorical": Categorical,
         }
         exec(compile(routing_src, "baseline_unity:routing", "exec"), ns)
         deduped = deduplicate_param_grid(ns["persistence_param_space"], base_params=dummy_pipe.get_params(deep=True))
@@ -1744,11 +1927,17 @@ class TestExperimentLogFixes(unittest.TestCase):
         dl_nb = json.loads((NOTEBOOKS_DIR / "dl_unity.ipynb").read_text(encoding="utf-8"))
         dl_src = "\n".join("".join(c.get("source", [])) for c in dl_nb["cells"] if c.get("cell_type") == "code")
         self.assertIsNone(re.search(r"(?m)^\s*n_iter\s*=", dl_src))
+        for per_model_var in (
+            "n_iter_mlp",
+            "n_iter_realmlp",
+            "n_iter_tabm",
+            "n_iter_resnet",
+        ):
+            self.assertIsNotNone(
+                re.search(rf"(?m)^\s*{per_model_var}\s*=\s*[1-9]\d*\b", dl_src),
+                f"Expected positive integer budget assignment for {per_model_var} in dl_unity.ipynb",
+            )
         for token in (
-            "n_iter_mlp = 10",
-            "n_iter_realmlp = 10",
-            "n_iter_tabm = 10",
-            "n_iter_resnet = 10",
             "DL_N_ITER_BY_MODEL",
             "model_n_iter = int(DL_N_ITER_BY_MODEL[_tag])",
             "time_guard_enabled = True",
@@ -1778,6 +1967,57 @@ class TestExperimentLogFixes(unittest.TestCase):
             self.assertTrue(np.isfinite(score))
             self.assertGreater(score, -1.0)
             self.assertLess(elapsed, 30.0)
+
+    def test_all_notebook_and_src_call_signatures_match_definitions(self) -> None:
+        src_modules = _load_src_modules()
+        self.assertGreaterEqual(len(src_modules), 10)
+        violations: list[str] = []
+        for nb_path in sorted(NOTEBOOKS_DIR.glob("*.ipynb")):
+            violations.extend(_audit_notebook_call_signatures(nb_path, src_modules))
+        for py_path in sorted((REPO_ROOT / "src").glob("*.py")):
+            if py_path.name.startswith("_"):
+                continue
+            violations.extend(_audit_src_internal_call_signatures(py_path, src_modules))
+        self.assertEqual(
+            violations,
+            [],
+            "Notebook or src/ call-site signature mismatches detected:\n" + "\n".join(violations),
+        )
+
+    def test_all_sklearn_estimators_clone_cleanly_including_none_and_numpy_scalars(self) -> None:
+        src_modules = _load_src_modules()
+        mutations = _find_estimator_init_param_mutations(src_modules)
+        self.assertEqual(
+            mutations,
+            [],
+            "sklearn BaseEstimator __init__ must store params verbatim without mutation:\n" + "\n".join(mutations),
+        )
+
+        # Regression: KalmanFilter with uncertainty_weighting=None and np.float64 params from BayesSearchCV
+        kf_pipe = Pipeline([("estimator", KalmanFilter(era_col="era"))])
+        kf_best = {
+            "estimator__uncertainty_weighting": None,
+            "estimator__process_noise": np.float64(1.2e-5),
+            "estimator__obs_noise": np.float64(3.95),
+            "estimator__prior_variance": np.float64(0.019),
+            "estimator__uncertainty_strength": np.float64(1.35),
+        }
+        kf_tuned = prepare_tuned_pipeline(kf_pipe, kf_best)
+        kf_cloned = clone(kf_tuned)
+        self.assertIsNone(kf_cloned.named_steps["estimator"].uncertainty_weighting)
+
+        df, feat_cols = make_synthetic_numerai_panel(n_eras=8, n_tickers=16, n_features=6, seed=31)
+        X_in = df[["era"] + feat_cols].copy()
+        y_in = df["target"].to_numpy(dtype=np.float32)
+        kf_none = clone(kf_tuned).fit(X_in, y_in)
+        kf_str_none = clone(prepare_tuned_pipeline(kf_pipe, {**kf_best, "estimator__uncertainty_weighting": "none"})).fit(X_in, y_in)
+        np.testing.assert_allclose(kf_none.predict(X_in), kf_str_none.predict(X_in), rtol=1e-9, atol=1e-9)
+
+        # Regression: RidgeBaseline with np.float64 alpha from BayesSearchCV
+        ridge_pipe = Pipeline([("estimator", RidgeBaseline(era_col="era"))])
+        ridge_tuned = prepare_tuned_pipeline(ridge_pipe, {"estimator__alpha": np.float64(25.0)})
+        ridge_cloned = clone(ridge_tuned)
+        self.assertEqual(float(ridge_cloned.named_steps["estimator"].alpha), 25.0)
 
 
 if __name__ == "__main__":
