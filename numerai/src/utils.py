@@ -1180,6 +1180,15 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
         ticker_lag_steps: Optional[Any] = None,
         era_dispersion_features: Optional[str] = None,
         missing_fill_value: Any = 2.0,
+        include_garch_features: bool = False,
+        include_markov_features: bool = False,
+        markov_n_states: int = 3,
+        include_hmm_regime: bool = False,
+        hmm_n_states: int = 3,
+        include_kalman_state: bool = False,
+        kalman_process_noise: float = 1e-4,
+        kalman_obs_noise: float = 1.0,
+        factor_n_components: Optional[Any] = None,
     ):
         self.era_col = era_col
         self.target_col = target_col
@@ -1209,6 +1218,15 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
         self.ticker_lag_steps = ticker_lag_steps
         self.era_dispersion_features = era_dispersion_features
         self.missing_fill_value = missing_fill_value
+        self.include_garch_features = include_garch_features
+        self.include_markov_features = include_markov_features
+        self.markov_n_states = markov_n_states
+        self.include_hmm_regime = include_hmm_regime
+        self.hmm_n_states = hmm_n_states
+        self.include_kalman_state = include_kalman_state
+        self.kalman_process_noise = kalman_process_noise
+        self.kalman_obs_noise = kalman_obs_noise
+        self.factor_n_components = factor_n_components
 
     def set_params(self, **params: Any) -> "NumeraiExtractions":
         clean = {key: _decode_structured(val) for key, val in params.items()}
@@ -1396,6 +1414,26 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
             self.pca_ = PCA(n_components=n_comp, random_state=42)
             self.pca_.fit(self.pca_scaler_.transform(pca_raw))
 
+        self.factor_scaler_: Optional[StandardScaler] = None
+        self.factor_model_: Optional[Any] = None
+        if (
+            self.factor_n_components not in (None, False, "None", "none", "null", "", 0)
+            and len(selected_cols) >= 2
+            and len(fit_clean_df) >= 2
+        ):
+            regime_mod = importlib.import_module("regime_features")
+            n_fact = min(max(1, int(self.factor_n_components)), len(selected_cols), len(fit_clean_df))
+            check_memory_budget(
+                len(fit_clean_df) * len(selected_cols) * 4 * 2,
+                context=f"NumeraiExtractions.factor_analysis(n_components={n_fact})",
+            )
+            fa_raw = fit_clean_df[selected_cols].to_numpy(dtype=np.float32, copy=False)
+            self.factor_scaler_, self.factor_model_ = regime_mod.fit_factor_analysis_model(
+                fa_raw,
+                n_components=n_fact,
+                random_state=42,
+            )
+
         self.feature_names_in_ = np.asarray(raw_cols, dtype=object)
         self.n_features_in_ = len(raw_cols)
         self.feature_corrs_series_ = corr_series
@@ -1404,12 +1442,37 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
         self.signal_scalers_ = {}
         self.era_means_tail_: Optional[pd.DataFrame] = None
         self.ticker_tail_df_: Optional[pd.DataFrame] = None
+        self.markov_model_: Optional[Dict[str, Any]] = None
+        self.hmm_model_: Optional[Dict[str, Any]] = None
+
+        if (bool(self.include_markov_features) or bool(self.include_hmm_regime)) and fit_era_series is not None:
+            regime_mod = importlib.import_module("regime_features")
+            seq_top_n_fit = max(1, int(self.sequence_top_n or 4))
+            fit_top_cols = selected_cols[: min(seq_top_n_fit, len(selected_cols))]
+            if fit_top_cols:
+                fit_era_means = fit_clean_df[fit_top_cols].groupby(fit_era_series, sort=True).mean()
+                agg_fit_signal = fit_era_means.mean(axis=1).to_numpy(dtype=np.float64, copy=False)
+                if bool(self.include_markov_features):
+                    self.markov_model_ = regime_mod.fit_markov_regime_model(
+                        agg_fit_signal,
+                        n_states=int(self.markov_n_states or 3),
+                    )
+                if bool(self.include_hmm_regime):
+                    self.hmm_model_ = regime_mod.fit_gaussian_hmm_model(
+                        agg_fit_signal,
+                        n_states=int(self.hmm_n_states or 3),
+                        random_state=42,
+                    )
 
         # Always run a strictly training-only fitting pass whenever frozen scalers or causal tail buffers are needed
         need_fit_pass = (
             str(self.quantize_scope or "era").strip().lower() == "train_fit"
             or bool(self.include_rolling_era)
             or bool(self.include_lag_diff)
+            or bool(self.include_garch_features)
+            or bool(self.include_markov_features)
+            or bool(self.include_hmm_regime)
+            or bool(self.include_kalman_state)
             or (self.ticker_features not in (None, False, "None", "none", "null", ""))
         )
         if need_fit_pass:
@@ -1579,6 +1642,20 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
         for col_name in added_ticker_cols:
             extra_cols[col_name] = temp_ticker_out[col_name].to_numpy(dtype=np.int8)
 
+    def _quantize_for_regime(
+        self,
+        values: np.ndarray,
+        era_vals: Optional[pd.Series],
+        signal_key: str,
+        scope: str,
+    ) -> np.ndarray:
+        """Quantize a regime or factor feature consistently with `quantize_scope`."""
+        if scope == "global":
+            return quantize_to_5bins(values, quantize_scope="global")
+        if scope == "era":
+            return self._quantize_signal(values, era_vals, signal_key)
+        return self._quantize_signal_frozen(values, signal_key)
+
     def _add_era_sequence_columns(
         self,
         base_features: pd.DataFrame,
@@ -1600,8 +1677,12 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
         rolling_active = bool(self.include_rolling_era) and (raw_windows not in (None, "none", "None", "", False))
         raw_lags = _decode_structured(self.era_lag_scales)
         lag_active = bool(self.include_lag_diff) and (raw_lags not in (None, "none", "None", "", False))
+        garch_active = bool(self.include_garch_features)
+        markov_active = bool(self.include_markov_features) and (getattr(self, "markov_model_", None) is not None)
+        hmm_active = bool(self.include_hmm_regime) and (getattr(self, "hmm_model_", None) is not None)
+        kalman_active = bool(self.include_kalman_state)
         top_cols = self.selected_feature_names_[: min(seq_top_n, len(self.selected_feature_names_))]
-        need_era_means = rolling_active or lag_active
+        need_era_means = rolling_active or lag_active or garch_active or markov_active or hmm_active or kalman_active
         era_means = base_features[top_cols].groupby(era_vals, sort=True).mean() if (need_era_means and top_cols) else None
         if not need_era_means or era_means is None:
             return
@@ -1646,6 +1727,39 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
                         if scope == "global"
                         else self._quantize_signal_frozen(mapped, f"{col}_era_diff{lag_step}")
                     )
+
+        if garch_active or markov_active or hmm_active or kalman_active:
+            regime_mod = importlib.import_module("regime_features")
+            if garch_active:
+                extra_cols.update(
+                    regime_mod.build_garch_era_features(
+                        combined_era_means, era_vals, top_cols, self._quantize_for_regime, scope
+                    )
+                )
+            if markov_active and self.markov_model_ is not None:
+                extra_cols.update(
+                    regime_mod.build_markov_era_features(
+                        combined_era_means, era_vals, top_cols, self.markov_model_, self._quantize_for_regime, scope
+                    )
+                )
+            if hmm_active and self.hmm_model_ is not None:
+                extra_cols.update(
+                    regime_mod.build_hmm_era_features(
+                        combined_era_means, era_vals, top_cols, self.hmm_model_, self._quantize_for_regime, scope
+                    )
+                )
+            if kalman_active:
+                extra_cols.update(
+                    regime_mod.build_kalman_era_features(
+                        combined_era_means,
+                        era_vals,
+                        top_cols,
+                        float(self.kalman_process_noise),
+                        float(self.kalman_obs_noise),
+                        self._quantize_for_regime,
+                        scope,
+                    )
+                )
 
     def _apply_pca_projection(
         self,
@@ -1697,6 +1811,18 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
         self._add_ticker_sequence_columns(X_df, base_features, era_vals, seq_top_n, scope, extra_cols)
         if era_vals is not None:
             self._add_era_sequence_columns(base_features, era_vals, seq_top_n, scope, extra_cols)
+        if getattr(self, "factor_model_", None) is not None and getattr(self, "factor_scaler_", None) is not None:
+            regime_mod = importlib.import_module("regime_features")
+            extra_cols.update(
+                regime_mod.transform_factor_analysis_features(
+                    base_features,
+                    era_vals,
+                    self.factor_scaler_,
+                    self.factor_model_,
+                    self._quantize_for_regime,
+                    scope,
+                )
+            )
         if getattr(self, "pca_", None) is not None:
             base_features = self._apply_pca_projection(base_features, era_vals)
         if extra_cols:
