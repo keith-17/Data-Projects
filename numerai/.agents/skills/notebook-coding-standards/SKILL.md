@@ -30,3 +30,6 @@ Follow these non-negotiable rules whenever creating, editing, or refactoring any
 - **NEVER** define a function (`def` or `async def`) or `class` inside another function anywhere in `src/*.py` or `tests/*.py`.
 - **NEVER** use anonymous `lambda` expressions anywhere in `src/*.py`, `tests/*.py`, or `notebooks/*.ipynb`; replace them with explicit top-level named helpers (with `functools.partial` or `operator.itemgetter` where argument binding is needed).
 - Every function MUST have a **single clear responsibility** and an **explicit, descriptive name** (no vague abbreviations like `_cats`, `_make_row`, or multi-responsibility 200+ line monoliths).
+
+## 5. Empty Code Cell After Every Non-Empty Code Cell
+- **ALWAYS** place an empty code cell (`""`) immediately after every non-empty code cell (before the next code cell or markdown/header cell) in `.ipynb` notebooks for visual separation and neatness (matching `baseline_unity.ipynb`, `lightgbm_unity.ipynb`, `minirocket_unity.ipynb`, and `dl_unity.ipynb`).
