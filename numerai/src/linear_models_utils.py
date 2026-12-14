@@ -27,13 +27,16 @@ from sklearn.linear_model import (
     LinearRegression,
     LogisticRegression,
     OrthogonalMatchingPursuit,
-    PassiveAggressiveRegressor,
     QuantileRegressor,
     RANSACRegressor,
     Ridge,
     SGDRegressor,
     TheilSenRegressor,
 )
+try:
+    from sklearn.linear_model import PassiveAggressiveRegressor
+except ImportError:
+    PassiveAggressiveRegressor = None
 from sklearn.naive_bayes import GaussianNB
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import SplineTransformer
@@ -190,7 +193,17 @@ def _build_sklearn_linear_estimator(
     if model_type == "sgd":
         return SGDRegressor(alpha=max(1e-6, float(alpha)), max_iter=1000, random_state=rs)
     if model_type == "passive_aggressive":
-        return PassiveAggressiveRegressor(C=max(1e-4, float(c_param)), max_iter=1000, random_state=rs)
+        if PassiveAggressiveRegressor is not None:
+            return PassiveAggressiveRegressor(C=max(1e-4, float(c_param)), max_iter=1000, random_state=rs)
+        return SGDRegressor(
+            loss="epsilon_insensitive",
+            epsilon=0.1,
+            penalty=None,
+            learning_rate="pa1",
+            eta0=max(1e-4, float(c_param)),
+            max_iter=1000,
+            random_state=rs,
+        )
     if model_type == "lda":
         return LinearDiscriminantAnalysis()
     if model_type == "gaussian_nb":
