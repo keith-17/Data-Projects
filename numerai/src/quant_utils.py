@@ -3857,3 +3857,215 @@ def compute_regime_structural_break(
         "hac_se": hac_se, "ci_low": ci_low, "ci_high": ci_high, "p_value": p_val,
         "checkpoints_df": checkpoints_df, "plain_english_summary": summary,
     }
+
+
+# ---------------------------------------------------------------------------
+# Prediction Calibration (Reliability / ECE) & Split Conformal Uncertainty
+# ---------------------------------------------------------------------------
+def compute_prediction_calibration_summary(
+    preds: Any,
+    y_true: Any,
+    eras: Any,
+    *,
+    n_bins: int = 10,
+) -> Dict[str, Any]:
+    """Compute within-era quantile reliability curve, scalar ECE, decile monotonicity, and 5% tail spread.
+
+    Maps each era's predictions onto uniform percentile ranks in `[0, 1]`, aggregates realized target
+    means and directional hit rates (`y > 0.5`) per quantile bin, and evaluates whether extreme top
+    and bottom predictions deliver proportional realized target lift.
+    """
+    p_arr = np.asarray(preds, dtype=np.float64).ravel()
+    y_arr = np.asarray(y_true, dtype=np.float64).ravel()
+    e_arr = np.asarray(eras).ravel()
+    n_total = min(len(p_arr), len(y_arr), len(e_arr))
+    if n_total < 20:
+        return {
+            "bins_df": pd.DataFrame(),
+            "ece": float("nan"),
+            "rank_monotonicity_spearman": float("nan"),
+            "top5_minus_bottom5_spread": float("nan"),
+            "plain_english_summary": "Insufficient samples for calibration analysis.",
+        }
+    p_arr = p_arr[:n_total]
+    y_arr = y_arr[:n_total]
+    e_arr = e_arr[:n_total]
+    valid = np.isfinite(p_arr) & np.isfinite(y_arr)
+    p_arr, y_arr, e_arr = p_arr[valid], y_arr[valid], e_arr[valid]
+    if len(p_arr) < 20:
+        return {
+            "bins_df": pd.DataFrame(),
+            "ece": float("nan"),
+            "rank_monotonicity_spearman": float("nan"),
+            "top5_minus_bottom5_spread": float("nan"),
+            "plain_english_summary": "Insufficient finite samples for calibration analysis.",
+        }
+
+    # Within-era percentile ranks in (0, 1)
+    rank_pct = np.empty(len(p_arr), dtype=np.float64)
+    for era_val in pd.unique(e_arr):
+        m = e_arr == era_val
+        r = stats.rankdata(p_arr[m], method="average")
+        rank_pct[m] = (r - 0.5) / float(len(r))
+
+    # Linear reference target mapping matching empirical mean/std of y
+    y_mean = float(np.mean(y_arr))
+    y_std = float(np.std(y_arr))
+    k_bins = max(3, int(n_bins))
+    edges = np.linspace(0.0, 1.0, k_bins + 1)
+    bin_ids = np.clip(np.digitize(rank_pct, edges[1:-1], right=False), 0, k_bins - 1)
+
+    rows: List[Dict[str, Any]] = []
+    ece_acc = 0.0
+    for b_idx in range(k_bins):
+        m = bin_ids == b_idx
+        cnt = int(np.sum(m))
+        if cnt == 0:
+            continue
+        mean_rank = float(np.mean(rank_pct[m]))
+        realized_target = float(np.mean(y_arr[m]))
+        hit_rate = float(np.mean(y_arr[m] > 0.5))
+        raw_pred_mean = float(np.mean(p_arr[m]))
+        # Expected calibrated value under uniform [0,1] target scaling around y_mean
+        expected_target = float(np.clip(y_mean + (mean_rank - 0.5) * (y_std * np.sqrt(12.0)) * 0.1, 0.0, 1.0))
+        # Direct calibration error between raw prediction (if in [0,1]) and realized target
+        pred_in_unit = float(np.clip(raw_pred_mean, 0.0, 1.0))
+        bin_gap = abs(pred_in_unit - realized_target)
+        ece_acc += (cnt / float(len(p_arr))) * bin_gap
+        rows.append({
+            "bin": b_idx + 1,
+            "mean_pred_rank": round(mean_rank, 4),
+            "mean_raw_pred": round(raw_pred_mean, 5),
+            "realized_target_mean": round(realized_target, 5),
+            "expected_lift_ref": round(expected_target, 5),
+            "hit_rate_gt_05": round(hit_rate, 4),
+            "abs_cal_gap": round(bin_gap, 5),
+            "n_samples": cnt,
+        })
+
+    bins_df = pd.DataFrame(rows)
+    if len(bins_df) >= 3:
+        mono_corr = float(stats.spearmanr(bins_df["bin"], bins_df["realized_target_mean"]).statistic)
+        if not np.isfinite(mono_corr):
+            mono_corr = 0.0
+    else:
+        mono_corr = float("nan")
+
+    top5_mask = rank_pct >= 0.95
+    bot5_mask = rank_pct <= 0.05
+    tail_spread = (
+        float(np.mean(y_arr[top5_mask]) - np.mean(y_arr[bot5_mask]))
+        if (np.any(top5_mask) and np.any(bot5_mask))
+        else float("nan")
+    )
+    summary = (
+        f"Calibration Diagnostics ({k_bins} quantile bins): ECE={ece_acc:.4f}, "
+        f"Decile Monotonicity (Spearman)={mono_corr:+.3f}, Top-5% minus Bottom-5% Target Spread={tail_spread:+.5f}."
+    )
+    return {
+        "bins_df": bins_df,
+        "ece": round(float(ece_acc), 5),
+        "rank_monotonicity_spearman": round(float(mono_corr), 4) if np.isfinite(mono_corr) else float("nan"),
+        "top5_minus_bottom5_spread": round(float(tail_spread), 5) if np.isfinite(tail_spread) else float("nan"),
+        "plain_english_summary": summary,
+    }
+
+
+def compute_split_conformal_era_uncertainty(
+    preds: Any,
+    y_true: Any,
+    eras: Any,
+    *,
+    alpha: float = 0.10,
+    cal_fraction: float = 0.25,
+    rolling_window: int = 12,
+) -> Dict[str, Any]:
+    """Chronological Split Conformal Prediction uncertainty diagnostic across validation eras.
+
+    Calibrates a distribution-free absolute-residual threshold `q_hat` on the earliest `cal_fraction`
+    of eras (guaranteeing `1 - alpha` coverage under exchangeability), then evaluates empirical
+    coverage and residual uncertainty drift across all subsequent eras.
+    """
+    p_arr = np.asarray(preds, dtype=np.float64).ravel()
+    y_arr = np.asarray(y_true, dtype=np.float64).ravel()
+    e_arr = np.asarray(eras).ravel()
+    n_total = min(len(p_arr), len(y_arr), len(e_arr))
+    if n_total < 20:
+        return {
+            "nominal_coverage": 1.0 - float(alpha),
+            "q_hat": float("nan"),
+            "interval_width": float("nan"),
+            "empirical_coverage": float("nan"),
+            "coverage_gap": float("nan"),
+            "era_uncertainty_df": pd.DataFrame(),
+            "plain_english_summary": "Insufficient samples for split conformal uncertainty analysis.",
+        }
+
+    p_arr, y_arr, e_arr = p_arr[:n_total], y_arr[:n_total], e_arr[:n_total]
+    valid = np.isfinite(p_arr) & np.isfinite(y_arr)
+    p_arr, y_arr, e_arr = p_arr[valid], y_arr[valid], e_arr[valid]
+    unique_eras = np.sort(pd.unique(e_arr))
+    if len(unique_eras) < 4:
+        return {
+            "nominal_coverage": 1.0 - float(alpha),
+            "q_hat": float("nan"),
+            "interval_width": float("nan"),
+            "empirical_coverage": float("nan"),
+            "coverage_gap": float("nan"),
+            "era_uncertainty_df": pd.DataFrame(),
+            "plain_english_summary": "Need at least 4 distinct eras for chronological split conformal analysis.",
+        }
+
+    eff_alpha = float(np.clip(alpha, 0.01, 0.50))
+    n_cal_eras = max(1, min(len(unique_eras) - 1, int(round(len(unique_eras) * float(np.clip(cal_fraction, 0.1, 0.5))))))
+    cal_eras = unique_eras[:n_cal_eras]
+    test_eras = unique_eras[n_cal_eras:]
+
+    cal_mask = np.isin(e_arr, cal_eras)
+    cal_residuals = np.abs(y_arr[cal_mask] - p_arr[cal_mask])
+    n_cal = len(cal_residuals)
+    q_level = min(1.0, float(np.ceil((n_cal + 1) * (1.0 - eff_alpha))) / float(max(1, n_cal)))
+    q_hat = float(np.quantile(cal_residuals, q_level))
+    cal_mae = float(np.mean(cal_residuals)) if n_cal > 0 else 1.0
+
+    era_rows: List[Dict[str, Any]] = []
+    for era_val in test_eras:
+        m = e_arr == era_val
+        res_e = np.abs(y_arr[m] - p_arr[m])
+        cov_e = float(np.mean(res_e <= q_hat))
+        mae_e = float(np.mean(res_e))
+        q90_e = float(np.quantile(res_e, 1.0 - eff_alpha))
+        era_rows.append({
+            "era": int(era_val) if np.issubdtype(type(era_val), np.integer) else era_val,
+            "empirical_coverage": round(cov_e, 4),
+            "era_mae": round(mae_e, 5),
+            "era_q_residual": round(q90_e, 5),
+            "uncertainty_ratio": round(mae_e / max(cal_mae, 1e-6), 4),
+            "n_samples": int(np.sum(m)),
+        })
+
+    era_df = pd.DataFrame(era_rows)
+    win = max(2, min(int(rolling_window), len(era_df)))
+    era_df["rolling_coverage"] = era_df["empirical_coverage"].rolling(window=win, min_periods=1).mean().round(4)
+
+    test_mask = np.isin(e_arr, test_eras)
+    emp_cov = float(np.mean(np.abs(y_arr[test_mask] - p_arr[test_mask]) <= q_hat))
+    nom_cov = 1.0 - eff_alpha
+    cov_gap = emp_cov - nom_cov
+    summary = (
+        f"Split Conformal ({nom_cov * 100:.0f}% target, {n_cal_eras} cal eras -> {len(test_eras)} test eras): "
+        f"q_hat={q_hat:.4f} (width={2.0 * q_hat:.4f}), empirical coverage={emp_cov * 100:.1f}% "
+        f"(gap={cov_gap * 100:+.1f} pp)."
+    )
+    return {
+        "nominal_coverage": round(nom_cov, 4),
+        "alpha": round(eff_alpha, 4),
+        "n_cal_eras": int(n_cal_eras),
+        "n_test_eras": int(len(test_eras)),
+        "q_hat": round(q_hat, 5),
+        "interval_width": round(2.0 * q_hat, 5),
+        "empirical_coverage": round(emp_cov, 4),
+        "coverage_gap": round(cov_gap, 4),
+        "era_uncertainty_df": era_df,
+        "plain_english_summary": summary,
+    }

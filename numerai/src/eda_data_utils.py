@@ -21,6 +21,9 @@ import pyarrow.parquet as pq
 from scipy import stats
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 from statsmodels.tsa.stattools import acf as statsmodels_acf, pacf as statsmodels_pacf
 
@@ -2325,3 +2328,159 @@ def _build_macro_era_regimes(
         b_reset["era"] = b_reset.index.astype(int)
         out = out.merge(b_reset, on="era", how="left")
     return out.sort_values("era", kind="stable").reset_index(drop=True)
+
+
+def _subsample_split_for_drift(
+    df: pd.DataFrame,
+    max_rows: int,
+    rng: np.random.Generator,
+) -> pd.DataFrame:
+    """Uniformly subsample a DataFrame without replacement to bound adversarial drift runtime."""
+    cap = max(10, int(max_rows))
+    if len(df) <= cap:
+        return df.reset_index(drop=True)
+    idx = np.sort(rng.choice(len(df), size=cap, replace=False))
+    return df.take(idx).reset_index(drop=True)
+
+
+def compute_adversarial_era_drift(
+    train_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    feature_cols: Sequence[str],
+    *,
+    era_col: str = "era",
+    max_rows_per_split: int = 30000,
+    max_features: int = 200,
+    n_splits: int = 3,
+    top_n: int = 25,
+    random_state: int = 42,
+) -> Dict[str, Any]:
+    """Detect multivariate covariate shift via proxy-labeling (label=1 train vs label=0 val).
+
+    Trains a regularized tree classifier on stacked `(train, val)` feature rows using stratified CV.
+    An Adversarial ROC-AUC near 0.50 indicates stable joint feature distributions; values above
+    0.65 flag structural covariate shift and feature importances pinpoint the drifting columns.
+    """
+    shared_cols = [str(c) for c in feature_cols if c in train_df.columns and c in val_df.columns]
+    empty_payload: Dict[str, Any] = {
+        "adversarial_auc": float("nan"),
+        "severity": "insufficient_data",
+        "n_train_rows": int(len(train_df)),
+        "n_val_rows": int(len(val_df)),
+        "n_features_evaluated": 0,
+        "top_drifting_features_df": pd.DataFrame(),
+        "era_shift_df": pd.DataFrame(),
+        "plain_english_summary": "Insufficient shared features or rows to run adversarial drift analysis.",
+    }
+    if not shared_cols or len(train_df) < 20 or len(val_df) < 20:
+        return empty_payload
+
+    rng = np.random.default_rng(int(random_state))
+    tr_sub = _subsample_split_for_drift(train_df, max_rows_per_split, rng)
+    va_sub = _subsample_split_for_drift(val_df, max_rows_per_split, rng)
+
+    if len(shared_cols) > int(max_features):
+        keep_idx = np.sort(rng.choice(len(shared_cols), size=int(max_features), replace=False))
+        eval_cols = [shared_cols[int(i)] for i in keep_idx]
+    else:
+        eval_cols = shared_cols
+
+    X_tr = tr_sub[eval_cols].apply(pd.to_numeric, errors="coerce").fillna(0.5).to_numpy(dtype=np.float32)
+    X_va = va_sub[eval_cols].apply(pd.to_numeric, errors="coerce").fillna(0.5).to_numpy(dtype=np.float32)
+    X_all = np.vstack([X_tr, X_va])
+    y_all = np.concatenate([
+        np.ones(len(X_tr), dtype=np.int32),
+        np.zeros(len(X_va), dtype=np.int32),
+    ])
+
+    k_splits = min(max(2, int(n_splits)), int(min(len(X_tr), len(X_va))))
+    skf = StratifiedKFold(n_splits=k_splits, shuffle=True, random_state=int(random_state))
+    oof_prob_train = np.full(len(y_all), 0.5, dtype=np.float64)
+    imp_acc = np.zeros(len(eval_cols), dtype=np.float64)
+
+    for tr_idx, te_idx in skf.split(X_all, y_all):
+        clf = RandomForestClassifier(
+            n_estimators=60,
+            max_depth=6,
+            min_samples_leaf=20,
+            max_features="sqrt",
+            n_jobs=-1,
+            random_state=int(random_state),
+        )
+        clf.fit(X_all[tr_idx], y_all[tr_idx])
+        probs = clf.predict_proba(X_all[te_idx])
+        pos_col = int(np.where(clf.classes_ == 1)[0][0]) if 1 in clf.classes_ else probs.shape[1] - 1
+        oof_prob_train[te_idx] = probs[:, pos_col]
+        imp_acc += np.asarray(clf.feature_importances_, dtype=np.float64)
+
+    auc = float(roc_auc_score(y_all, oof_prob_train))
+    imp_mean = imp_acc / float(k_splits)
+    imp_total = float(np.sum(imp_mean))
+    imp_share = (100.0 * imp_mean / imp_total) if imp_total > 1e-12 else np.zeros_like(imp_mean)
+
+    mean_tr = np.mean(X_tr, axis=0)
+    mean_va = np.mean(X_va, axis=0)
+    std_tr = np.std(X_tr, axis=0)
+    std_va = np.std(X_va, axis=0)
+    drift_df = (
+        pd.DataFrame({
+            "feature": eval_cols,
+            "drift_importance": np.round(imp_mean, 6),
+            "importance_share_pct": np.round(imp_share, 2),
+            "mean_train": np.round(mean_tr, 4),
+            "mean_val": np.round(mean_va, 4),
+            "mean_shift": np.round(mean_va - mean_tr, 4),
+            "std_ratio": np.round(std_va / np.maximum(std_tr, 1e-6), 4),
+        })
+        .sort_values("drift_importance", ascending=False, kind="stable")
+        .reset_index(drop=True)
+    )
+
+    era_shift_df = pd.DataFrame()
+    if era_col in tr_sub.columns and era_col in va_sub.columns:
+        eras_all = np.concatenate([
+            pd.to_numeric(tr_sub[era_col], errors="coerce").fillna(-1).to_numpy(dtype=np.int64),
+            pd.to_numeric(va_sub[era_col], errors="coerce").fillna(-1).to_numpy(dtype=np.int64),
+        ])
+        split_labels = np.concatenate([
+            np.repeat("train", len(tr_sub)),
+            np.repeat("validation", len(va_sub)),
+        ])
+        tmp_era = pd.DataFrame({
+            "era": eras_all,
+            "split": split_labels,
+            "prob_val_regime": 1.0 - oof_prob_train,
+        })
+        era_shift_df = (
+            tmp_era.groupby(["era", "split"], sort=True)["prob_val_regime"]
+            .mean()
+            .reset_index()
+            .sort_values("era", kind="stable")
+            .reset_index(drop=True)
+        )
+
+    if auc >= 0.75:
+        severity = "severe_shift"
+    elif auc >= 0.65:
+        severity = "moderate_shift"
+    elif auc >= 0.57:
+        severity = "mild_shift"
+    else:
+        severity = "stable"
+
+    top_feat = str(drift_df["feature"].tolist()[0]) if not drift_df.empty else "n/a"
+    summary = (
+        f"Adversarial Proxy-Label Drift AUC={auc:.4f} ({severity}) across {len(eval_cols)} features "
+        f"({len(tr_sub):,} train vs {len(va_sub):,} val rows); top drifting feature: {top_feat}."
+    )
+    return {
+        "adversarial_auc": round(auc, 4),
+        "severity": severity,
+        "n_train_rows": int(len(tr_sub)),
+        "n_val_rows": int(len(va_sub)),
+        "n_features_evaluated": int(len(eval_cols)),
+        "top_drifting_features_df": drift_df.head(max(1, int(top_n))).copy(),
+        "all_drifting_features_df": drift_df,
+        "era_shift_df": era_shift_df,
+        "plain_english_summary": summary,
+    }

@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import importlib
+import importlib.util
 import json
+import platform
+import shutil
+import subprocess
+import sys
 import warnings
 from functools import partial
 from pathlib import Path
@@ -112,6 +118,13 @@ V6_CONTRIBUTION_KEYWORDS: Tuple[str, ...] = ("meta", "benchmark", "neutralizer",
 V6_BENCHMARK_FALLBACK_ORDER: Tuple[str, ...] = (
     "validation_benchmark_models.parquet",
     "validation_example_preds.parquet",
+)
+VALID_PANDAS_ACCELERATORS: Tuple[str, ...] = (
+    "none",
+    "pandas",
+    "fireducks",
+    "cudf",
+    "auto",
 )
 
 
@@ -2330,3 +2343,131 @@ def load_unity_validation_subset(
     kwargs["val_era_subset"] = eras_to_load
     _, val_chunk_df, _, _ = load_unity_numerai_data_cached(**kwargs)
     return val_chunk_df
+
+
+# ---------------------------------------------------------------------------
+# Opt-in Pandas Accelerator Helper (`fireducks` CPU / `cudf.pandas` GPU)
+# ---------------------------------------------------------------------------
+
+def _is_linux_x86_64() -> bool:
+    """Return True when running on Linux x86_64 (required by FireDucks native wheels)."""
+    return platform.system().lower() == "linux" and platform.machine().lower() in ("x86_64", "amd64")
+
+
+def _has_cuda_gpu() -> bool:
+    """Detect whether a CUDA-capable NVIDIA GPU is available in the current environment."""
+    try:
+        if importlib.util.find_spec("torch") is not None:
+            torch_mod = importlib.import_module("torch")
+            if hasattr(torch_mod, "cuda") and bool(torch_mod.cuda.is_available()):
+                return True
+    except (ImportError, RuntimeError, OSError, AttributeError):
+        pass
+
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
+        try:
+            proc = subprocess.run(
+                [nvidia_smi, "-L"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0 and bool(proc.stdout.strip()):
+                return True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+def _try_enable_cudf_pandas(verbose: bool = True) -> bool:
+    """Attempt to activate `cudf.pandas.install()` when a CUDA GPU is present."""
+    if not _has_cuda_gpu():
+        if verbose:
+            print("[Pandas Accelerator] 'cudf' requested, but no CUDA GPU detected; falling back to 'pandas'.")
+        return False
+    try:
+        if importlib.util.find_spec("cudf") is None or importlib.util.find_spec("cudf.pandas") is None:
+            if verbose:
+                print("[Pandas Accelerator] 'cudf.pandas' is not installed; falling back to 'pandas'.")
+            return False
+        cudf_pandas = importlib.import_module("cudf.pandas")
+        cudf_pandas.install()
+        if verbose:
+            print("[Pandas Accelerator] Enabled 'cudf.pandas' GPU acceleration.")
+        return True
+    except (ImportError, AttributeError, RuntimeError, OSError) as exc:
+        if verbose:
+            print(f"[Pandas Accelerator] Failed to enable 'cudf.pandas' ({exc}); falling back to 'pandas'.")
+        return False
+
+
+def _try_enable_fireducks_pandas(verbose: bool = True) -> bool:
+    """Attempt to activate `fireducks.pandas` on Linux x86_64 environments."""
+    if not _is_linux_x86_64():
+        if verbose:
+            print(
+                f"[Pandas Accelerator] 'fireducks' requires Linux x86_64 "
+                f"(detected {platform.system()} {platform.machine()}); falling back to 'pandas'."
+            )
+        return False
+    try:
+        if importlib.util.find_spec("fireducks") is None or importlib.util.find_spec("fireducks.pandas") is None:
+            if verbose:
+                print("[Pandas Accelerator] 'fireducks.pandas' is not installed; falling back to 'pandas'.")
+            return False
+        importlib.import_module("fireducks.pandas")
+        if importlib.util.find_spec("fireducks.pandas.imhook") is not None:
+            imhook_mod = importlib.import_module("fireducks.pandas.imhook")
+            finder_cls = getattr(imhook_mod, "FireDucksFinder", None)
+            if finder_cls is not None and not any(isinstance(finder, finder_cls) for finder in sys.meta_path):
+                sys.meta_path.insert(0, finder_cls())
+        if verbose:
+            print("[Pandas Accelerator] Enabled 'fireducks.pandas' CPU acceleration.")
+        return True
+    except (ImportError, AttributeError, RuntimeError, OSError) as exc:
+        if verbose:
+            print(f"[Pandas Accelerator] Failed to enable 'fireducks.pandas' ({exc}); falling back to 'pandas'.")
+        return False
+
+
+def enable_pandas_accelerator(backend: str = "none", verbose: bool = True) -> str:
+    """Opt-in Pandas accelerator selector (`'none'`, `'fireducks'`, `'cudf'`, or `'auto'`), falling back cleanly to `'pandas'`.
+
+    Parameters
+    ----------
+    backend : str, default `'none'`
+        - `'none'` / `'pandas'`: no-op, keeps standard pandas.
+        - `'fireducks'`: tries `fireducks.pandas` on Linux x86_64.
+        - `'cudf'`: tries `cudf.pandas.install()` when a CUDA GPU is available.
+        - `'auto'`: prefers `'cudf'` when a CUDA GPU is available, else `'fireducks'` on Linux x86_64, else `'pandas'`.
+    verbose : bool, default `True`
+        Log activation or fallback details when an accelerated backend is requested.
+
+    Returns
+    -------
+    str
+        Active backend name (`'cudf'`, `'fireducks'`, or `'pandas'`).
+    """
+    requested = str(backend or "none").strip().lower()
+    if requested in ("none", "pandas", ""):
+        return "pandas"
+    if requested == "cudf":
+        return "cudf" if _try_enable_cudf_pandas(verbose=verbose) else "pandas"
+    if requested == "fireducks":
+        return "fireducks" if _try_enable_fireducks_pandas(verbose=verbose) else "pandas"
+    if requested == "auto":
+        if _has_cuda_gpu() and _try_enable_cudf_pandas(verbose=verbose):
+            return "cudf"
+        if _is_linux_x86_64() and _try_enable_fireducks_pandas(verbose=verbose):
+            return "fireducks"
+        if verbose:
+            print("[Pandas Accelerator] Auto-selection using standard 'pandas'.")
+        return "pandas"
+
+    warnings.warn(
+        f"Unknown pandas accelerator backend {backend!r}; expected one of {VALID_PANDAS_ACCELERATORS}. "
+        "Falling back to 'pandas'."
+    )
+    return "pandas"

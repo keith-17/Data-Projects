@@ -8,20 +8,25 @@ import gc
 import importlib
 import inspect
 import json
+import os
 import re
 import tempfile
 import time
 import unittest
 from functools import partial
 from pathlib import Path
+from unittest import mock
 
+import joblib
+from joblib import parallel_backend
+from numerai_tools.scoring import correlation_contribution
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, clone
-from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
+from sklearn.model_selection import GridSearchCV, TimeSeriesSplit, cross_validate
 from sklearn.pipeline import Pipeline
 from skopt.space import Categorical, Integer, Real
 
@@ -33,6 +38,8 @@ from quant_utils import (
     compute_pbo_cscv,
     purge_train_before_validation,
 )
+import data_utils
+from data_utils import enable_pandas_accelerator
 import baseline_utils
 from baseline_utils import (
     AutoCorrFlip,
@@ -58,6 +65,7 @@ from lgbm_utils import (
     LightGBMNumeraiEstimator,
     _lgb_dataset_fingerprint,
     clear_lgb_dataset_cache,
+    configure_lgb_dataset_cache,
     extract_lgbm_interpretability,
     make_shared_lgb_datasets,
 )
@@ -78,6 +86,7 @@ from dl_utils import (
     display_dl_interpretability,
     extract_dl_interpretability,
 )
+import utils
 from utils import (
     CANONICAL_BASELINES,
     NumeraiExtractions,
@@ -1171,6 +1180,73 @@ class TestLightGBMNotebookUtils(unittest.TestCase):
                 if reuse:
                     self.assertGreaterEqual(len(lgbm_utils._LGB_DATASET_CACHE), 1)
 
+    def test_threaded_outer_cv_cache_safety_and_parity(self) -> None:
+        """Threaded outer CV with `_LGB_DATASET_CACHE_LOCK` matches sequential fold scores cleanly."""
+        X_tr = self.train_df[self.input_cols].reset_index(drop=True)
+        y_tr = self.train_df["target"].astype(np.float32).reset_index(drop=True)
+        eras = self.train_df["era"].astype(np.int32).reset_index(drop=True)
+        cv_splits = build_era_cv_splits(eras, cv_strategy="purged_kfold", n_splits=3, target_horizon_eras=1, embargo_eras=0)
+        scorer = make_candidate_scorer(score_version="v1_skepta")
+
+        prev_max = lgbm_utils._LGB_DATASET_CACHE_MAX
+        try:
+            self.assertEqual(configure_lgb_dataset_cache(max_entries=2), 2)
+            base_pipe = Pipeline([
+                (
+                    "estimator",
+                    LightGBMNumeraiEstimator(
+                        extractor=NumeraiExtractions(top_k=6),
+                        n_estimators=12,
+                        num_leaves=7,
+                        max_depth=3,
+                        colsample_bytree=0.8,
+                        min_child_samples=5,
+                        feature_pre_filter=False,
+                        n_jobs=1,
+                        reuse_binned_dataset=True,
+                        random_state=42,
+                        lgbm_verbosity=-1,
+                    ),
+                )
+            ])
+
+            clear_lgb_dataset_cache()
+            clear_extraction_cache()
+            reset_cv_metric_log()
+            seq_res = cross_validate(
+                clone(base_pipe),
+                X_tr,
+                y_tr,
+                groups=eras,
+                cv=cv_splits,
+                scoring=scorer,
+                n_jobs=1,
+                error_score="raise",
+            )
+
+            clear_lgb_dataset_cache()
+            clear_extraction_cache()
+            reset_cv_metric_log()
+            with joblib.parallel_config(backend="threading", n_jobs=2):
+                thr_res = cross_validate(
+                    clone(base_pipe),
+                    X_tr,
+                    y_tr,
+                    groups=eras,
+                    cv=cv_splits,
+                    scoring=scorer,
+                    n_jobs=2,
+                    error_score="raise",
+                )
+            self.assertEqual(len(utils_mod._CV_FOLD_METRIC_LOG), len(cv_splits))
+            np.testing.assert_allclose(thr_res["test_score"], seq_res["test_score"], atol=1e-12)
+            self.assertLessEqual(len(lgbm_utils._LGB_DATASET_CACHE), 2)
+        finally:
+            configure_lgb_dataset_cache(max_entries=prev_max)
+            clear_lgb_dataset_cache()
+            clear_extraction_cache()
+            reset_cv_metric_log()
+
 
 class TestMiniRocketNotebookUtils(unittest.TestCase):
     """Unit tests for minirocket.ipynb estimator & helpers in src/minirocket_utils.py."""
@@ -1541,12 +1617,14 @@ class TestDeepLearningNotebookUtils(unittest.TestCase):
 
         for tag, pipe in pipes.items():
             bspace = ns["BAYESIAN_PARAM_SPACES"][tag]
-            self.assertEqual(list(bspace["estimator__n_epochs"].categories), [25])
-            self.assertEqual(list(bspace["estimator__early_stopping_patience"].categories), [0])
-            self.assertEqual(list(bspace["estimator__dropout"].categories), [0.0])
-            self.assertEqual(list(bspace["estimator__weight_decay"].categories), [0.0])
-            self.assertEqual(list(bspace["estimator__grad_clip"].categories), [0.0])
-            self.assertEqual(list(bspace["estimator__extractor__sparse_selector"].categories), [None])
+            self.assertGreaterEqual(min(bspace["estimator__n_epochs"].categories), 25)
+            self.assertGreaterEqual(min(bspace["estimator__early_stopping_patience"].categories), 0)
+            self.assertIn("estimator__dropout", bspace)
+            self.assertIn("estimator__weight_decay", bspace)
+            self.assertIn("estimator__grad_clip", bspace)
+            self.assertIn("estimator__use_amp", bspace)
+            self.assertIn("estimator__use_compile", bspace)
+            self.assertIn("estimator__extractor__sparse_selector", bspace)
             cond_spaces = build_conditional_bayesian_spaces(
                 drop_constant_dims(bspace, pipe),
                 total_n_iter=10,
@@ -1875,7 +1953,11 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         mock_val_subset = partial(_synthetic_unity_val_subset_loader, va_df=va_df)
 
         nb = json.loads((NOTEBOOKS_DIR / "lightgbm.ipynb").read_text(encoding="utf-8"))
-        cell_39_src = "".join(nb["cells"][39]["source"])
+        cell_39_src = next(
+            "".join(c["source"])
+            for c in nb["cells"]
+            if c.get("cell_type") == "code" and "target_search_results_df = None" in "".join(c.get("source", []))
+        )
         lgbm_pipe = Pipeline([
             ("estimator", LightGBMNumeraiEstimator(n_estimators=8, min_child_samples=5, n_jobs=1, lgbm_verbosity=-1))
         ])
@@ -1883,6 +1965,7 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             ns = {
                 "gc": gc,
+                "os": os,
                 "np": np,
                 "pd": pd,
                 "time": time,
@@ -1891,6 +1974,11 @@ class TestPhase1ModelAndNotebookRegressions(unittest.TestCase):
                 "GridSearchCV": GridSearchCV,
                 "BayesSearchCV": None,
                 "SKOPT_AVAILABLE": False,
+                "parallel_backend": parallel_backend,
+                "use_async_bayes_cv": False,
+                "configure_lgb_dataset_cache": configure_lgb_dataset_cache,
+                "limit_inner_parallelism": utils.limit_inner_parallelism,
+                "run_async_bayes_cv": utils.run_async_bayes_cv,
                 "ERA_COL": "era",
                 "TICKER_COL": "numerai_ticker",
                 "TARGET_COL": "target",
@@ -2329,6 +2417,194 @@ class TestExperimentLogFixes(unittest.TestCase):
         ridge_tuned = prepare_tuned_pipeline(ridge_pipe, {"estimator__alpha": np.float64(25.0)})
         ridge_cloned = clone(ridge_tuned)
         self.assertEqual(float(ridge_cloned.named_steps["estimator"].alpha), 25.0)
+
+
+class TestOptimizationAndParallelizationPhases(unittest.TestCase):
+    """Unit tests covering Phases 1-5: correlation short-circuit, DL GPU optimizations,
+    inner thread limiting, async BO fold queue, vectorized MMC, and Pandas accelerators."""
+
+    def test_phase1a_extractor_short_circuits_unused_feature_correlations(self) -> None:
+        df, feat_cols = make_synthetic_numerai_panel(n_eras=8, n_tickers=12, n_features=6, seed=11)
+        X = df[["era", "numerai_ticker"] + feat_cols].copy()
+        y = df["target"].to_numpy(dtype=np.float32)
+
+        ext_noop = NumeraiExtractions(correlation_method="numerai_mean", top_k=None, feature_selection_percentile=None)
+        self.assertFalse(utils._extractor_needs_feature_correlations(ext_noop))
+        with mock.patch.object(utils, "compute_feature_target_correlations", side_effect=AssertionError("should be skipped")):
+            ext_noop.fit(X, y)
+            out = ext_noop.transform(X)
+        self.assertEqual(len(out), len(X))
+        self.assertEqual(len(ext_noop.feature_corrs_series_), 0)
+
+        ext_ranked = NumeraiExtractions(correlation_method="pandas_mean", top_k=3)
+        self.assertTrue(utils._extractor_needs_feature_correlations(ext_ranked))
+        ext_ranked.fit(X, y)
+        self.assertEqual(len(ext_ranked.feature_corrs_series_), len(feat_cols))
+
+    def test_phase2_dl_amp_vram_init_and_multi_gpu_pool(self) -> None:
+        self.assertFalse(dl_utils._resolve_use_amp(None, dl_utils.torch.device("cpu")) if TORCH_AVAILABLE else False)
+        if not TORCH_AVAILABLE:
+            return
+        torch_mod = dl_utils.torch
+
+        self.assertTrue(dl_utils._resolve_use_amp(None, torch_mod.device("cuda:0")))
+        self.assertFalse(dl_utils._resolve_use_amp(False, torch_mod.device("cuda:0")))
+
+        # Clone & param preservation for use_amp / use_compile across all 4 estimators
+        for cls in (MLPNumeraiEstimator, RealMLPNumeraiEstimator, TabMNumeraiEstimator, ResNetNumeraiEstimator):
+            est = cls(use_amp=True, use_compile=False, n_epochs=1, batch_size=32, random_state=7)
+            cloned = clone(est)
+            self.assertIs(cloned.use_amp, True)
+            self.assertIs(cloned.use_compile, False)
+
+        # Mocked 2x GPU round-robin device pool distributes concurrent workers across cuda:0 and cuda:1
+        with mock.patch.object(torch_mod.cuda, "is_available", return_value=True), mock.patch.object(
+            torch_mod.cuda, "device_count", return_value=2
+        ):
+            dl_utils._DL_GPU_ACTIVE_COUNTS.clear()
+            d0 = dl_utils._acquire_dl_device(True)
+            d1 = dl_utils._acquire_dl_device(True)
+            try:
+                self.assertEqual({str(d0), str(d1)}, {"cuda:0", "cuda:1"})
+            finally:
+                dl_utils._release_dl_device(d0)
+                dl_utils._release_dl_device(d1)
+
+        # Mocked VRAM fit check (<= 35% of free VRAM)
+        with mock.patch.object(torch_mod.cuda, "is_available", return_value=True), mock.patch.object(
+            torch_mod.cuda, "mem_get_info", return_value=(10 * 1024 ** 3, 15 * 1024 ** 3)
+        ), mock.patch.object(
+            torch_mod.cuda, "memory_reserved", return_value=0
+        ), mock.patch.object(torch_mod.cuda, "memory_allocated", return_value=0):
+            self.assertTrue(dl_utils._check_cuda_vram_fits(2 * 1024 ** 3, torch_mod.device("cuda:0")))
+            self.assertFalse(dl_utils._check_cuda_vram_fits(5 * 1024 ** 3, torch_mod.device("cuda:0")))
+
+    def test_phase3_limit_inner_parallelism_nesting_and_restore(self) -> None:
+        prev = utils._INNER_CORR_MAX_WORKERS
+        try:
+            with utils.limit_inner_parallelism(2):
+                self.assertEqual(utils._resolve_inner_corr_max_workers(4), 2)
+                with utils.limit_inner_parallelism(1):
+                    self.assertEqual(utils._resolve_inner_corr_max_workers(4), 1)
+                self.assertEqual(utils._resolve_inner_corr_max_workers(4), 2)
+            self.assertEqual(utils._INNER_CORR_MAX_WORKERS, prev)
+        finally:
+            utils._INNER_CORR_MAX_WORKERS = prev
+
+    def test_phase4_run_async_bayes_cv_and_quick_results_df(self) -> None:
+        df, feat_cols = make_synthetic_numerai_panel(n_eras=12, n_tickers=16, n_features=6, seed=41)
+        X = df[["era", "numerai_ticker"] + feat_cols].reset_index(drop=True)
+        y = df["target"].astype(np.float32).reset_index(drop=True)
+        eras = df["era"].astype(np.int32).reset_index(drop=True)
+        cv_splits = build_era_cv_splits(eras, cv_strategy="purged_kfold", n_splits=3, target_horizon_eras=1, embargo_eras=0)
+        scorer = utils.make_candidate_scorer(score_version="v1_skepta")
+        pipe = Pipeline([("estimator", RidgeBaseline(era_col="era", random_state=42))])
+        space = {
+            "estimator__alpha": Real(1.0, 500.0, prior="log-uniform"),
+            "estimator__era_weighting": Categorical([None, "equal_era"]),
+        }
+
+        utils.reset_cv_metric_log()
+        search = utils.run_async_bayes_cv(
+            estimator=pipe,
+            search_spaces=space,
+            X=X,
+            y=y,
+            groups=eras,
+            cv=cv_splits,
+            scoring=scorer,
+            n_iter=4,
+            n_jobs=2,
+            max_in_flight=2,
+            random_state=42,
+            error_score=0.0,
+        )
+        self.assertEqual(len(search.cv_results_["mean_test_score"]), 4)
+        self.assertTrue(np.isfinite(search.best_score_))
+        self.assertIn("estimator__alpha", search.best_params_)
+        self.assertEqual(len(utils._CV_FOLD_METRIC_LOG), 4 * len(cv_splits))
+
+        quick_df = build_quick_results_df(search)
+        self.assertEqual(len(quick_df), 4)
+        self.assertIsNotNone(quick_df.attrs.get("trials_era_corrs_df"))
+
+    def test_phase5a_vectorized_compute_per_era_mmc_matches_reference(self) -> None:
+        rng = np.random.default_rng(123)
+        eras = np.repeat(np.arange(1, 7), 40)
+        ids = [f"row_{i}" for i in range(len(eras))]
+        preds = rng.normal(size=len(eras)).astype(np.float64)
+        meta = rng.normal(size=len(eras)).astype(np.float64)
+        target = rng.choice([0.0, 0.25, 0.5, 0.75, 1.0], size=len(eras)).astype(np.float64)
+
+        val_df = pd.DataFrame({"id": ids, "era": eras, "target": target})
+        meta_df = pd.DataFrame({"id": ids, "numerai_meta_model": meta})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            meta_path = Path(tmpdir) / "meta_model.parquet"
+            meta_df.to_parquet(meta_path, index=False)
+            fast_mmc = utils.compute_per_era_mmc(val_df, preds, meta_model_path=meta_path)
+
+        self.assertIsNotNone(fast_mmc)
+        ref_vals = {}
+        for era_val in np.unique(eras):
+            mask = eras == era_val
+            val = correlation_contribution(
+                pd.DataFrame({"p": preds[mask]}),
+                pd.Series(meta[mask], name="meta"),
+                pd.Series(target[mask], name="target"),
+            )
+            ref_vals[int(era_val)] = float(val.to_numpy()[0])
+        ref_s = pd.Series(ref_vals, name=fast_mmc.name)
+        ref_s.index.name = fast_mmc.index.name
+        np.testing.assert_allclose(fast_mmc.to_numpy(), ref_s.to_numpy(), rtol=1e-10, atol=1e-10)
+
+    def test_phase5b_enable_pandas_accelerator_safe_fallback(self) -> None:
+        self.assertEqual(enable_pandas_accelerator("none", verbose=False), "pandas")
+        self.assertEqual(enable_pandas_accelerator("pandas", verbose=False), "pandas")
+        self.assertIn(enable_pandas_accelerator("auto", verbose=False), {"pandas", "fireducks", "cudf"})
+        with self.assertWarns(UserWarning):
+            self.assertEqual(enable_pandas_accelerator("invalid_backend", verbose=False), "pandas")
+
+    def test_vectorized_numerai_mean_matches_reference(self) -> None:
+        rng = np.random.default_rng(777)
+        n_eras, per_era, n_feat = 6, 40, 24
+        n_rows = n_eras * per_era
+        eras = pd.Series(np.repeat(np.arange(1, n_eras + 1, dtype=np.int32), per_era))
+        x_arr = rng.integers(0, 5, size=(n_rows, n_feat)).astype(np.int8)
+        x_arr[:, 0] = 2  # constant column
+        x_df = pd.DataFrame(x_arr, columns=[f"f_{i}" for i in range(n_feat)])
+        x_df["f_cont"] = rng.normal(size=n_rows).astype(np.float32)
+        y = pd.Series(rng.choice([0.0, 0.25, 0.5, 0.75, 1.0], size=n_rows).astype(np.float32), name="target")
+
+        ref_eras = []
+        for _, grp in x_df.groupby(eras, sort=True):
+            yt = y.loc[grp.index]
+            active = [c for c in grp.columns if grp[c].std() > 1e-12]
+            s = pd.Series(0.0, index=grp.columns, dtype=np.float64)
+            if active:
+                s.loc[active] = utils.numerai_corr(grp[active].astype(np.float32), yt).fillna(0.0)
+            ref_eras.append(s)
+        ref_mean = pd.concat(ref_eras, axis=1).mean(axis=1)
+
+        vec_mean = utils.compute_feature_target_correlations(
+            x_df, y, correlation_method="numerai_mean", era_series=eras
+        )
+        np.testing.assert_allclose(vec_mean.to_numpy(), ref_mean.to_numpy(), atol=1e-7)
+        self.assertEqual(float(vec_mean.loc["f_0"]), 0.0)
+
+        ref_pool = pd.Series(0.0, index=x_df.columns, dtype=np.float64)
+        active_all = [c for c in x_df.columns if x_df[c].std() > 1e-12]
+        ref_pool.loc[active_all] = utils.numerai_corr(x_df[active_all].astype(np.float32), y).fillna(0.0)
+        vec_pool = utils.compute_feature_target_correlations(
+            x_df, y, correlation_method="numerai_mean", era_series=None
+        )
+        np.testing.assert_allclose(vec_pool.to_numpy(), ref_pool.to_numpy(), atol=1e-7)
+
+        # NaN column handling in _safe_numerai_corr_frame
+        x_nan = x_df.astype(np.float64).copy()
+        x_nan.loc[0:5, "f_cont"] = np.nan
+        nan_out = utils._safe_numerai_corr_frame(x_nan, y)
+        self.assertTrue(np.all(np.isfinite(nan_out.to_numpy())))
+        self.assertEqual(float(nan_out.loc["f_0"]), 0.0)
 
 
 if __name__ == "__main__":

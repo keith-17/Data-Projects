@@ -20,6 +20,13 @@ from sklearn.mixture import GaussianMixture
 from sklearn.neighbors import NearestNeighbors
 
 try:
+    from sklearn.cluster import HDBSCAN
+    HDBSCAN_AVAILABLE = True
+except ImportError:
+    HDBSCAN = None  # type: ignore[assignment]
+    HDBSCAN_AVAILABLE = False
+
+try:
     import ipywidgets as widgets
     IPYWIDGETS_AVAILABLE = True
 except ImportError:
@@ -523,9 +530,32 @@ class PCAAnalysis(AnalysisBase):
                 if len(ev) > 1:
                     fig.update_yaxes(title_text=f"PC2 ({ev[1]:.1%})", row=1, col=3)
 
+        top2_cum = float(cum[min(1, len(cum) - 1)]) * 100.0
         top3_cum = float(cum[min(2, len(cum) - 1)]) * 100.0
-        fig.update_layout(height=460, title_text=f"Principal Component Analysis (PC1–3 explain {top3_cum:.1f}%)", template=PLOT_TEMPLATE)
-        return fig, f"PCA PC1={ev[0] * 100:.1f}% | cumulative(3)={top3_cum:.1f}%"
+        cev_warning = top2_cum < 50.0
+        title_suffix = f" [CEV Warning: PC1–2={top2_cum:.1f}% < 50%]" if cev_warning else ""
+        if cev_warning:
+            fig.add_annotation(
+                text=f"CEV Warning: PC1+PC2={top2_cum:.1f}% < 50% — 2D PCA may distort structure; prefer t-SNE",
+                xref="paper",
+                yref="paper",
+                x=0.84,
+                y=1.08,
+                showarrow=False,
+                font={"size": 11, "color": "#b45309"},
+                bgcolor="#fef3c7",
+                bordercolor="#f59e0b",
+                borderwidth=1,
+            )
+        fig.update_layout(
+            height=460,
+            title_text=f"Principal Component Analysis (PC1–2: {top2_cum:.1f}%, PC1–3: {top3_cum:.1f}%){title_suffix}",
+            template=PLOT_TEMPLATE,
+        )
+        summary = f"PCA PC1={ev[0] * 100:.1f}% | cumulative(2)={top2_cum:.1f}% | cumulative(3)={top3_cum:.1f}%"
+        if cev_warning:
+            summary += " | CEV<50% warning (prefer t-SNE for 2D visual inspection)"
+        return fig, summary
 
 
 class DBSCANAnalysis(AnalysisBase):
@@ -620,6 +650,105 @@ class DBSCANAnalysis(AnalysisBase):
         fig.update_yaxes(title_text="k-NN distance", row=1, col=3)
         fig.update_layout(height=460, title_text=f"DBSCAN (eps={eps:g}, min_samples={min_samples} -> {n_clusters} clusters, {n_noise} noise)", barmode="overlay", template=PLOT_TEMPLATE)
         return fig, f"DBSCAN eps={eps:g}, min_samples={min_samples} -> {n_clusters} clusters, {n_noise} noise points"
+
+
+class HDBSCANAnalysis(AnalysisBase):
+    """Density-adaptive HDBSCAN clustering (no manual eps) + membership probabilities + 2D/3D cluster scatter."""
+
+    name = "HDBSCAN"
+
+    def __init__(self, *, default_enabled: bool = False):
+        super().__init__(default_enabled=default_enabled)
+        if IPYWIDGETS_AVAILABLE:
+            self.option_widgets = {
+                "min_cluster_size": widgets.BoundedIntText(value=8, min=2, max=200, description="min_cluster:", layout={"width": "175px"}),
+                "min_samples": widgets.BoundedIntText(value=5, min=1, max=100, description="min_samples:", layout={"width": "175px"}),
+                "scatter_dim": widgets.ToggleButtons(
+                    options=["2D", "3D"],
+                    value="2D",
+                    description="Scatter:",
+                    style={"description_width": "initial"},
+                ),
+            }
+        else:
+            self.option_widgets = {"min_cluster_size": 8, "min_samples": 5, "scatter_dim": "2D"}
+
+    def run(
+        self,
+        data: np.ndarray,
+        feature_names: Sequence[str],
+        options: Mapping[str, Any],
+        *,
+        entity_meta_df: Optional[pd.DataFrame] = None,
+        color_by: str = "cluster",
+    ) -> Tuple[go.Figure, str]:
+        guard_msg = self._guard(data, min_samples=6, min_features=2)
+        if guard_msg:
+            return _build_empty_figure(self.name, guard_msg), guard_msg
+        if not HDBSCAN_AVAILABLE or HDBSCAN is None:
+            msg = "sklearn.cluster.HDBSCAN is unavailable (requires scikit-learn >= 1.3)."
+            return _build_empty_figure(self.name, msg), msg
+
+        min_cluster_size = min(max(2, int(options.get("min_cluster_size", 8))), max(2, data.shape[0] // 2))
+        min_samples = min(max(1, int(options.get("min_samples", 5))), min_cluster_size)
+        fit_data = _safe_pca_projection(data, min(15, data.shape[1])) if data.shape[1] > 20 else data
+        clusterer = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=min_samples)
+        labels = np.asarray(clusterer.fit_predict(fit_data), dtype=int)
+        probs = np.asarray(getattr(clusterer, "probabilities_", np.ones(len(labels), dtype=np.float64)), dtype=np.float64)
+        n_clusters = len(set(labels.tolist()) - {-1})
+        n_noise = int(np.sum(labels == -1))
+
+        use_3d = str(options.get("scatter_dim", "2D")).upper() == "3D"
+        proj = _safe_pca_projection(data, 3 if use_3d else 2)
+        hover_text = _format_hover_labels(entity_meta_df, len(data))
+
+        fig = make_subplots(
+            rows=1,
+            cols=3,
+            subplot_titles=("Membership Probabilities", f"HDBSCAN Clusters (PCA {'3D' if use_3d else '2D'})", "Cluster Sizes"),
+            specs=[[{"type": "histogram"}, self._scatter_spec(use_3d), {"type": "bar"}]],
+        )
+        fig.add_trace(
+            go.Histogram(x=probs.tolist(), nbinsx=20, name="Probability", marker_color="#2563eb"),
+            row=1,
+            col=1,
+        )
+        fig.update_xaxes(title_text="Cluster membership prob", row=1, col=1)
+        fig.update_yaxes(title_text="Count", row=1, col=1)
+
+        self._add_grouped_scatter(
+            fig,
+            proj,
+            labels,
+            row=1,
+            col=2,
+            use_3d=use_3d,
+            hover_text=hover_text,
+            entity_meta_df=entity_meta_df,
+            color_by=color_by,
+        )
+
+        cids = sorted(set(int(x) for x in labels.tolist()))
+        c_names = ["Noise (-1)" if cid == -1 else f"Cluster {cid}" for cid in cids]
+        c_counts = [int(np.sum(labels == cid)) for cid in cids]
+        c_colors = ["#cbd5e1" if cid == -1 else _palette_color(cid) for cid in cids]
+        fig.add_trace(
+            go.Bar(x=c_names, y=c_counts, marker_color=c_colors, showlegend=False),
+            row=1,
+            col=3,
+        )
+        fig.update_xaxes(title_text="Cluster", row=1, col=3)
+        fig.update_yaxes(title_text="Samples", row=1, col=3)
+        noise_pct = 100.0 * n_noise / max(1, len(labels))
+        fig.update_layout(
+            height=460,
+            title_text=(
+                f"HDBSCAN (min_cluster={min_cluster_size}, min_samples={min_samples} "
+                f"-> {n_clusters} clusters, {n_noise} noise [{noise_pct:.1f}%])"
+            ),
+            template=PLOT_TEMPLATE,
+        )
+        return fig, f"HDBSCAN min_cluster_size={min_cluster_size}, min_samples={min_samples} -> {n_clusters} clusters, {n_noise} noise ({noise_pct:.1f}%)"
 
 
 class GMMAnalysis(AnalysisBase):
@@ -889,6 +1018,7 @@ def build_default_unsupervised_analyses() -> List[AnalysisBase]:
         KMeansAnalysis(default_enabled=True),
         PCAAnalysis(default_enabled=True),
         DBSCANAnalysis(default_enabled=False),
+        HDBSCANAnalysis(default_enabled=False),
         GMMAnalysis(default_enabled=False),
         HierarchicalAnalysis(default_enabled=False),
         TSNEAnalysis(default_enabled=False),
@@ -1741,3 +1871,136 @@ def export_macro_html_report(
     )
     out_file.write_text(page, encoding="utf-8")
     return out_file
+
+
+def build_adversarial_drift_figure(
+    drift_payload: Mapping[str, Any],
+    *,
+    top_n: int = 15,
+) -> go.Figure:
+    """Build a 2-panel Plotly diagnostic for Adversarial Proxy-Labeling Drift (top features + era P(val) trajectory)."""
+    top_df = drift_payload.get("top_drifting_features_df", pd.DataFrame())
+    era_df = drift_payload.get("era_shift_df", pd.DataFrame())
+    auc_val = float(drift_payload.get("adversarial_auc", float("nan")))
+    severity = str(drift_payload.get("severity", "unknown"))
+
+    if top_df is None or top_df.empty:
+        return _build_empty_figure("Adversarial Proxy-Labeling Drift", "No adversarial drift data available.")
+
+    plot_df = top_df.head(max(1, int(top_n))).sort_values("drift_importance", ascending=True, kind="stable")
+    has_era = era_df is not None and not era_df.empty
+
+    fig = make_subplots(
+        rows=1,
+        cols=2 if has_era else 1,
+        subplot_titles=(
+            (f"Top {len(plot_df)} Drifting Features (Importance %)", "Per-Era Mean P(Validation Regime)")
+            if has_era
+            else (f"Top {len(plot_df)} Drifting Features (Importance %)",)
+        ),
+    )
+    bar_colors = ["#dc2626" if float(v) >= 0 else "#2563eb" for v in plot_df["mean_shift"].tolist()]
+    fig.add_trace(
+        go.Bar(
+            x=plot_df["importance_share_pct"].tolist(),
+            y=plot_df["feature"].astype(str).tolist(),
+            orientation="h",
+            marker_color=bar_colors,
+            name="Drift Share %",
+            text=[f"{v:.1f}%" for v in plot_df["importance_share_pct"].tolist()],
+            textposition="outside",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.update_xaxes(title_text="Classifier Importance Share (%)", row=1, col=1)
+
+    if has_era:
+        for split_name, color_hex in (("train", "#2563eb"), ("validation", "#ea580c")):
+            sub = era_df.loc[era_df["split"] == split_name]
+            if not sub.empty:
+                fig.add_trace(
+                    go.Scatter(
+                        x=sub["era"].tolist(),
+                        y=sub["prob_val_regime"].tolist(),
+                        mode="lines+markers",
+                        name=split_name.title(),
+                        line={"color": color_hex, "width": 2},
+                        marker={"size": 4},
+                    ),
+                    row=1,
+                    col=2,
+                )
+        fig.add_hline(y=0.5, line_dash="dash", line_color="#64748b", row=1, col=2)
+        fig.update_xaxes(title_text="Era", row=1, col=2)
+        fig.update_yaxes(title_text="Mean P(Validation)", range=[0.0, 1.0], row=1, col=2)
+
+    auc_txt = f"{auc_val:.4f}" if np.isfinite(auc_val) else "n/a"
+    fig.update_layout(
+        height=460,
+        title_text=f"Adversarial Proxy-Labeling Drift (ROC-AUC={auc_txt} | {severity})",
+        template=PLOT_TEMPLATE,
+    )
+    return fig
+
+
+def build_size_encoded_corr_heatmap(
+    corr_df: pd.DataFrame,
+    *,
+    title: str = "Size-Encoded Correlation Matrix",
+    max_size: float = 28.0,
+) -> go.Figure:
+    """Build a size-encoded correlation bubble heatmap that visually shrinks near-zero correlations."""
+    if corr_df is None or corr_df.empty:
+        return _build_empty_figure(title, "Empty correlation matrix.")
+
+    labels_x = [str(c) for c in corr_df.columns]
+    labels_y = [str(r) for r in corr_df.index]
+    mat = corr_df.to_numpy(dtype=np.float64)
+
+    xs: List[str] = []
+    ys: List[str] = []
+    vals: List[float] = []
+    sizes: List[float] = []
+    hover: List[str] = []
+    scale = max(8.0, float(max_size))
+    for r_idx, y_lbl in enumerate(labels_y):
+        for c_idx, x_lbl in enumerate(labels_x):
+            v = float(mat[r_idx, c_idx])
+            if not np.isfinite(v):
+                v = 0.0
+            xs.append(x_lbl)
+            ys.append(y_lbl)
+            vals.append(v)
+            sizes.append(max(2.0, abs(v) * scale))
+            hover.append(f"{y_lbl} vs {x_lbl}: r={v:+.3f}")
+
+    fig = go.Figure(
+        data=[
+            go.Scatter(
+                x=xs,
+                y=ys,
+                mode="markers",
+                text=hover,
+                hoverinfo="text",
+                marker={
+                    "size": sizes,
+                    "color": vals,
+                    "colorscale": "RdBu",
+                    "cmin": -1.0,
+                    "cmax": 1.0,
+                    "showscale": True,
+                    "colorbar": {"title": "Corr (r)"},
+                    "line": {"width": 0.5, "color": "#475569"},
+                },
+            )
+        ]
+    )
+    fig.update_layout(
+        title_text=title,
+        height=max(420, 26 * len(labels_y) + 140),
+        template=PLOT_TEMPLATE,
+        xaxis={"tickangle": -45},
+        yaxis={"autorange": "reversed"},
+    )
+    return fig

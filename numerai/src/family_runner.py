@@ -12,7 +12,7 @@ import pandas as pd
 
 from baseline_utils import clear_extraction_cache, run_baseline
 from config import STAKING_BASIS_REALISTIC_LIVE
-from quant_utils import build_compact_afml_reference_table
+from quant_utils import build_compact_afml_reference_table, compute_clustered_mda
 from utils import (
     build_afml_diagnostics_df,
     build_feature_importance_share_and_group_summary,
@@ -31,7 +31,7 @@ except ImportError:
 
 
 SHARED_GRID_EXTRACTOR_SPACE: Dict[str, List[Any]] = {
-    "estimator__extractor__correlation_method": ["pandas_mean"],
+    "estimator__extractor__correlation_method": ["spearman"],
     "estimator__extractor__abs_corr": [True],
     "estimator__extractor__top_k": [None, 80],
     "estimator__extractor__pca_n_components": [None, 16],
@@ -162,8 +162,19 @@ def run_family_analysis_summary(
     model_tag: str = "family",
     timestamp: str = "",
     save_results: bool = False,
+    best_pipelines: Optional[Mapping[str, Any]] = None,
+    X_mda: Optional[pd.DataFrame] = None,
+    y_mda: Optional[Any] = None,
+    eras_mda: Optional[Any] = None,
+    feature_columns: Optional[Sequence[str]] = None,
+    compute_mda: bool = False,
+    mda_target_horizon_eras: int = 12,
+    mda_n_splits: int = 3,
+    mda_max_clusters: int = 12,
+    mda_n_repeats: int = 1,
+    mda_random_state: int = 42,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
-    """Build AFML diagnostics, compact scorecard, and optionally export winner JSON."""
+    """Build AFML diagnostics, compact scorecard, optional Clustered MDA, and optionally export winner JSON."""
     if comparison_df is None or len(comparison_df) == 0:
         return pd.DataFrame(), pd.DataFrame(), ""
     best_variant = str(comparison_df["variant"].tolist()[0])
@@ -200,7 +211,100 @@ def run_family_analysis_summary(
                 "timestamp": str(timestamp),
             },
         )
+    if (
+        compute_mda
+        and best_pipelines is not None
+        and X_mda is not None
+        and y_mda is not None
+        and eras_mda is not None
+    ):
+        compute_and_display_family_clustered_mda(
+            best_pipelines,
+            best_variant_name=best_variant,
+            X=X_mda,
+            y=y_mda,
+            eras=eras_mda,
+            feature_columns=feature_columns,
+            target_horizon_eras=mda_target_horizon_eras,
+            n_splits=mda_n_splits,
+            max_clusters=mda_max_clusters,
+            n_repeats=mda_n_repeats,
+            random_state=mda_random_state,
+            results_dir=results_dir,
+            timestamp=timestamp,
+            experiment_name=experiment_name,
+            save_results=save_results,
+        )
     return afml_df, compact_afml_df, best_variant
+
+
+def _resolve_pipeline_for_variant(
+    fitted_models: Mapping[str, Any],
+    variant_name: str,
+) -> Tuple[Optional[str], Optional[Any]]:
+    """Resolve the matching fitted pipeline key for a comparison variant label."""
+    if not fitted_models:
+        return None, None
+    if variant_name in fitted_models:
+        return variant_name, fitted_models[variant_name]
+    base_label = variant_name.split(" [", 1)[0].strip()
+    if base_label in fitted_models:
+        return base_label, fitted_models[base_label]
+    for key, pipe in fitted_models.items():
+        if str(key).lower() in variant_name.lower() or base_label.lower() in str(key).lower():
+            return str(key), pipe
+    first_key = next(iter(fitted_models))
+    return str(first_key), fitted_models[first_key]
+
+
+def compute_and_display_family_clustered_mda(
+    fitted_models: Mapping[str, Any],
+    *,
+    best_variant_name: str,
+    X: pd.DataFrame,
+    y: Any,
+    eras: Any,
+    feature_columns: Optional[Sequence[str]] = None,
+    target_horizon_eras: int = 12,
+    n_splits: int = 3,
+    max_clusters: int = 12,
+    n_repeats: int = 1,
+    random_state: int = 42,
+    results_dir: Optional[Path] = None,
+    timestamp: str = "",
+    experiment_name: str = "",
+    save_results: bool = False,
+) -> pd.DataFrame:
+    """Compute, display, and optionally save out-of-sample Clustered MDA for a model family winner."""
+    resolved_name, pipe = _resolve_pipeline_for_variant(fitted_models, best_variant_name)
+    if pipe is None:
+        print(f"[Clustered MDA] No fitted pipeline found for {best_variant_name!r}.")
+        return pd.DataFrame()
+    mda_df = compute_clustered_mda(
+        pipe,
+        X,
+        y,
+        eras,
+        feature_columns=feature_columns,
+        target_horizon_eras=target_horizon_eras,
+        n_splits=n_splits,
+        max_clusters=max_clusters,
+        n_repeats=n_repeats,
+        random_state=random_state,
+    )
+    if not mda_df.empty:
+        display_compact_dataframe(
+            mda_df.head(15),
+            title=f"3D-ii. Out-of-Sample Clustered MDA — {resolved_name}",
+        )
+        if save_results and results_dir is not None:
+            out_dir = Path(results_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            mda_df.to_csv(
+                out_dir / f"{timestamp}_{experiment_name}_clustered_mda.csv",
+                index=False,
+            )
+    return mda_df
 
 
 def _extract_estimator_importance_vector(est: Any, n_features: int) -> Optional[np.ndarray]:

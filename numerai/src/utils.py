@@ -21,8 +21,8 @@ import warnings
 from collections import deque
 from collections.abc import Mapping as MappingABC
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
-from dataclasses import dataclass, fields as dataclass_fields, replace as dataclass_replace
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, fields as dataclass_fields, replace as dataclass_replace
 from datetime import datetime
 from functools import partial
 from operator import itemgetter
@@ -61,15 +61,19 @@ try:
     from IPython.display import display as ipython_display
 except ImportError:
     ipython_display = None
-from scipy import stats
+try:
+    import threadpoolctl as _threadpoolctl_mod
+except ImportError:
+    _threadpoolctl_mod = None
+from scipy import special, stats
 from scipy.stats import norm, spearmanr
 from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.decomposition import PCA
 from sklearn.feature_selection import SelectFromModel, VarianceThreshold, r_regression
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import ElasticNet, Lasso
-from sklearn.metrics import mean_absolute_error
-from sklearn.model_selection import ParameterGrid
+from sklearn.metrics import check_scoring, mean_absolute_error
+from sklearn.model_selection import ParameterGrid, check_cv
 from sklearn.preprocessing import KBinsDiscretizer, StandardScaler
 from statsmodels.stats.diagnostic import acorr_ljungbox, acorr_lm
 from statsmodels.tsa.stattools import adfuller
@@ -110,10 +114,13 @@ def _run_arch_lm_pvalue(corrs_arr: np.ndarray, nlags: int) -> float:
     return float(lm_res[1])
 
 try:
-    from skopt.space import Categorical as SkCategorical
+    from skopt import Optimizer as SkOptimizer
+    from skopt.space import Categorical as SkCategorical, Dimension as SkDimension
     SKOPT_AVAILABLE = True
 except ImportError:
+    SkOptimizer = None
     SkCategorical = None
+    SkDimension = None
     SKOPT_AVAILABLE = False
 
 try:
@@ -220,6 +227,8 @@ _TIME_GUARD_CONFIG: Dict[str, Any] = {
 _TIME_GUARD_TLS = threading.local()
 _ABORTED_CANDIDATE_LOCK = threading.Lock()
 _ABORTED_CANDIDATE_KEYS: set[str] = set()
+_INNER_CORR_MAX_WORKERS: Optional[int] = None
+_INNER_CORR_WORKERS_LOCK = threading.Lock()
 
 _TF_BACKEND_CACHE: Dict[str, Any] = {
     "checked": False,
@@ -296,9 +305,60 @@ def set_active_fold_start(start_time: Optional[float]) -> None:
     _TIME_GUARD_TLS.fold_start_t = None if start_time is None else float(start_time)
 
 
+def clear_active_fold_start() -> None:
+    """Clear the current thread's CV fold start timestamp."""
+    set_active_fold_start(None)
+
+
 def get_active_fold_start() -> Optional[float]:
     """Return the current thread's CV fold start timestamp, or None outside CV folds."""
     return getattr(_TIME_GUARD_TLS, "fold_start_t", None)
+
+
+def _resolve_inner_corr_max_workers(default_cap: int = 4) -> int:
+    """Return the effective thread cap for inner correlation computation."""
+    base_workers = min(max(1, int(default_cap)), os.cpu_count() or 1)
+    with _INNER_CORR_WORKERS_LOCK:
+        limit = _INNER_CORR_MAX_WORKERS
+    if limit is None:
+        return base_workers
+    return max(1, min(base_workers, int(limit)))
+
+
+class limit_inner_parallelism:
+    """Context manager capping inner correlation workers and BLAS/OpenMP threadpools."""
+
+    def __init__(self, n_threads: int = 1) -> None:
+        self.n_threads = max(1, int(n_threads))
+        self._prev_corr_workers: Optional[int] = None
+        self._tp_controller: Optional[Any] = None
+
+    def __enter__(self) -> "limit_inner_parallelism":
+        global _INNER_CORR_MAX_WORKERS
+        with _INNER_CORR_WORKERS_LOCK:
+            self._prev_corr_workers = _INNER_CORR_MAX_WORKERS
+            _INNER_CORR_MAX_WORKERS = self.n_threads
+        if _threadpoolctl_mod is not None:
+            try:
+                ctrl = _threadpoolctl_mod.threadpool_limits(limits=self.n_threads)
+                ctrl.__enter__()
+                self._tp_controller = ctrl
+            except Exception:
+                self._tp_controller = None
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        global _INNER_CORR_MAX_WORKERS
+        try:
+            if self._tp_controller is not None:
+                try:
+                    self._tp_controller.__exit__(exc_type, exc_val, exc_tb)
+                finally:
+                    self._tp_controller = None
+        finally:
+            with _INNER_CORR_WORKERS_LOCK:
+                _INNER_CORR_MAX_WORKERS = self._prev_corr_workers
+        return False
 
 
 def candidate_param_key(estimator: Any) -> str:
@@ -1034,23 +1094,174 @@ def _is_constant_1d(arr: np.ndarray) -> bool:
     return float(np.nanstd(a)) <= 1e-12
 
 
+def _vectorized_numerai_corr_single_col(x_col: np.ndarray, y_vec: np.ndarray) -> float:
+    """Compute exact Numerai correlation for a single 1D column that may contain non-finite entries."""
+    finite_mask = np.isfinite(x_col) & np.isfinite(y_vec)
+    n_valid = int(np.sum(finite_mask))
+    if n_valid < 3:
+        return 0.0
+    xv = x_col[finite_mask].astype(np.float64, copy=False)
+    if float(np.max(xv) - np.min(xv)) <= 1e-12:
+        return 0.0
+    yv = y_vec[finite_mask].astype(np.float64, copy=False)
+    yc = yv - float(np.mean(yv))
+    y_pow = np.sign(yc) * (np.abs(yc) ** 1.5)
+    y_pow_c = y_pow - float(np.mean(y_pow))
+    y_ss = float(np.dot(y_pow_c, y_pow_c))
+    if y_ss <= 1e-12:
+        return 0.0
+    ranks = (stats.rankdata(xv, method="average") - 0.5) / float(n_valid)
+    gauss = special.ndtri(ranks)
+    g_pow = np.sign(gauss) * (np.abs(gauss) ** 1.5)
+    g_pow_c = g_pow - float(np.mean(g_pow))
+    g_ss = float(np.dot(g_pow_c, g_pow_c))
+    denom = float(np.sqrt(max(g_ss * y_ss, 0.0)))
+    if denom <= 1e-12:
+        return 0.0
+    return float(np.dot(y_pow_c, g_pow_c) / denom)
+
+
+def _vectorized_numerai_corr_matrix(
+    x_mat: np.ndarray,
+    y_vec: np.ndarray,
+    *,
+    col_chunk_size: int = 128,
+) -> np.ndarray:
+    """Vectorized exact Numerai correlation across all columns of `x_mat` against 1D `y_vec`."""
+    arr = np.asarray(x_mat)
+    if arr.ndim != 2 or arr.shape[1] == 0:
+        return np.empty(0, dtype=np.float64)
+    n_rows, n_cols = arr.shape
+    corrs = np.zeros(n_cols, dtype=np.float64)
+    if n_rows < 3:
+        return corrs
+
+    y_f64 = np.asarray(y_vec, dtype=np.float64).ravel()
+    if len(y_f64) != n_rows:
+        return corrs
+    valid_y = np.isfinite(y_f64)
+    if not np.all(valid_y):
+        if int(np.sum(valid_y)) < 3:
+            return corrs
+        y_f64 = y_f64[valid_y]
+        arr = arr[valid_y]
+        n_rows = len(y_f64)
+
+    y_c = y_f64 - float(np.mean(y_f64))
+    y_pow = np.sign(y_c) * (np.abs(y_c) ** 1.5)
+    y_pow_c = y_pow - float(np.mean(y_pow))
+    y_ss = float(np.dot(y_pow_c, y_pow_c))
+    if y_ss <= 1e-12:
+        return corrs
+
+    inv_n = 1.0 / float(n_rows)
+    step = max(1, int(col_chunk_size))
+    for start in range(0, n_cols, step):
+        end = min(start + step, n_cols)
+        x_chunk = np.asarray(arr[:, start:end], dtype=np.float64)
+        col_all_finite = np.all(np.isfinite(x_chunk), axis=0)
+
+        if np.all(col_all_finite):
+            active = (np.max(x_chunk, axis=0) - np.min(x_chunk, axis=0)) > 1e-12
+            if np.any(active):
+                x_act = x_chunk[:, active]
+                ranks = (stats.rankdata(x_act, method="average", axis=0) - 0.5) * inv_n
+                gauss = special.ndtri(ranks)
+                g_pow = np.sign(gauss) * (np.abs(gauss) ** 1.5)
+                g_pow -= np.mean(g_pow, axis=0, keepdims=True)
+                g_ss = np.einsum("ij,ij->j", g_pow, g_pow)
+                cov = y_pow_c @ g_pow
+                denom = np.sqrt(np.maximum(g_ss * y_ss, 0.0))
+                safe_denom = np.where(denom > 1e-12, denom, 1.0)
+                active_corrs = np.where(denom > 1e-12, cov / safe_denom, 0.0)
+                corrs[start:end][active] = active_corrs
+        else:
+            finite_idx = np.flatnonzero(col_all_finite)
+            if len(finite_idx) > 0:
+                x_fin = x_chunk[:, finite_idx]
+                active_fin = (np.max(x_fin, axis=0) - np.min(x_fin, axis=0)) > 1e-12
+                if np.any(active_fin):
+                    target_cols = finite_idx[active_fin]
+                    x_act = x_chunk[:, target_cols]
+                    ranks = (stats.rankdata(x_act, method="average", axis=0) - 0.5) * inv_n
+                    gauss = special.ndtri(ranks)
+                    g_pow = np.sign(gauss) * (np.abs(gauss) ** 1.5)
+                    g_pow -= np.mean(g_pow, axis=0, keepdims=True)
+                    g_ss = np.einsum("ij,ij->j", g_pow, g_pow)
+                    cov = y_pow_c @ g_pow
+                    denom = np.sqrt(np.maximum(g_ss * y_ss, 0.0))
+                    safe_denom = np.where(denom > 1e-12, denom, 1.0)
+                    corrs[start + target_cols] = np.where(denom > 1e-12, cov / safe_denom, 0.0)
+            for local_j in np.flatnonzero(~col_all_finite):
+                corrs[start + int(local_j)] = _vectorized_numerai_corr_single_col(x_chunk[:, int(local_j)], y_f64)
+    return corrs
+
+
 def _safe_numerai_corr_frame(features_df: pd.DataFrame, target_series: pd.Series) -> pd.Series:
-    """Compute `numerai_corr` while masking out zero-variance columns so `c /= stddev` never divides by zero."""
+    """Compute exact `numerai_corr` vectorized in NumPy/SciPy while masking zero-variance columns."""
     cols = list(features_df.columns)
-    out = pd.Series(0.0, index=cols, dtype=np.float64)
-    if len(cols) == 0 or _is_constant_1d(target_series.to_numpy(dtype=np.float64, copy=False)):
-        return out
-    mat = features_df.to_numpy(dtype=np.float32, copy=False)
-    if mat.shape[0] < 3:
-        return out
-    col_stds = np.nanstd(mat, axis=0)
-    nonconst_mask = np.isfinite(col_stds) & (col_stds > 1e-12)
-    if not np.any(nonconst_mask):
-        return out
-    active_cols = [col for col, keep in zip(cols, nonconst_mask) if keep]
-    active_scores = numerai_corr(features_df[active_cols].astype(np.float32, copy=False), target_series).fillna(0.0)
-    out.loc[active_cols] = active_scores.reindex(active_cols).fillna(0.0).to_numpy(dtype=np.float64)
-    return out
+    if len(cols) == 0:
+        return pd.Series(dtype=np.float64)
+    y_arr = np.asarray(target_series, dtype=np.float64).ravel()
+    if len(y_arr) < 3 or _is_constant_1d(y_arr):
+        return pd.Series(0.0, index=cols, dtype=np.float64)
+    mat = features_df.to_numpy(copy=False)
+    corrs = _vectorized_numerai_corr_matrix(mat, y_arr)
+    return pd.Series(corrs, index=cols, dtype=np.float64)
+
+
+def _compute_era_slice_numerai_corr(
+    x_raw: np.ndarray,
+    y_arr: np.ndarray,
+    era_row_indices: np.ndarray,
+) -> np.ndarray:
+    """Compute vectorized Numerai correlation vector for one era's row indices."""
+    return _vectorized_numerai_corr_matrix(x_raw[era_row_indices], y_arr[era_row_indices])
+
+
+def _numerai_mean_corr_vectorized(
+    clean_df: pd.DataFrame,
+    y_arr: np.ndarray,
+    era_values: Any,
+) -> Optional[np.ndarray]:
+    """Vectorized per-era Numerai correlation mean without pandas `.apply()` overhead."""
+    era_arr = np.asarray(era_values).ravel()
+    y_f64 = np.asarray(y_arr, dtype=np.float64).ravel()
+    n_rows = len(y_f64)
+    n_cols = clean_df.shape[1]
+    if n_cols == 0:
+        return np.empty(0, dtype=np.float64)
+    if n_rows < 3 or len(era_arr) != n_rows:
+        return None
+
+    order = np.argsort(era_arr, kind="mergesort")
+    sorted_eras = era_arr[order]
+    era_change = np.empty(n_rows, dtype=bool)
+    era_change[0] = True
+    era_change[1:] = sorted_eras[1:] != sorted_eras[:-1]
+    starts = np.flatnonzero(era_change)
+    ends = np.append(starts[1:], n_rows)
+
+    era_slices: List[np.ndarray] = []
+    for s_idx, e_idx in zip(starts, ends):
+        if int(e_idx - s_idx) < 3:
+            continue
+        row_idx = order[int(s_idx) : int(e_idx)]
+        if not _is_constant_1d(y_f64[row_idx]):
+            era_slices.append(row_idx)
+    if not era_slices:
+        return None
+
+    x_raw = clean_df.to_numpy(copy=False)
+    n_workers = min(_resolve_inner_corr_max_workers(4), len(era_slices))
+    if n_workers > 1:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            per_era_corrs = list(
+                pool.map(partial(_compute_era_slice_numerai_corr, x_raw, y_f64), era_slices)
+            )
+    else:
+        per_era_corrs = [_compute_era_slice_numerai_corr(x_raw, y_f64, idx) for idx in era_slices]
+    return np.mean(np.vstack(per_era_corrs), axis=0, dtype=np.float64)
 
 
 def _compute_corr_chunk_series(
@@ -1097,9 +1308,8 @@ def compute_feature_target_correlations(
 
     if method == "pandas_mean":
         if era_series is not None and len(era_series) == len(clean_df):
-            if n_features >= 128 and (os.cpu_count() or 1) > 1:
-
-                n_workers = min(4, os.cpu_count() or 1)
+            n_workers = _resolve_inner_corr_max_workers(4)
+            if n_features >= 128 and n_workers > 1:
                 col_chunks = [feature_cols[i::n_workers] for i in range(n_workers) if feature_cols[i::n_workers]]
                 y_arr_f64 = clean_target.to_numpy(dtype=np.float64)
                 with ThreadPoolExecutor(max_workers=len(col_chunks)) as pool:
@@ -1119,21 +1329,13 @@ def compute_feature_target_correlations(
 
     if method == "numerai_mean":
         if era_series is not None and len(era_series) == len(clean_df):
-            eras = pd.Series(np.asarray(era_series).ravel(), index=clean_df.index)
-            era_groups = [
-                (era_features, clean_target.loc[era_features.index])
-                for _, era_features in clean_df.groupby(eras, sort=True)
-                if len(era_features) >= 3 and not _is_constant_1d(clean_target.loc[era_features.index].to_numpy(dtype=np.float64, copy=False))
-            ]
-            if era_groups:
-                n_workers = min(4, os.cpu_count() or 1, len(era_groups))
-                if n_workers > 1:
-
-                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                        per_era_num_corrs = list(pool.map(_compute_era_group_numerai_corr, era_groups))
-                else:
-                    per_era_num_corrs = [_safe_numerai_corr_frame(ef, et) for ef, et in era_groups]
-                return pd.concat(per_era_num_corrs, axis=1).mean(axis=1).reindex(feature_cols).fillna(0.0)
+            vec_corrs = _numerai_mean_corr_vectorized(
+                clean_df,
+                clean_target.to_numpy(dtype=np.float64),
+                era_series,
+            )
+            if vec_corrs is not None:
+                return pd.Series(vec_corrs, index=feature_cols, dtype=np.float64).fillna(0.0)
         return _safe_numerai_corr_frame(clean_df, clean_target).reindex(feature_cols).fillna(0.0)
 
     target_values = clean_target.to_numpy(dtype=np.float64, copy=False)
@@ -1145,6 +1347,47 @@ def compute_feature_target_correlations(
 
     corrs = _pooled_pearson_corr(clean_df, target_values, rank_columns=False)
     return pd.Series(corrs, index=feature_cols, dtype=np.float64)
+
+
+def _extractor_needs_feature_correlations(extractor: "NumeraiExtractions") -> bool:
+    """Return True only when an active extractor option consumes feature-target correlation ranking."""
+    corr_method = getattr(extractor, "correlation_method", None)
+    if corr_method in (None, False, "none", "None", "null", ""):
+        return False
+
+    raw_pct = getattr(extractor, "feature_selection_percentile", None)
+    if raw_pct is not None and raw_pct is not False and str(raw_pct).strip().lower() not in ("none", "null", ""):
+        try:
+            if float(raw_pct) < 100.0:
+                return True
+        except (TypeError, ValueError):
+            return True
+
+    raw_top_k = getattr(extractor, "top_k", None)
+    if raw_top_k is not None and raw_top_k is not False and str(raw_top_k).strip().lower() not in ("none", "null", ""):
+        return True
+
+    raw_ticker_feats = getattr(extractor, "ticker_features", None)
+    if raw_ticker_feats not in (None, False, "None", "none", "null", ""):
+        return True
+
+    raw_windows = _decode_structured(getattr(extractor, "rolling_era_windows", None))
+    if bool(getattr(extractor, "include_rolling_era", False)) and raw_windows not in (None, "none", "None", "", False):
+        return True
+
+    raw_lags = _decode_structured(getattr(extractor, "era_lag_scales", None))
+    if bool(getattr(extractor, "include_lag_diff", False)) and raw_lags not in (None, "none", "None", "", False):
+        return True
+
+    if (
+        bool(getattr(extractor, "include_garch_features", False))
+        or bool(getattr(extractor, "include_markov_features", False))
+        or bool(getattr(extractor, "include_hmm_regime", False))
+        or bool(getattr(extractor, "include_kalman_state", False))
+    ):
+        return True
+
+    return False
 
 
 class NumeraiExtractions(TransformerMixin, BaseEstimator):
@@ -1334,7 +1577,7 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
         elif y is not None:
             target_vec = pd.Series(np.asarray(y, dtype=np.float32).ravel(), index=clean_df.index)
 
-        if target_vec is not None and self.correlation_method not in (None, "none", "None", ""):
+        if target_vec is not None and _extractor_needs_feature_correlations(self):
             target_series = target_vec.loc[fit_mask] if use_filter else target_vec
             corr_series = compute_feature_target_correlations(
                 fit_clean_df,
@@ -1345,7 +1588,7 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
             ranking = corr_series.abs() if bool(self.abs_corr) else corr_series
             ordered_cols = list(ranking.sort_values(ascending=False, kind="stable").index)
         else:
-            corr_series = pd.Series(np.zeros(len(kept_cols), dtype=np.float64), index=kept_cols)
+            corr_series = pd.Series(dtype=np.float64)
             ordered_cols = list(kept_cols)
 
         if self.feature_selection_percentile is not None and str(self.feature_selection_percentile) not in ("None", "none", ""):
@@ -3637,6 +3880,608 @@ def make_candidate_scorer(
     return partial(candidate_score, score_version=clean_ver, era_mmcs=era_mmcs)
 
 
+@dataclass
+class AsyncBayesSearchResult:
+    """Result container returned by `run_async_bayes_cv`, API-compatible with `BayesSearchCV`."""
+
+    best_params_: Dict[str, Any]
+    best_score_: float
+    best_index_: int
+    cv_results_: Dict[str, Any]
+    n_iter: int
+    n_splits_: int
+    scorer_: Any
+    scoring: Any
+    optimizer_results_: List[Any] = field(default_factory=list)
+    best_estimator_: Optional[Any] = None
+
+
+@dataclass
+class _AsyncSubspaceState:
+    """Mutable ask/tell tracking state for one conditional Bayesian search subspace."""
+
+    param_names: List[str]
+    optimizer: Optional[Any]
+    budget: int
+    dispatched: int = 0
+    in_flight_by_cand: Dict[int, List[Any]] = field(default_factory=dict)
+    last_opt_result: Optional[Any] = None
+
+
+@dataclass
+class _AsyncCandidateState:
+    """Per-candidate fold completion buffer for asynchronous Bayesian CV."""
+
+    candidate_idx: int
+    subspace_idx: int
+    x_vec: List[Any]
+    params: Dict[str, Any]
+    scores: np.ndarray
+    fit_times: np.ndarray
+    score_times: np.ndarray
+    completed_splits: int = 0
+
+
+def _to_native_param_scalar(value: Any) -> Any:
+    """Convert NumPy scalar values returned by `skopt` into native Python scalars."""
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _slice_cv_rows(data: Any, indices: np.ndarray) -> Any:
+    """Slice rows of a DataFrame, Series, ndarray, or sequence by integer row positions."""
+    if data is None:
+        return None
+    if isinstance(data, pd.DataFrame):
+        return data.take(indices, axis=0)
+    if isinstance(data, pd.Series):
+        return data.take(indices)
+    if isinstance(data, np.ndarray):
+        return data[indices]
+    if hasattr(data, "take"):
+        return data.take(indices, axis=0)
+    return [data[int(i)] for i in indices]
+
+
+def _normalize_subspace_dict(space_dict: Mapping[str, Any]) -> Dict[str, Any]:
+    """Normalize a single parameter search-space dictionary into sorted skopt dimensions."""
+    prepared = prepare_bayesian_space(space_dict)
+    normalized: Dict[str, Any] = {}
+    for key in sorted(prepared.keys()):
+        val = prepared[key]
+        if SkDimension is not None and isinstance(val, SkDimension):
+            normalized[str(key)] = val
+        elif SkCategorical is not None:
+            normalized[str(key)] = SkCategorical([_encode_skopt_item(val)])
+        else:
+            normalized[str(key)] = val
+    return normalized
+
+
+def _normalize_async_bayes_spaces(
+    search_spaces: Any,
+    default_n_iter: int,
+) -> List[Tuple[Dict[str, Any], int]]:
+    """Normalize a single search space dict or conditional `(subspace, n_iter)` list."""
+    base_iter = max(1, int(default_n_iter))
+    if isinstance(search_spaces, Mapping):
+        return [(_normalize_subspace_dict(search_spaces), base_iter)]
+    if isinstance(search_spaces, (list, tuple)):
+        specs: List[Tuple[Dict[str, Any], int]] = []
+        for entry in search_spaces:
+            if isinstance(entry, Mapping):
+                specs.append((_normalize_subspace_dict(entry), base_iter))
+            elif isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[0], Mapping):
+                specs.append((_normalize_subspace_dict(entry[0]), max(1, int(entry[1]))))
+            else:
+                raise ValueError(
+                    "Each entry of search_spaces must be a dict or a (subspace_dict, sub_n_iter) tuple."
+                )
+        if specs:
+            return specs
+    raise ValueError("search_spaces must be a non-empty dict or list of (subspace_dict, sub_n_iter) tuples.")
+
+
+def _build_subspace_optimizer(
+    subspace_dict: Mapping[str, Any],
+    sub_n_iter: int,
+    optimizer_kwargs: Optional[Mapping[str, Any]],
+    random_state: int,
+) -> Tuple[List[str], Optional[Any]]:
+    """Construct a `skopt.Optimizer` for one normalized parameter subspace."""
+    param_names = sorted(subspace_dict.keys())
+    if not param_names:
+        return [], None
+    dimensions = [subspace_dict[name] for name in param_names]
+    opt_kw: Dict[str, Any] = dict(optimizer_kwargs) if optimizer_kwargs is not None else {}
+    opt_kw.setdefault("base_estimator", "ET")
+    opt_kw.setdefault("acq_func", "EI")
+    opt_kw.setdefault("random_state", int(random_state))
+    if "n_initial_points" not in opt_kw:
+        opt_kw["n_initial_points"] = min(4, max(1, int(sub_n_iter) // 3))
+    else:
+        opt_kw["n_initial_points"] = max(1, min(int(opt_kw["n_initial_points"]), max(1, int(sub_n_iter))))
+    opt_kw["dimensions"] = dimensions
+    opt = SkOptimizer(**opt_kw)
+    for idx, name in enumerate(param_names):
+        if opt.space.dimensions[idx].name is None:
+            opt.space.dimensions[idx].name = name
+    return param_names, opt
+
+
+def _ask_next_async_point(
+    opt: Optional[Any],
+    in_flight_xs: Sequence[List[Any]],
+    rng: np.random.Generator,
+) -> List[Any]:
+    """Propose the next candidate vector via `opt.ask()`, using Constant Liar for in-flight points."""
+    if opt is None:
+        return []
+    if not in_flight_xs:
+        return [_to_native_param_scalar(val) for val in opt.ask()]
+    seed = int(rng.integers(0, np.iinfo(np.int32).max))
+    opt_copy = opt.copy(random_state=seed)
+    y_lie = float(np.mean(opt_copy.yi)) if opt_copy.yi else 0.0
+    last_idx = len(in_flight_xs) - 1
+    for idx, pending_x in enumerate(in_flight_xs):
+        opt_copy.tell(list(pending_x), y_lie, fit=(idx == last_idx))
+    return [_to_native_param_scalar(val) for val in opt_copy.ask()]
+
+
+def _resolve_error_score_fallback(error_score: Any) -> float:
+    """Resolve `error_score` into a float (or NaN) for failed folds and non-finite BO tells."""
+    if isinstance(error_score, str) and error_score.strip().lower() == "nan":
+        return float(np.nan)
+    if isinstance(error_score, (int, float, np.number)):
+        return float(error_score)
+    return float(np.nan)
+
+
+def _tell_async_optimizer_safely(
+    opt: Optional[Any],
+    x_vec: Sequence[Any],
+    mean_score: float,
+    error_score: Any,
+) -> Optional[Any]:
+    """Report a completed candidate's negated score to `skopt.Optimizer`, guarding non-finite values."""
+    if opt is None:
+        return None
+    if np.isfinite(mean_score):
+        tell_score = float(mean_score)
+    else:
+        fallback = _resolve_error_score_fallback(error_score)
+        tell_score = float(fallback) if np.isfinite(fallback) else -1.0
+    return opt.tell(list(x_vec), -tell_score)
+
+
+def _estimate_cv_fold_worker_gb(X: Any, max_train_rows: int) -> float:
+    """Estimate conservative per-worker RAM footprint in GiB for one CV fold."""
+    n_feat = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) > 1 else 1
+    est = estimate_chunk_memory_floor_gb(
+        n_rows=max(1, int(max_train_rows)),
+        n_features=max(1, n_feat),
+        input_dtype_bytes=1,
+        work_dtype_bytes=8 if n_feat > 300 else 4,
+        copy_multiplier=2.5,
+        overhead_gb=0.5,
+    )
+    return max(0.5, float(est["projected_peak_gb"]))
+
+
+def _compute_async_cv_allowed_workers(
+    eff_workers: int,
+    per_worker_gb: float,
+    in_flight_count: int,
+) -> int:
+    """Dynamically throttle concurrent CV fold workers when available RAM is low."""
+    if eff_workers <= 1:
+        return 1
+    avail_gb = _get_available_ram_gb()
+    if avail_gb is None or avail_gb <= 0.0:
+        return eff_workers
+    min_free_gb = (
+        float(_MEMORY_GUARD_CONFIG.get("min_free_gb", 3.0))
+        if bool(_MEMORY_GUARD_CONFIG.get("enabled", True))
+        else 1.0
+    )
+    ram_floor_gb = max(min_free_gb + 0.5, per_worker_gb * 1.10)
+    if avail_gb < ram_floor_gb:
+        if in_flight_count == 0:
+            gc.collect()
+        return 1
+    extra_slots = int((avail_gb * 0.65) // max(0.25, per_worker_gb))
+    return min(eff_workers, max(1, extra_slots + in_flight_count))
+
+
+def _run_async_cv_fold(
+    candidate_idx: int,
+    split_idx: int,
+    params: Mapping[str, Any],
+    estimator_clone: Any,
+    X: Any,
+    y: Any,
+    train_idx: np.ndarray,
+    test_idx: np.ndarray,
+    scorer: Any,
+    error_score: Any,
+    per_fold_est_bytes: int,
+) -> Tuple[int, int, float, float, float]:
+    """Fit and score a single `(candidate_idx, split_idx)` fold inside an async BO worker thread."""
+    fit_time = 0.0
+    score_time = 0.0
+    X_train = None
+    y_train = None
+    X_test = None
+    y_test = None
+    set_active_fold_start(time.perf_counter())
+    try:
+        if params:
+            estimator_clone.set_params(**dict(params))
+        check_memory_budget(
+            per_fold_est_bytes,
+            context=f"run_async_bayes_cv.fold(cand={candidate_idx}, split={split_idx})",
+        )
+        X_train = _slice_cv_rows(X, train_idx)
+        y_train = _slice_cv_rows(y, train_idx)
+        X_test = _slice_cv_rows(X, test_idx)
+        y_test = _slice_cv_rows(y, test_idx)
+
+        fit_t0 = time.perf_counter()
+        estimator_clone.fit(X_train, y_train)
+        fit_time = float(time.perf_counter() - fit_t0)
+
+        score_t0 = time.perf_counter()
+        score_val = float(scorer(estimator_clone, X_test, y_test))
+        score_time = float(time.perf_counter() - score_t0)
+        return candidate_idx, split_idx, fit_time, score_time, score_val
+    except Exception as exc:
+        if error_score == "raise":
+            raise
+        if isinstance(exc, (MemoryError, TimeoutError)):
+            _reclaim_cached_memory()
+            mark_candidate_aborted(candidate_param_key(estimator_clone))
+        warnings.warn(
+            f"[run_async_bayes_cv] Fold (cand={candidate_idx}, split={split_idx}) failed with "
+            f"{type(exc).__name__}: {exc}. Assigning error_score={error_score!r}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return candidate_idx, split_idx, fit_time, score_time, _resolve_error_score_fallback(error_score)
+    finally:
+        clear_active_fold_start()
+        del estimator_clone, X_train, y_train, X_test, y_test
+
+
+def _enqueue_next_async_candidates(
+    subspace_states: Sequence[_AsyncSubspaceState],
+    all_candidates: List[_AsyncCandidateState],
+    active_candidates: Dict[int, _AsyncCandidateState],
+    pending_folds: deque,
+    *,
+    n_splits: int,
+    max_in_flight: int,
+    rng: np.random.Generator,
+) -> None:
+    """Keep up to `max_in_flight` candidates queued across conditional subspaces."""
+    while len(active_candidates) < max_in_flight:
+        next_sub_idx: Optional[int] = None
+        for idx, sub in enumerate(subspace_states):
+            if sub.dispatched < sub.budget:
+                next_sub_idx = idx
+                break
+        if next_sub_idx is None:
+            break
+        sub = subspace_states[next_sub_idx]
+        x_vec = _ask_next_async_point(sub.optimizer, list(sub.in_flight_by_cand.values()), rng)
+        params = {name: val for name, val in zip(sub.param_names, x_vec)}
+        cand_idx = len(all_candidates)
+        cand_state = _AsyncCandidateState(
+            candidate_idx=cand_idx,
+            subspace_idx=next_sub_idx,
+            x_vec=x_vec,
+            params=params,
+            scores=np.full(n_splits, np.nan, dtype=np.float64),
+            fit_times=np.zeros(n_splits, dtype=np.float64),
+            score_times=np.zeros(n_splits, dtype=np.float64),
+        )
+        all_candidates.append(cand_state)
+        active_candidates[cand_idx] = cand_state
+        sub.in_flight_by_cand[cand_idx] = x_vec
+        sub.dispatched += 1
+        for split_idx in range(n_splits):
+            pending_folds.append((cand_idx, split_idx))
+
+
+def _finalize_async_candidate(
+    cand: _AsyncCandidateState,
+    sub: _AsyncSubspaceState,
+    active_candidates: Dict[int, _AsyncCandidateState],
+    error_score: Any,
+    *,
+    completed_count: int,
+    total_budget: int,
+    start_time: float,
+    allowed_workers: int,
+    verbose: int,
+    best_tracker: Dict[str, float],
+) -> None:
+    """Record a fully scored candidate into its subspace optimizer and log optional progress."""
+    mean_score = float(np.mean(cand.scores))
+    sub.in_flight_by_cand.pop(cand.candidate_idx, None)
+    active_candidates.pop(cand.candidate_idx, None)
+    opt_res = _tell_async_optimizer_safely(sub.optimizer, cand.x_vec, mean_score, error_score)
+    if opt_res is not None:
+        sub.last_opt_result = opt_res
+    if np.isfinite(mean_score) and (
+        not np.isfinite(best_tracker["best_score"]) or mean_score > best_tracker["best_score"]
+    ):
+        best_tracker["best_score"] = mean_score
+    if int(verbose) > 0:
+        elapsed = time.perf_counter() - start_time
+        ram_now = _get_available_ram_gb()
+        ram_tag = f" | avail_ram={ram_now:.1f}GB" if ram_now is not None else ""
+        print(
+            f"  [AsyncBO {completed_count}/{total_budget} | score={mean_score:.4f} | "
+            f"best={best_tracker['best_score']:.4f} | elapsed={elapsed:.1f}s | workers={allowed_workers}{ram_tag}]"
+        )
+
+
+def _build_async_cv_results(
+    all_candidates: Sequence[_AsyncCandidateState],
+    subspace_states: Sequence[_AsyncSubspaceState],
+    *,
+    n_splits: int,
+    resolved_scorer: Any,
+    scoring: Any,
+) -> AsyncBayesSearchResult:
+    """Assemble scikit-learn-compatible `cv_results_` and `AsyncBayesSearchResult`."""
+    n_cands = len(all_candidates)
+    mean_scores = np.empty(n_cands, dtype=np.float64)
+    std_scores = np.empty(n_cands, dtype=np.float64)
+    mean_fit_times = np.empty(n_cands, dtype=np.float64)
+    std_fit_times = np.empty(n_cands, dtype=np.float64)
+    mean_score_times = np.empty(n_cands, dtype=np.float64)
+    std_score_times = np.empty(n_cands, dtype=np.float64)
+    split_score_arrays = [np.empty(n_cands, dtype=np.float64) for _ in range(n_splits)]
+    params_list: List[Dict[str, Any]] = []
+
+    for idx, cand in enumerate(all_candidates):
+        mean_scores[idx] = float(np.mean(cand.scores))
+        std_scores[idx] = float(np.std(cand.scores, ddof=0))
+        mean_fit_times[idx] = float(np.mean(cand.fit_times))
+        std_fit_times[idx] = float(np.std(cand.fit_times, ddof=0))
+        mean_score_times[idx] = float(np.mean(cand.score_times))
+        std_score_times[idx] = float(np.std(cand.score_times, ddof=0))
+        for split_idx in range(n_splits):
+            split_score_arrays[split_idx][idx] = float(cand.scores[split_idx])
+        params_list.append(dict(cand.params))
+
+    finite_mask = np.isfinite(mean_scores)
+    if n_cands > 0 and np.any(finite_mask):
+        fill_worst = float(np.min(mean_scores[finite_mask])) - 1.0
+        rank_input = np.where(finite_mask, mean_scores, fill_worst)
+        ranks = stats.rankdata(-rank_input, method="min").astype(np.int32)
+        best_index = int(np.flatnonzero(ranks == 1)[0])
+        best_score = float(mean_scores[best_index])
+        best_params = dict(params_list[best_index])
+    elif n_cands > 0:
+        ranks = np.ones(n_cands, dtype=np.int32)
+        best_index = 0
+        best_score = float(mean_scores[0])
+        best_params = dict(params_list[0])
+    else:
+        ranks = np.empty(0, dtype=np.int32)
+        best_index = -1
+        best_score = float(np.nan)
+        best_params = {}
+
+    cv_results: Dict[str, Any] = {
+        "mean_fit_time": mean_fit_times,
+        "std_fit_time": std_fit_times,
+        "mean_score_time": mean_score_times,
+        "std_score_time": std_score_times,
+        "params": params_list,
+    }
+    all_param_keys = sorted({k for p_dict in params_list for k in p_dict.keys()})
+    for key in all_param_keys:
+        col_arr = np.empty(n_cands, dtype=object)
+        for idx, p_dict in enumerate(params_list):
+            col_arr[idx] = p_dict.get(key, None)
+        cv_results[f"param_{key}"] = col_arr
+    for split_idx in range(n_splits):
+        cv_results[f"split{split_idx}_test_score"] = split_score_arrays[split_idx]
+    cv_results["mean_test_score"] = mean_scores
+    cv_results["std_test_score"] = std_scores
+    cv_results["rank_test_score"] = ranks
+
+    opt_results = [sub.last_opt_result for sub in subspace_states if sub.last_opt_result is not None]
+    return AsyncBayesSearchResult(
+        best_params_=best_params,
+        best_score_=best_score,
+        best_index_=best_index,
+        cv_results_=cv_results,
+        n_iter=n_cands,
+        n_splits_=n_splits,
+        scorer_=resolved_scorer,
+        scoring=scoring,
+        optimizer_results_=opt_results,
+    )
+
+
+def run_async_bayes_cv(
+    estimator: Any,
+    search_spaces: Any,
+    X: Any,
+    y: Any,
+    *,
+    groups: Optional[Any] = None,
+    cv: Any = None,
+    scoring: Any = None,
+    n_iter: int = 12,
+    n_jobs: int = 2,
+    max_in_flight: int = 2,
+    random_state: int = 42,
+    verbose: int = 0,
+    error_score: Any = 0.0,
+    optimizer_kwargs: Optional[Dict[str, Any]] = None,
+) -> AsyncBayesSearchResult:
+    """Run asynchronous Bayesian optimization across CV folds with a persistent thread pool.
+
+    Keeps up to `max_in_flight` candidates' folds continuously queued so worker threads stay busy
+    across odd fold counts and never block on slow straggler candidates, while capturing all fold
+    records in-process in `_CV_FOLD_METRIC_LOG` for `build_quick_results_df`.
+    """
+    if not SKOPT_AVAILABLE or SkOptimizer is None:
+        raise ImportError("scikit-optimize is required for run_async_bayes_cv.")
+
+    cv_splitter = check_cv(cv, y, classifier=False)
+    splits = [
+        (np.asarray(tr_idx, dtype=np.intp), np.asarray(te_idx, dtype=np.intp))
+        for tr_idx, te_idx in cv_splitter.split(X, y, groups)
+    ]
+    n_splits = len(splits)
+    if n_splits == 0:
+        raise ValueError("cv produced 0 splits.")
+
+    resolved_scorer = check_scoring(estimator, scoring=scoring)
+    subspace_specs = _normalize_async_bayes_spaces(search_spaces, default_n_iter=n_iter)
+    subspace_states: List[_AsyncSubspaceState] = []
+    for sub_idx, (sub_dict, sub_budget) in enumerate(subspace_specs):
+        param_names, opt = _build_subspace_optimizer(
+            sub_dict,
+            sub_budget,
+            optimizer_kwargs,
+            random_state=int(random_state) + sub_idx,
+        )
+        subspace_states.append(
+            _AsyncSubspaceState(
+                param_names=param_names,
+                optimizer=opt,
+                budget=sub_budget,
+            )
+        )
+
+    total_budget = sum(sub.budget for sub in subspace_states)
+    cpu_cnt = os.cpu_count() or 1
+    req_workers = cpu_cnt if int(n_jobs) < 0 else max(1, int(n_jobs))
+    eff_workers = max(1, min(req_workers, total_budget * n_splits))
+    eff_max_in_flight = max(1, min(int(max_in_flight), total_budget))
+
+    max_train_rows = max((len(tr_idx) for tr_idx, _ in splits), default=1)
+    n_feat = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) > 1 else 1
+    per_fold_est_bytes = int(max_train_rows * max(1, n_feat) * 4)
+    per_worker_gb = _estimate_cv_fold_worker_gb(X, max_train_rows)
+
+    rng = np.random.default_rng(int(random_state))
+    all_candidates: List[_AsyncCandidateState] = []
+    active_candidates: Dict[int, _AsyncCandidateState] = {}
+    pending_folds: deque = deque()
+    in_flight_futs: Dict[Any, Tuple[int, int]] = {}
+    best_tracker: Dict[str, float] = {"best_score": float(np.nan)}
+    completed_candidates = 0
+    search_start_t = time.perf_counter()
+
+    reset_cv_metric_log()
+    _enqueue_next_async_candidates(
+        subspace_states,
+        all_candidates,
+        active_candidates,
+        pending_folds,
+        n_splits=n_splits,
+        max_in_flight=eff_max_in_flight,
+        rng=rng,
+    )
+
+    inner_thread_ctx: Any = (
+        limit_inner_parallelism(max(1, cpu_cnt // eff_workers))
+        if eff_workers > 1
+        else nullcontext()
+    )
+    try:
+        with inner_thread_ctx:
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                try:
+                    while pending_folds or in_flight_futs:
+                        allowed_workers = _compute_async_cv_allowed_workers(
+                            eff_workers,
+                            per_worker_gb,
+                            len(in_flight_futs),
+                        )
+                        while pending_folds and len(in_flight_futs) < allowed_workers:
+                            cand_idx, split_idx = pending_folds.popleft()
+                            cand = all_candidates[cand_idx]
+                            est_clone = clone(estimator)
+                            tr_idx, te_idx = splits[split_idx]
+                            fut = pool.submit(
+                                _run_async_cv_fold,
+                                cand_idx,
+                                split_idx,
+                                cand.params,
+                                est_clone,
+                                X,
+                                y,
+                                tr_idx,
+                                te_idx,
+                                resolved_scorer,
+                                error_score,
+                                per_fold_est_bytes,
+                            )
+                            in_flight_futs[fut] = (cand_idx, split_idx)
+                        if not in_flight_futs:
+                            break
+                        done_futs, _ = wait(tuple(in_flight_futs.keys()), return_when=FIRST_COMPLETED)
+                        finished_any_candidate = False
+                        for fut in done_futs:
+                            in_flight_futs.pop(fut, None)
+                            done_cand_idx, done_split_idx, fit_t, score_t, fold_score = fut.result()
+                            cand = all_candidates[done_cand_idx]
+                            cand.scores[done_split_idx] = fold_score
+                            cand.fit_times[done_split_idx] = fit_t
+                            cand.score_times[done_split_idx] = score_t
+                            cand.completed_splits += 1
+                            if cand.completed_splits == n_splits:
+                                completed_candidates += 1
+                                _finalize_async_candidate(
+                                    cand,
+                                    subspace_states[cand.subspace_idx],
+                                    active_candidates,
+                                    error_score,
+                                    completed_count=completed_candidates,
+                                    total_budget=total_budget,
+                                    start_time=search_start_t,
+                                    allowed_workers=allowed_workers,
+                                    verbose=verbose,
+                                    best_tracker=best_tracker,
+                                )
+                                finished_any_candidate = True
+                        if finished_any_candidate:
+                            _enqueue_next_async_candidates(
+                                subspace_states,
+                                all_candidates,
+                                active_candidates,
+                                pending_folds,
+                                n_splits=n_splits,
+                                max_in_flight=eff_max_in_flight,
+                                rng=rng,
+                            )
+                except BaseException:
+                    for pending_fut in in_flight_futs:
+                        pending_fut.cancel()
+                    raise
+    finally:
+        _TIME_GUARD_CONFIG["cv_active"] = False
+        clear_active_fold_start()
+
+    return _build_async_cv_results(
+        all_candidates,
+        subspace_states,
+        n_splits=n_splits,
+        resolved_scorer=resolved_scorer,
+        scoring=scoring,
+    )
+
+
 def _infer_non_overlapping_stride(era_index: pd.Index, default_stride: int = 4) -> int:
     """Infer stride so non-overlapping 4-week target eras are not double-strided on pre-strided CV folds."""
     step = max(1, int(default_stride))
@@ -3743,15 +4588,60 @@ def compute_per_era_mmc(
         merged = work_df.copy()
         merged[ref_col_name] = meta_aligned.to_numpy(dtype=np.float64)
 
-    merged = merged.dropna(subset=["prediction", ref_col_name, target_col])
+    merged = merged.dropna(subset=[era_col, "prediction", ref_col_name, target_col])
     if merged.empty:
         return None
 
-    contrib_series = merged.groupby(era_col, sort=True).apply(
-        partial(_compute_single_era_contribution, ref_col_name=ref_col_name, target_col=target_col),
-        include_groups=False,
+    era_arr = merged[era_col].to_numpy()
+    order = np.argsort(era_arr, kind="mergesort")
+    sorted_eras = era_arr[order]
+    p_sorted = merged["prediction"].to_numpy(dtype=np.float64, copy=False)[order]
+    m_sorted = merged[ref_col_name].to_numpy(dtype=np.float64, copy=False)[order]
+    t_sorted = merged[target_col].to_numpy(dtype=np.float64, copy=False)[order]
+
+    n_rows = len(sorted_eras)
+    era_change = np.empty(n_rows, dtype=bool)
+    era_change[0] = True
+    if n_rows > 1:
+        era_change[1:] = sorted_eras[1:] != sorted_eras[:-1]
+    starts = np.flatnonzero(era_change)
+    ends = np.append(starts[1:], n_rows)
+
+    contrib_vals = np.empty(len(starts), dtype=np.float64)
+    for era_pos, (start_idx, end_idx) in enumerate(zip(starts, ends)):
+        contrib_vals[era_pos] = _compute_era_contribution_from_arrays(
+            p_sorted[start_idx:end_idx],
+            m_sorted[start_idx:end_idx],
+            t_sorted[start_idx:end_idx],
+        )
+
+    return pd.Series(
+        contrib_vals,
+        index=pd.Index(sorted_eras[starts], name=era_col),
+        dtype=np.float64,
+        name="bmc_proxy" if use_proxy else "mmc",
     )
-    return contrib_series.astype(np.float64).rename("bmc_proxy" if use_proxy else "mmc")
+
+
+def _compute_era_contribution_from_arrays(
+    p_arr: np.ndarray,
+    m_arr: np.ndarray,
+    t_arr: np.ndarray,
+) -> float:
+    """Compute finite Numerai correlation contribution (MMC/BMC proxy) for pre-sliced 1D era arrays."""
+    n_obs = len(t_arr)
+    if n_obs < 2 or _is_constant_1d(p_arr) or _is_constant_1d(m_arr) or _is_constant_1d(t_arr):
+        return 0.0
+    p_gauss = norm.ppf((stats.rankdata(p_arr, method="average") - 0.5) / float(n_obs))
+    m_gauss = norm.ppf((stats.rankdata(m_arr, method="average") - 0.5) / float(n_obs))
+    m_denom = float(m_gauss @ m_gauss)
+    if m_denom <= 0.0 or not np.isfinite(m_denom):
+        return 0.0
+    neutral_p = p_gauss - m_gauss * (float(p_gauss @ m_gauss) / m_denom)
+    t_adj = t_arr * 4.0 if (float(np.min(t_arr)) >= 0.0 and float(np.max(t_arr)) <= 1.0) else t_arr
+    t_centered = t_adj - float(np.mean(t_adj))
+    val = float((t_centered @ neutral_p) / float(n_obs))
+    return val if np.isfinite(val) else 0.0
 
 
 def _compute_single_era_contribution(
@@ -3764,16 +4654,7 @@ def _compute_single_era_contribution(
     p = era_frame["prediction"].to_numpy(dtype=np.float64, copy=False)
     m = era_frame[ref_col_name].to_numpy(dtype=np.float64, copy=False)
     t = era_frame[target_col].to_numpy(dtype=np.float64, copy=False)
-    if len(t) < 2 or _is_constant_1d(p) or _is_constant_1d(m) or _is_constant_1d(t):
-        return 0.0
-    val = float(
-        correlation_contribution(
-            era_frame[["prediction"]],
-            era_frame[ref_col_name].rename("numerai_meta_model"),
-            era_frame[target_col],
-        ).to_numpy(dtype=np.float64)[0]
-    )
-    return val if np.isfinite(val) else 0.0
+    return _compute_era_contribution_from_arrays(p, m, t)
 
 
 def _resolve_era_timestamps(

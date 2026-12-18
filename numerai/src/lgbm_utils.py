@@ -10,6 +10,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -39,8 +40,20 @@ from utils import (
 )
 
 _LGB_DATASET_CACHE: "OrderedDict[str, lgb.Dataset]" = OrderedDict()
+_LGB_DATASET_CACHE_LOCK = threading.Lock()
 _LGB_DATASET_CACHE_MAX = 2
 _LGB_DATASET_CACHE_SUSPENDED: bool = False
+
+
+def configure_lgb_dataset_cache(max_entries: int = 2) -> int:
+    """Configure the thread-safe LRU capacity of `_LGB_DATASET_CACHE`."""
+    global _LGB_DATASET_CACHE_MAX
+    new_max = max(0, int(max_entries))
+    with _LGB_DATASET_CACHE_LOCK:
+        _LGB_DATASET_CACHE_MAX = new_max
+        while len(_LGB_DATASET_CACHE) > _LGB_DATASET_CACHE_MAX:
+            _LGB_DATASET_CACHE.popitem(last=False)
+    return new_max
 
 
 def set_lgb_dataset_cache_suspended(suspended: bool) -> bool:
@@ -52,8 +65,9 @@ def set_lgb_dataset_cache_suspended(suspended: bool) -> bool:
 
 def clear_lgb_dataset_cache() -> int:
     """Clear the cached binned LightGBM training datasets, run GC, and return cleared count."""
-    cleared = len(_LGB_DATASET_CACHE)
-    _LGB_DATASET_CACHE.clear()
+    with _LGB_DATASET_CACHE_LOCK:
+        cleared = len(_LGB_DATASET_CACHE)
+        _LGB_DATASET_CACHE.clear()
     gc.collect()
     return cleared
 
@@ -66,15 +80,19 @@ def make_shared_lgb_datasets(
     *,
     sample_weight: Optional[Any] = None,
     valid_sample_weight: Optional[Any] = None,
+    num_threads: Optional[int] = None,
     **bin_params: Any,
 ) -> Tuple[lgb.Dataset, Optional[lgb.Dataset]]:
     """Construct pre-binned `lgb.Dataset` objects with `free_raw_data=False` and `reference=train_ds` for validation."""
-    params_dict = dict(bin_params) if bin_params else None
+    params_dict: Dict[str, Any] = dict(bin_params) if bin_params else {}
+    if num_threads is not None and int(num_threads) > 0:
+        params_dict["num_threads"] = int(num_threads)
+    effective_params = params_dict if params_dict else None
     train_ds = lgb.Dataset(
         X_train,
         label=y_train,
         weight=sample_weight,
-        params=params_dict,
+        params=effective_params,
         free_raw_data=False,
     )
     train_ds.construct()
@@ -85,7 +103,7 @@ def make_shared_lgb_datasets(
             label=y_valid,
             weight=valid_sample_weight,
             reference=train_ds,
-            params=params_dict,
+            params=effective_params,
             free_raw_data=False,
         )
         valid_ds.construct()
@@ -415,20 +433,31 @@ class LightGBMNumeraiEstimator(BaseNumeraiEstimator):
                 "linear_tree": bool(raw_params.get("linear_tree", False)),
             }
             ds_key = _lgb_dataset_fingerprint(selected_df, target_values, sample_weights, bin_params)
-            if ds_key in _LGB_DATASET_CACHE:
-                _LGB_DATASET_CACHE.move_to_end(ds_key)
-                train_ds = _LGB_DATASET_CACHE[ds_key]
-            else:
-                train_ds, _ = make_shared_lgb_datasets(
+            with _LGB_DATASET_CACHE_LOCK:
+                train_ds = _LGB_DATASET_CACHE.get(ds_key)
+                if train_ds is not None:
+                    _LGB_DATASET_CACHE.move_to_end(ds_key)
+            if train_ds is None:
+                ds_threads = int(n_jobs_val) if (n_jobs_val is not None and int(n_jobs_val) > 0) else None
+                built_ds, _ = make_shared_lgb_datasets(
                     selected_df,
                     target_values,
                     sample_weight=sample_weights,
+                    num_threads=ds_threads,
                     **bin_params,
                 )
-                _LGB_DATASET_CACHE[ds_key] = train_ds
-                _LGB_DATASET_CACHE.move_to_end(ds_key)
-                while len(_LGB_DATASET_CACHE) > _LGB_DATASET_CACHE_MAX:
-                    _LGB_DATASET_CACHE.popitem(last=False)
+                with _LGB_DATASET_CACHE_LOCK:
+                    existing_ds = _LGB_DATASET_CACHE.get(ds_key)
+                    if existing_ds is not None:
+                        _LGB_DATASET_CACHE.move_to_end(ds_key)
+                        train_ds = existing_ds
+                    else:
+                        train_ds = built_ds
+                        if _LGB_DATASET_CACHE_MAX > 0:
+                            _LGB_DATASET_CACHE[ds_key] = train_ds
+                            _LGB_DATASET_CACHE.move_to_end(ds_key)
+                            while len(_LGB_DATASET_CACHE) > _LGB_DATASET_CACHE_MAX:
+                                _LGB_DATASET_CACHE.popitem(last=False)
             booster = lgb.train(
                 params=raw_params,
                 train_set=train_ds,
