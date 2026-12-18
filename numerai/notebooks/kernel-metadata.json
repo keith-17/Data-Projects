@@ -1,0 +1,17 @@
+{
+  "id": "keithmarange/multirocket-medium-37",
+  "title": "multirocket medium 37",
+  "code_file": "multirocket.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "keithmarange/numerai-vadym"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

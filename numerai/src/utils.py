@@ -235,13 +235,26 @@ _TF_BACKEND_CACHE: Dict[str, Any] = {
     "module": None,
 }
 
+TF_GPU_DISABLE_ENV_VAR = "NUMERAI_DISABLE_TF_GPU"
+
+
+def is_tf_gpu_backend_disabled() -> bool:
+    """Return True when `NUMERAI_DISABLE_TF_GPU` is set to a truthy value (`1`, `true`, `yes`, `on`)."""
+    return str(os.environ.get(TF_GPU_DISABLE_ENV_VAR, "")).strip().lower() in ("1", "true", "yes", "on")
+
 
 def get_tf_backend() -> Optional[Any]:
     """Lazily import TensorFlow once per process ONLY when a GPU is available.
 
     On CPU-only environments, returns `None` immediately without importing TensorFlow (avoiding
     ~20s import/CUDA init overhead, extra RAM, and slower CPU dispatch vs. NumPy BLAS).
+
+    Set `NUMERAI_DISABLE_TF_GPU=1` in GPU model notebooks (XGBoost / CatBoost / PyTorch) so TensorFlow
+    never claims VRAM: its BFC allocator does not release memory back to CUDA (even with memory growth),
+    which starves other GPU libraries in the same process. All callers fall back to NumPy.
     """
+    if is_tf_gpu_backend_disabled():
+        return None
     if _TF_BACKEND_CACHE["checked"]:
         return _TF_BACKEND_CACHE["module"]
     _TF_BACKEND_CACHE["checked"] = True
@@ -484,6 +497,68 @@ def _exceeds_memory_budget(
     return bool(breaches_free_floor or breaches_fraction_limit)
 
 
+_MEMORY_GUARD_LOCK = threading.Lock()
+
+
+def get_process_memory_rss_bytes() -> Optional[int]:
+    """Return current process resident set size (RSS) in bytes, or None if unavailable."""
+    try:
+        return int(psutil.Process(os.getpid()).memory_info().rss)
+    except Exception:
+        return None
+
+
+def log_memory_snapshot(label: str, *, quiet: bool = False) -> Dict[str, Optional[float]]:
+    """Capture and optionally print current process RSS and available RAM in GB."""
+    rss_bytes = get_process_memory_rss_bytes()
+    avail_bytes = get_available_memory_bytes()
+    rss_gb = None if rss_bytes is None else float(rss_bytes) / (1024 ** 3)
+    avail_gb = None if avail_bytes is None else float(avail_bytes) / (1024 ** 3)
+    if not quiet:
+        rss_str = f"{rss_gb:.2f} GB" if rss_gb is not None else "n/a"
+        avail_str = f"{avail_gb:.2f} GB" if avail_gb is not None else "n/a"
+        print(f"[MEM | {label}] rss={rss_str} | avail={avail_str}")
+    return {"rss_gb": rss_gb, "avail_gb": avail_gb}
+
+
+def resolve_cv_parallelism(
+    n_rows: int,
+    n_cols: int,
+    *,
+    avail_cpus: Optional[int] = None,
+    avail_memory_bytes: Optional[int] = None,
+    requested_n_jobs: int = -1,
+    n_splits: int = 5,
+    linear_tree: bool = False,
+    bytes_per_cell: float = 4.0,
+    safety_fraction: float = 0.50,
+    min_free_gb: float = 3.0,
+    large_matrix_cell_threshold: int = 250_000 * 500,
+) -> Tuple[int, int]:
+    """Choose RAM-safe `(cv_n_jobs, inner_threads)` for outer CV vs. inner estimator threading."""
+    cpus = max(1, int(avail_cpus if avail_cpus is not None else (os.cpu_count() or 1)))
+    if int(requested_n_jobs) == 1:
+        return 1, 1
+    max_outer = min(2, cpus, max(1, int(n_splits)))
+    if max_outer <= 1:
+        return 1, cpus
+
+    cells = max(0, int(n_rows)) * max(0, int(n_cols))
+    if cells >= int(large_matrix_cell_threshold):
+        return 1, cpus
+
+    effective_bpc = max(float(bytes_per_cell), 12.0 if bool(linear_tree) else 4.0)
+    per_fold_bytes = int(cells * effective_bpc * 2.5)
+    avail_bytes = get_available_memory_bytes() if avail_memory_bytes is None else int(avail_memory_bytes)
+    if avail_bytes is not None and per_fold_bytes > 0:
+        min_free_bytes = int(max(0.0, float(min_free_gb)) * (1024 ** 3))
+        two_fold_bytes = per_fold_bytes * max_outer
+        if (avail_bytes - two_fold_bytes) < min_free_bytes or two_fold_bytes > int(avail_bytes * float(safety_fraction)):
+            return 1, cpus
+
+    return max_outer, max(1, cpus // max_outer)
+
+
 def check_memory_budget(
     estimated_bytes: int,
     *,
@@ -503,26 +578,27 @@ def check_memory_budget(
     minimum_free_gb = float(_MEMORY_GUARD_CONFIG["min_free_gb"] if min_free_gb is None else min_free_gb)
     max_memory_fraction = float(_MEMORY_GUARD_CONFIG["max_fraction"] if max_fraction is None else max_fraction)
     minimum_free_bytes = int(max(0.0, minimum_free_gb) * (1024 ** 3))
-    available_memory_bytes = get_available_memory_bytes()
-    if available_memory_bytes is None:
-        return True
-
-    if _exceeds_memory_budget(estimated_allocation_bytes, available_memory_bytes, minimum_free_bytes, max_memory_fraction):
-        _reclaim_cached_memory()
+    with _MEMORY_GUARD_LOCK:
         available_memory_bytes = get_available_memory_bytes()
         if available_memory_bytes is None:
             return True
+
         if _exceeds_memory_budget(estimated_allocation_bytes, available_memory_bytes, minimum_free_bytes, max_memory_fraction):
-            estimated_allocation_gb = estimated_allocation_bytes / (1024 ** 3)
-            available_memory_gb = available_memory_bytes / (1024 ** 3)
-            context_label = f" [{context}]" if context else ""
-            message = (
-                f"[MEMORY FAIL-SAFE]{context_label} Aborting candidate: estimated allocation "
-                f"{estimated_allocation_gb:.2f} GB exceeds safe budget (available={available_memory_gb:.2f} GB, "
-                f"min_free_gb={minimum_free_gb:.2f} GB, max_fraction={max_memory_fraction:.0%})."
-            )
-            print(message)
-            raise MemoryError(message)
+            _reclaim_cached_memory()
+            available_memory_bytes = get_available_memory_bytes()
+            if available_memory_bytes is None:
+                return True
+            if _exceeds_memory_budget(estimated_allocation_bytes, available_memory_bytes, minimum_free_bytes, max_memory_fraction):
+                estimated_allocation_gb = estimated_allocation_bytes / (1024 ** 3)
+                available_memory_gb = available_memory_bytes / (1024 ** 3)
+                context_label = f" [{context}]" if context else ""
+                message = (
+                    f"[MEMORY FAIL-SAFE]{context_label} Aborting candidate: estimated allocation "
+                    f"{estimated_allocation_gb:.2f} GB exceeds safe budget (available={available_memory_gb:.2f} GB, "
+                    f"min_free_gb={minimum_free_gb:.2f} GB, max_fraction={max_memory_fraction:.0%})."
+                )
+                print(message)
+                raise MemoryError(message)
     return True
 
 
@@ -1553,19 +1629,24 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
             if bool(candidate_mask.any()) and not bool(candidate_mask.all()):
                 fit_mask = candidate_mask
                 use_filter = True
+            elif not bool(candidate_mask.any()):
+                warnings.warn(
+                    f"NumeraiExtractions year_horizon_filter={horizons} matched 0 rows in loaded eras "
+                    f"[{int(era_series.min())}..{int(era_series.max())}]; falling back to all loaded training rows.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         fit_clean_df = clean_df.loc[fit_mask] if use_filter else clean_df
         fit_era_series = (era_series.loc[fit_mask] if use_filter else era_series) if era_series is not None else None
 
         var_thresh = max(0.0, float(self.variance_threshold or 0.0))
         if var_thresh > 0.0:
-            vt_selector = VarianceThreshold(threshold=var_thresh)
-            try:
-                vt_selector.fit(fit_clean_df.to_numpy(dtype=np.float32, copy=False))
-                support_mask = vt_selector.get_support()
-                kept_cols = [col for col, keep in zip(raw_cols, support_mask) if keep] or raw_cols
-            except ValueError:
-                kept_cols = raw_cols
+            col_variances = fit_clean_df.var(axis=0, ddof=0, numeric_only=True)
+            kept_cols = [
+                col for col in raw_cols
+                if col in col_variances.index and np.isfinite(col_variances[col]) and float(col_variances[col]) > var_thresh
+            ] or raw_cols
         else:
             kept_cols = raw_cols
 

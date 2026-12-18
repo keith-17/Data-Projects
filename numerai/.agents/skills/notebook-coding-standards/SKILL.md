@@ -33,3 +33,14 @@ Follow these non-negotiable rules whenever creating, editing, or refactoring any
 
 ## 5. Empty Code Cell After Every Non-Empty Code Cell
 - **ALWAYS** place an empty code cell (`""`) immediately after every non-empty code cell (before the next code cell or markdown/header cell) in `.ipynb` notebooks for visual separation and neatness (matching `baseline.ipynb`, `lightgbm.ipynb`, `minirocket.ipynb`, and `dl.ipynb`).
+
+## 6. Preserve Numerai Recommended Data Types (`int8` / `int32` / `float32`)
+- Numerai intentionally releases quantized `int8` feature datasets to save 4×–8× RAM. **ALWAYS** preserve `int8` for raw quantized features, `int32` for eras and causal index tables, and `float32` for targets whenever possible.
+- Only upcast to `float32`/`float64` on small per-batch chunks or scalar/accumulator statistics, never on the full `(N, C)` or `(N, C, L)` dataset.
+
+## 7. Chunking Strategies & Automatic CPU/GPU Multithreading
+- **Chunking**: Never materialize full `(N, C, L)` sequence tensors or `(N, F)` expanded feature matrices in RAM. Use index-based chunking (`int32` window indices + compact `int8` panel), batched transforms, and streaming/batched fitting (`partial_fit`, batched normal equations, or per-era chunking) so peak RAM remains bounded on Kaggle (30 GB) and local machines.
+- **Automatic Hardware & Thread Detection**: Never hardcode thread counts or assume GPU availability. Automatically detect:
+  - **CPU threads**: `avail_cpus = os.cpu_count() or 1`
+  - **GPU availability**: check `torch.cuda.is_available()` / `tensorflow.config.list_physical_devices("GPU")` (with safe `ImportError` guards) and route GPU-capable ops/estimators accordingly while falling back cleanly to CPU.
+  - **Nested Parallelism Budget**: When running outer CV/search in parallel alongside inner multithreaded estimators (LightGBM, XGBoost, CatBoost, Numba/`sktime`), budget `outer_jobs * inner_threads <= avail_cpus` to prevent thread oversubscription and OOM spikes.

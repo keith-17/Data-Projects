@@ -19,7 +19,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
-from lightgbm import LGBMRegressor
+from lightgbm import LGBMClassifier, LGBMRanker, LGBMRegressor
 
 try:
     import matplotlib.pyplot as plt
@@ -36,8 +36,65 @@ from utils import (
     display_compact_dataframe,
     get_active_fold_start,
     is_cv_time_guard_active,
+    log_memory_snapshot,
     plot_interpretability_share_and_groups,
 )
+from xgb_utils import build_era_ranking_groups, encode_classification_targets
+
+_LGBM_CLASSIFICATION_OBJECTIVES = frozenset(
+    {"classification", "binary", "multiclass", "multiclassova", "softmax", "ova", "ovr"}
+)
+_LGBM_RANKING_OBJECTIVES = frozenset(
+    {"ranking", "ranker", "lambdarank", "rank_xendcg", "xendcg", "xe_ndcg", "xe_ndcg_mart"}
+)
+
+
+def is_lgbm_classification_objective(objective: str) -> bool:
+    """Return True when the requested objective selects LightGBM classification mode."""
+    norm = str(objective or "regression").strip().lower()
+    return norm in _LGBM_CLASSIFICATION_OBJECTIVES
+
+
+def is_lgbm_ranking_objective(objective: str) -> bool:
+    """Return True when the requested objective selects LightGBM Learning-to-Rank mode."""
+    norm = str(objective or "regression").strip().lower()
+    return norm in _LGBM_RANKING_OBJECTIVES
+
+
+def resolve_lgbm_objective(objective: str, n_classes: int) -> str:
+    """Map high-level 'regression'/'classification'/'ranking' or explicit LightGBM objective."""
+    norm = str(objective or "regression").strip()
+    lower = norm.lower()
+    if lower == "classification":
+        return "binary" if n_classes <= 2 else "multiclass"
+    if lower in ("ranking", "ranker"):
+        return "lambdarank"
+    return norm
+
+
+def estimate_lgbm_fit_bytes(
+    n_rows: int,
+    n_cols: int,
+    *,
+    linear_tree: bool = False,
+    reuse_binned_dataset: bool = False,
+    is_classification: bool = False,
+    n_classes: int = 1,
+    is_ranking: bool = False,
+    concurrent_folds: int = 1,
+) -> int:
+    """Estimate peak RAM bytes required for one LightGBM fit (accounting for linear_tree float64 and cached datasets)."""
+    rows = max(0, int(n_rows))
+    cols = max(0, int(n_cols))
+    bytes_per_cell = 12 if bool(linear_tree) else 4
+    if bool(reuse_binned_dataset):
+        bytes_per_cell += 4
+    if bool(is_ranking):
+        bytes_per_cell += 4
+    base_bytes = rows * cols * bytes_per_cell
+    if bool(is_classification) and int(n_classes) > 2:
+        base_bytes += rows * int(n_classes) * 16
+    return int(base_bytes * max(1, int(concurrent_folds)))
 
 _LGB_DATASET_CACHE: "OrderedDict[str, lgb.Dataset]" = OrderedDict()
 _LGB_DATASET_CACHE_LOCK = threading.Lock()
@@ -324,6 +381,17 @@ class LightGBMNumeraiEstimator(BaseNumeraiEstimator):
         if force_col_wise and force_row_wise:
             force_row_wise = False
 
+        is_ranking = is_lgbm_ranking_objective(objective)
+        is_classification = (not is_ranking) and is_lgbm_classification_objective(objective)
+        n_cls = int(getattr(self, "_n_classes_", 0))
+        effective_linear_tree = bool(self.linear_tree)
+        if effective_linear_tree and (is_ranking or (is_classification and n_cls > 2)):
+            print(
+                f"[LightGBM] Disabling linear_tree=True for objective={objective!r} "
+                f"(n_classes={n_cls}): unsupported/unstable in LightGBM; using standard leaves."
+            )
+            effective_linear_tree = False
+
         extra_kwargs: Dict[str, Any] = {
             "max_bin": max(2, int(self.max_bin)),
             "min_data_in_bin": max(1, int(self.min_data_in_bin)),
@@ -331,7 +399,7 @@ class LightGBMNumeraiEstimator(BaseNumeraiEstimator):
             "extra_trees": bool(self.extra_trees),
             "path_smooth": max(0.0, float(self.path_smooth)),
             "max_delta_step": float(self.max_delta_step),
-            "linear_tree": bool(self.linear_tree),
+            "linear_tree": effective_linear_tree,
             "linear_lambda": max(0.0, float(self.linear_lambda)),
             "feature_pre_filter": bool(self.feature_pre_filter),
             "force_col_wise": force_col_wise,
@@ -355,27 +423,35 @@ class LightGBMNumeraiEstimator(BaseNumeraiEstimator):
         elif objective == "fair":
             extra_kwargs["fair_c"] = max(1e-6, float(self.fair_c))
 
-        return LGBMRegressor(
-            boosting_type=boosting,
-            num_leaves=num_leaves,
-            max_depth=max_depth,
-            learning_rate=max(1e-5, float(self.learning_rate)),
-            n_estimators=max(1, int(self.n_estimators)),
-            subsample_for_bin=max(100, int(self.subsample_for_bin)),
-            objective=objective,
-            min_split_gain=max(0.0, float(self.min_split_gain)),
-            min_child_weight=max(0.0, float(self.min_child_weight)),
-            min_child_samples=max(1, int(self.min_child_samples)),
-            subsample=subsample,
-            subsample_freq=subsample_freq,
-            colsample_bytree=colsample_bytree,
-            reg_alpha=max(0.0, float(self.reg_alpha)),
-            reg_lambda=max(0.0, float(self.reg_lambda)),
-            random_state=int(self.random_state),
-            n_jobs=int(self.n_jobs),
-            importance_type=importance_type,
+        common_kwargs: Dict[str, Any] = {
+            "boosting_type": boosting,
+            "num_leaves": num_leaves,
+            "max_depth": max_depth,
+            "learning_rate": max(1e-5, float(self.learning_rate)),
+            "n_estimators": max(1, int(self.n_estimators)),
+            "subsample_for_bin": max(100, int(self.subsample_for_bin)),
+            "objective": objective,
+            "min_split_gain": max(0.0, float(self.min_split_gain)),
+            "min_child_weight": max(0.0, float(self.min_child_weight)),
+            "min_child_samples": max(1, int(self.min_child_samples)),
+            "subsample": subsample,
+            "subsample_freq": subsample_freq,
+            "colsample_bytree": colsample_bytree,
+            "reg_alpha": max(0.0, float(self.reg_alpha)),
+            "reg_lambda": max(0.0, float(self.reg_lambda)),
+            "random_state": int(self.random_state),
+            "n_jobs": int(self.n_jobs),
+            "importance_type": importance_type,
             **extra_kwargs,
-        )
+        }
+        if is_lgbm_ranking_objective(objective):
+            common_kwargs["objective"] = resolve_lgbm_objective(objective, 0)
+            return LGBMRanker(**common_kwargs)
+        if is_lgbm_classification_objective(objective):
+            n_cls = int(getattr(self, "_n_classes_", 0))
+            common_kwargs["objective"] = resolve_lgbm_objective(objective, n_cls)
+            return LGBMClassifier(**common_kwargs)
+        return LGBMRegressor(**common_kwargs)
 
     def fit(
         self,
@@ -407,14 +483,60 @@ class LightGBMNumeraiEstimator(BaseNumeraiEstimator):
         check_time_budget(fit_start_t, context="LightGBMNumeraiEstimator.fit")
         selected_cols = list(self.selected_feature_names_)
         selected_df = features_df if len(selected_cols) == len(features_df.columns) and list(features_df.columns) == selected_cols else features_df[selected_cols]
+        self._is_ranking_ = is_lgbm_ranking_objective(self.objective)
+        self._is_classification_ = (not self._is_ranking_) and is_lgbm_classification_objective(self.objective)
+        self._class_values_ = None
+        self._n_classes_ = 0
+
+        if self._is_classification_:
+            y_cls, class_values = encode_classification_targets(target_values)
+            self._class_values_ = class_values
+            self._n_classes_ = len(class_values)
+
+        effective_linear_tree = bool(self.linear_tree) and not (
+            self._is_ranking_ or (self._is_classification_ and self._n_classes_ > 2)
+        )
+        can_reuse_binned = (
+            bool(self.reuse_binned_dataset)
+            and (not _LGB_DATASET_CACHE_SUSPENDED)
+            and (not effective_linear_tree)
+        )
         check_memory_budget(
-            len(selected_df) * len(selected_cols) * 4,
+            estimate_lgbm_fit_bytes(
+                len(selected_df),
+                len(selected_cols),
+                linear_tree=effective_linear_tree,
+                reuse_binned_dataset=can_reuse_binned,
+                is_classification=self._is_classification_,
+                n_classes=max(1, self._n_classes_),
+                is_ranking=self._is_ranking_,
+            ),
             context="LightGBMNumeraiEstimator.fit",
         )
+        if int(self.verbose) >= 2:
+            log_memory_snapshot(
+                f"LGBM.fit rows={len(selected_df)} cols={len(selected_cols)} "
+                f"obj={self.objective} linear_tree={effective_linear_tree} cache={can_reuse_binned}"
+            )
 
         model = self._build_lgbm_model()
         time_cb = _LightGBMTimeGuardCallback(fit_start_t, context="LightGBMNumeraiEstimator.fit", check_every=10)
-        if bool(self.reuse_binned_dataset) and not _LGB_DATASET_CACHE_SUSPENDED:
+        if self._is_ranking_:
+            order, group_sizes, _ = build_era_ranking_groups(era_values, len(target_values))
+            y_rank, _ = encode_classification_targets(target_values[order])
+            X_rank = selected_df.to_numpy(dtype=np.float32, copy=False)[order]
+            fit_kwargs: Dict[str, Any] = {"group": group_sizes, "callbacks": [time_cb]}
+            if sample_weights is not None:
+                fit_kwargs["sample_weight"] = np.asarray(sample_weights, dtype=np.float64)[order]
+            model.fit(X_rank, y_rank, **fit_kwargs)
+            self.model_ = model
+        elif self._is_classification_:
+            fit_kwargs = {"callbacks": [time_cb]}
+            if sample_weights is not None:
+                fit_kwargs["sample_weight"] = sample_weights
+            model.fit(selected_df, y_cls, **fit_kwargs)
+            self.model_ = model
+        elif can_reuse_binned:
             raw_params = model.get_params()
             num_boost_round = int(raw_params.pop("n_estimators", 200))
             importance_type = str(raw_params.pop("importance_type", "gain") or "gain").strip().lower()
@@ -507,7 +629,17 @@ class LightGBMNumeraiEstimator(BaseNumeraiEstimator):
         features_df, era_values = self._prepare_predict_df(X)
         selected_cols = list(self.selected_feature_names_)
         selected_df = features_df if len(selected_cols) == len(features_df.columns) and list(features_df.columns) == selected_cols else features_df[selected_cols]
-        raw_pred = np.asarray(self.model_.predict(selected_df), dtype=np.float64).ravel()
+        if getattr(self, "_is_classification_", False) and getattr(self, "_class_values_", None) is not None:
+            probs = np.asarray(self.model_.predict_proba(selected_df), dtype=np.float64)
+            class_vals = np.asarray(self._class_values_, dtype=np.float64)
+            if probs.ndim == 2 and probs.shape[1] == len(class_vals):
+                raw_pred = probs @ class_vals
+            elif probs.ndim == 2 and probs.shape[1] == 2 and len(class_vals) == 2:
+                raw_pred = probs[:, 1] * class_vals[1] + probs[:, 0] * class_vals[0]
+            else:
+                raw_pred = np.asarray(self.model_.predict(selected_df), dtype=np.float64).ravel()
+        else:
+            raw_pred = np.asarray(self.model_.predict(selected_df), dtype=np.float64).ravel()
         del selected_df, features_df
         return self._apply_prediction_transform(raw_pred, era_values)
 

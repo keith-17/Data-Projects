@@ -512,6 +512,134 @@ class TestFamilyNotebookParamSpacesAndExecution(unittest.TestCase):
         finally:
             plt.show = orig_show
 
+    def test_xgb_and_catboost_objective_switching(self) -> None:
+        from catboost_utils import (
+            CatBoostNumeraiEstimator,
+            is_catboost_classification_objective,
+            is_catboost_ranking_objective,
+            resolve_catboost_loss_function,
+        )
+        from lgbm_utils import (
+            LightGBMNumeraiEstimator,
+            is_lgbm_classification_objective,
+            is_lgbm_ranking_objective,
+            resolve_lgbm_objective,
+        )
+        from xgb_utils import (
+            XGBoostNumeraiEstimator,
+            build_era_ranking_groups,
+            encode_classification_targets,
+            is_classification_objective,
+            is_ranking_objective,
+            resolve_xgb_objective,
+        )
+
+        # Helper resolution checks across regression / classification / ranking
+        self.assertFalse(is_classification_objective("regression"))
+        self.assertTrue(is_classification_objective("classification"))
+        self.assertTrue(is_ranking_objective("ranking"))
+        self.assertEqual(resolve_xgb_objective("regression", 0), "reg:squarederror")
+        self.assertEqual(resolve_xgb_objective("classification", 2), "binary:logistic")
+        self.assertEqual(resolve_xgb_objective("classification", 5), "multi:softprob")
+        self.assertEqual(resolve_xgb_objective("ranking", 0), "rank:ndcg")
+
+        self.assertFalse(is_catboost_classification_objective("regression"))
+        self.assertTrue(is_catboost_classification_objective("classification"))
+        self.assertTrue(is_catboost_ranking_objective("ranking"))
+        self.assertEqual(resolve_catboost_loss_function("regression", 0), "RMSE")
+        self.assertEqual(resolve_catboost_loss_function("classification", 2), "Logloss")
+        self.assertEqual(resolve_catboost_loss_function("classification", 5), "MultiClass")
+        self.assertEqual(resolve_catboost_loss_function("ranking", 0), "YetiRank")
+
+        self.assertFalse(is_lgbm_classification_objective("regression"))
+        self.assertTrue(is_lgbm_classification_objective("classification"))
+        self.assertTrue(is_lgbm_ranking_objective("ranking"))
+        self.assertEqual(resolve_lgbm_objective("classification", 2), "binary")
+        self.assertEqual(resolve_lgbm_objective("classification", 5), "multiclass")
+        self.assertEqual(resolve_lgbm_objective("ranking", 0), "lambdarank")
+
+        y = np.array([0.0, 0.25, 0.5, 0.75, 1.0, 0.5])
+        y_int, class_vals = encode_classification_targets(y)
+        self.assertEqual(y_int.tolist(), [0, 1, 2, 3, 4, 2])
+        self.assertTrue(np.allclose(class_vals, [0.0, 0.25, 0.5, 0.75, 1.0]))
+
+        order, groups, qid = build_era_ranking_groups(np.array(["0002", "0001", "0002", "0001", "0001"]), 5)
+        self.assertEqual(groups.tolist(), [3, 2])
+        self.assertEqual(len(order), 5)
+        self.assertEqual(qid.tolist(), [0, 0, 0, 1, 1])
+
+        # Synthetic 100-row / 5-era smoke test across all 3 estimators x all 3 objectives
+        rng = np.random.default_rng(42)
+        n_rows = 100
+        eras = np.repeat(["0001", "0002", "0003", "0004", "0005"], 20)
+        X_df = pd.DataFrame(
+            {
+                "era": eras,
+                "f0": rng.normal(size=n_rows).astype(np.float32),
+                "f1": rng.normal(size=n_rows).astype(np.float32),
+                "f2": rng.normal(size=n_rows).astype(np.float32),
+                "f3": rng.normal(size=n_rows).astype(np.float32),
+            }
+        )
+        y_series = pd.Series(rng.choice([0.0, 0.25, 0.5, 0.75, 1.0], size=n_rows), name="target")
+
+        for obj in ("regression", "classification", "ranking"):
+            lgbm_est = LightGBMNumeraiEstimator(
+                objective=obj,
+                n_estimators=10,
+                num_leaves=7,
+                max_depth=3,
+                min_child_samples=5,
+                colsample_bytree=1.0,
+                n_jobs=1,
+                random_state=42,
+            )
+            lgbm_est.fit(X_df, y_series)
+            preds = lgbm_est.predict(X_df)
+            self.assertEqual(preds.shape, (n_rows,))
+            self.assertTrue(np.all(np.isfinite(preds)))
+            self.assertEqual(len(lgbm_est.feature_importances_), 4)
+
+            try:
+                import xgboost  # noqa: F401
+                has_xgb = True
+            except ImportError:
+                has_xgb = False
+            if has_xgb:
+                xgb_est = XGBoostNumeraiEstimator(
+                    objective=obj,
+                    n_estimators=10,
+                    max_depth=3,
+                    colsample_bytree=1.0,
+                    n_jobs=1,
+                    random_state=42,
+                )
+                xgb_est.fit(X_df, y_series)
+                x_preds = xgb_est.predict(X_df)
+                self.assertEqual(x_preds.shape, (n_rows,))
+                self.assertTrue(np.all(np.isfinite(x_preds)))
+                self.assertEqual(len(xgb_est.feature_importances_), 4)
+
+            try:
+                import catboost  # noqa: F401
+                has_cb = True
+            except ImportError:
+                has_cb = False
+            if has_cb:
+                cb_est = CatBoostNumeraiEstimator(
+                    objective=obj,
+                    iterations=10,
+                    depth=3,
+                    rsm=1.0,
+                    thread_count=1,
+                    random_state=42,
+                )
+                cb_est.fit(X_df, y_series)
+                c_preds = cb_est.predict(X_df)
+                self.assertEqual(c_preds.shape, (n_rows,))
+                self.assertTrue(np.all(np.isfinite(c_preds)))
+                self.assertEqual(len(cb_est.feature_importances_), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

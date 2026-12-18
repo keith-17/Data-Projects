@@ -56,6 +56,38 @@ except ImportError:
 _MINIROCKET_KERNEL_TRIPLETS: np.ndarray = np.asarray(list(combinations(range(9), 3)), dtype=np.int64)
 _NUM_BASE_KERNELS: int = len(_MINIROCKET_KERNEL_TRIPLETS)  # 84
 _DEFAULT_RIDGE_CV_ALPHAS: Tuple[float, ...] = (1e-2, 1e-1, 1.0, 10.0, 100.0, 1e3, 1e4, 1e5)
+_LISTNET_TEMPERATURE: float = 0.25
+
+
+def _stable_softmax(logits: np.ndarray) -> np.ndarray:
+    """Compute numerically stable 1-D softmax probabilities."""
+    shifted = logits - float(np.max(logits))
+    exp_vals = np.exp(np.clip(shifted, -60.0, 60.0))
+    denom = float(np.sum(exp_vals))
+    if not np.isfinite(denom) or denom <= 0.0:
+        return np.full_like(logits, 1.0 / max(1, len(logits)), dtype=np.float64)
+    return exp_vals / denom
+
+
+def _compute_era_ranking_score_grad(
+    scores: np.ndarray,
+    y_centered: np.ndarray,
+    y_norm: float,
+    target_probs: Optional[np.ndarray],
+    head: str,
+) -> np.ndarray:
+    """Return analytical gradient dL/d(scores) for per-era ranking heads (`era_corr` or `listnet`)."""
+    if head == "listnet":
+        assert target_probs is not None
+        pred_probs = _stable_softmax(scores)
+        return pred_probs - target_probs
+    s_norm = float(np.linalg.norm(scores))
+    if s_norm <= 1e-12 or y_norm <= 1e-12:
+        return np.zeros_like(scores, dtype=np.float64)
+    y_unit = y_centered / y_norm
+    s_unit = scores / s_norm
+    corr_val = float(np.dot(s_unit, y_unit))
+    return -(y_unit - corr_val * s_unit) / s_norm
 
 
 def _compute_dilations_and_counts(
@@ -881,6 +913,130 @@ class MiniRocketNumeraiEstimator(BaseNumeraiEstimator):
         intercept = float(np.asarray(sgd.intercept_, dtype=np.float64).ravel()[0])
         return coef_std, intercept, mean_x, scale_x, float(self.alpha)
 
+    def _fit_era_ranking_head(
+        self,
+        X_tensor: np.ndarray,
+        y: np.ndarray,
+        sample_weights: Optional[np.ndarray],
+        era_values: Optional[np.ndarray],
+        *,
+        head: str,
+    ) -> Tuple[np.ndarray, float, np.ndarray, np.ndarray, float]:
+        """Era-batched linear ranking head (`era_corr` Pearson/cosine or `listnet` softmax cross-entropy)."""
+        n_rows = X_tensor.shape[0]
+        bs = max(256, int(self.batch_size))
+        y_f64 = np.asarray(y, dtype=np.float64).ravel()
+        w_f64 = (
+            np.asarray(sample_weights, dtype=np.float64).ravel()
+            if sample_weights is not None
+            else None
+        )
+
+        # Pass 1: feature mean/std (streaming, OOM-safe)
+        sum_x: Optional[np.ndarray] = None
+        sum_x2: Optional[np.ndarray] = None
+        for start in range(0, n_rows, bs):
+            check_time_budget(None, context="MiniRocketNumeraiEstimator._fit_era_ranking_head[pass1]")
+            end = min(n_rows, start + bs)
+            Z = self._transform_batch(X_tensor[start:end]).astype(np.float64, copy=False)
+            if sum_x is None:
+                sum_x = np.zeros(Z.shape[1], dtype=np.float64)
+                sum_x2 = np.zeros(Z.shape[1], dtype=np.float64)
+            sum_x += Z.sum(axis=0)
+            sum_x2 += (Z * Z).sum(axis=0)
+            del Z
+
+        assert sum_x is not None and sum_x2 is not None
+        n_feat = len(sum_x)
+        mean_x = sum_x / max(float(n_rows), 1.0)
+        var_x = np.maximum(0.0, (sum_x2 / max(float(n_rows), 1.0)) - mean_x * mean_x)
+        scale_x = (
+            np.where(var_x > 1e-12, np.sqrt(var_x), 1.0)
+            if bool(self.standardize_features)
+            else np.ones_like(mean_x)
+        )
+
+        # Group row indices by era (fallback to contiguous chunks if no era vector)
+        era_groups: List[np.ndarray] = []
+        if era_values is not None and len(era_values) == n_rows:
+            era_arr = np.asarray(era_values)
+            for era_id in pd.unique(era_arr):
+                idx_e = np.flatnonzero(era_arr == era_id)
+                if len(idx_e) >= 2:
+                    era_groups.append(idx_e)
+        if not era_groups:
+            for start in range(0, n_rows, bs):
+                idx_e = np.arange(start, min(n_rows, start + bs), dtype=np.int64)
+                if len(idx_e) >= 2:
+                    era_groups.append(idx_e)
+
+        # Precompute per-era target statistics and weights
+        era_targets: List[Tuple[np.ndarray, float, Optional[np.ndarray], float]] = []
+        for idx_e in era_groups:
+            ye = y_f64[idx_e]
+            ye_c = ye - float(np.mean(ye))
+            ye_norm = float(np.linalg.norm(ye_c))
+            t_probs = _stable_softmax(ye_c / _LISTNET_TEMPERATURE) if head == "listnet" else None
+            ew = float(np.mean(w_f64[idx_e])) if w_f64 is not None else 1.0
+            era_targets.append((ye_c, ye_norm, t_probs, max(0.0, ew)))
+
+        total_ew = sum(t[3] for t in era_targets)
+        norm_ew = total_ew / max(len(era_targets), 1) if total_ew > 0.0 else 1.0
+
+        # Warm-start weight vector from era-centered correlation direction + Adam optimization
+        w_vec = np.zeros(n_feat, dtype=np.float64)
+        m_adam = np.zeros(n_feat, dtype=np.float64)
+        v_adam = np.zeros(n_feat, dtype=np.float64)
+        l2_reg = max(1e-7, float(self.alpha))
+        n_epochs = 6
+        base_lr = 0.01
+        beta1 = 0.9
+        beta2 = 0.999
+        eps_adam = 1e-8
+        step = 0
+        rng_rank = np.random.default_rng(int(self.random_state))
+        n_eras = len(era_groups)
+
+        for epoch in range(n_epochs):
+            era_order = rng_rank.permutation(n_eras)
+            # Cosine decay from base_lr down to 0.1 * base_lr
+            lr = base_lr * (0.1 + 0.9 * 0.5 * (1.0 + float(np.cos(np.pi * epoch / max(1, n_epochs)))))
+            for pos in era_order:
+                check_time_budget(None, context="MiniRocketNumeraiEstimator._fit_era_ranking_head[adam]")
+                idx_e = era_groups[int(pos)]
+                ye_c, ye_norm, t_probs, ew = era_targets[int(pos)]
+                if ye_norm <= 1e-12:
+                    continue
+                Z_e = self._transform_batch(X_tensor[idx_e]).astype(np.float64, copy=False)
+                Z_std = (Z_e - mean_x) / scale_x
+                Z_c = Z_std - Z_std.mean(axis=0, keepdims=True)
+                del Z_e, Z_std
+
+                if step == 0 and float(np.linalg.norm(w_vec)) <= 1e-12:
+                    init_dir = Z_c.T @ (ye_c / ye_norm)
+                    init_norm = float(np.linalg.norm(init_dir))
+                    if np.isfinite(init_norm) and init_norm > 1e-12:
+                        w_vec = (init_dir / init_norm) * 0.1
+
+                scores = Z_c @ w_vec
+                grad_s = _compute_era_ranking_score_grad(scores, ye_c, ye_norm, t_probs, head)
+                era_scale = ew / max(norm_ew, 1e-12)
+                grad_w = (Z_c.T @ grad_s) * era_scale + l2_reg * w_vec
+                del Z_c
+
+                if not np.all(np.isfinite(grad_w)):
+                    continue
+                step += 1
+                m_adam = beta1 * m_adam + (1.0 - beta1) * grad_w
+                v_adam = beta2 * v_adam + (1.0 - beta2) * (grad_w * grad_w)
+                m_hat = m_adam / (1.0 - beta1**step)
+                v_hat = v_adam / (1.0 - beta2**step)
+                w_vec = w_vec - lr * m_hat / (np.sqrt(v_hat) + eps_adam)
+
+        coef_std = np.where(np.isfinite(w_vec), w_vec, 0.0)
+        intercept = float(np.mean(y_f64))
+        return coef_std, intercept, mean_x, scale_x, float(self.alpha)
+
     def fit(
         self,
         X: Any,
@@ -962,15 +1118,19 @@ class MiniRocketNumeraiEstimator(BaseNumeraiEstimator):
         self.rocket_ = rocket
 
         head = str(_decode_structured(self.head_type) or "ridge_cv").strip().lower()
-        if head not in ("ridge_cv", "ridge", "sgd_elasticnet", "sgd_huber"):
+        if head not in ("ridge_cv", "ridge", "sgd_elasticnet", "sgd_huber", "era_corr", "listnet"):
             raise ValueError(
-                f"Unsupported head_type '{self.head_type}'; use 'ridge_cv', 'ridge', 'sgd_elasticnet', or 'sgd_huber'."
+                f"Unsupported head_type '{self.head_type}'; use 'ridge_cv', 'ridge', 'sgd_elasticnet', 'sgd_huber', 'era_corr', or 'listnet'."
             )
         self.active_head_type_ = head
 
         if head in ("ridge_cv", "ridge"):
             coef_std, intercept, mean_x, scale_x, chosen_alpha = self._fit_batched_ridge(
                 X_tensor, target_values, sample_weights, use_gcv=(head == "ridge_cv")
+            )
+        elif head in ("era_corr", "listnet"):
+            coef_std, intercept, mean_x, scale_x, chosen_alpha = self._fit_era_ranking_head(
+                X_tensor, target_values, sample_weights, era_values, head=head
             )
         else:
             coef_std, intercept, mean_x, scale_x, chosen_alpha = self._fit_batched_sgd(

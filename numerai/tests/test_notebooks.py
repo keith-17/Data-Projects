@@ -13,6 +13,7 @@ import re
 import tempfile
 import time
 import unittest
+import warnings
 from functools import partial
 from pathlib import Path
 from unittest import mock
@@ -125,6 +126,8 @@ import visual_utils
 UNITY_NOTEBOOKS = (
     "baseline.ipynb",
     "lightgbm.ipynb",
+    "xgboost.ipynb",
+    "catboost.ipynb",
     "minirocket.ipynb",
     "dl.ipynb",
     "linear_models.ipynb",
@@ -653,6 +656,8 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
                         "### 5C. Optional Community Companion: `numereval` (Council of Elders)",
                     ),
                     "lightgbm.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
+                    "xgboost.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
+                    "catboost.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
                     "minirocket.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
                     "dl.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
                     "linear_models.ipynb": STANDARD_DL_STYLE_ANALYSIS_SECTIONS,
@@ -691,6 +696,8 @@ class TestNotebookStructureAndStandards(unittest.TestCase):
                 "run_baseline",
             ) + shared_analysis_symbols,
             "lightgbm.ipynb": ("LightGBMNumeraiEstimator",) + shared_analysis_symbols,
+            "xgboost.ipynb": ("XGBoostNumeraiEstimator",) + shared_analysis_symbols,
+            "catboost.ipynb": ("CatBoostNumeraiEstimator",) + shared_analysis_symbols,
             "minirocket.ipynb": ("MiniRocketNumeraiEstimator",) + shared_analysis_symbols,
             "dl.ipynb": (
                 "MLPNumeraiEstimator",
@@ -1246,6 +1253,90 @@ class TestLightGBMNotebookUtils(unittest.TestCase):
             clear_lgb_dataset_cache()
             clear_extraction_cache()
             reset_cv_metric_log()
+
+    def test_lgbm_memory_estimator_cache_bypass_and_linear_tree_guard(self) -> None:
+        """Verify memory byte scaling, linear_tree cache bypass, and safe fallback for ranking/multiclass."""
+        base_bytes = lgbm_utils.estimate_lgbm_fit_bytes(10_000, 100)
+        lin_bytes = lgbm_utils.estimate_lgbm_fit_bytes(10_000, 100, linear_tree=True)
+        cached_bytes = lgbm_utils.estimate_lgbm_fit_bytes(10_000, 100, reuse_binned_dataset=True)
+        two_fold_bytes = lgbm_utils.estimate_lgbm_fit_bytes(10_000, 100, concurrent_folds=2)
+        self.assertGreater(lin_bytes, base_bytes)
+        self.assertGreater(cached_bytes, base_bytes)
+        self.assertEqual(two_fold_bytes, 2 * base_bytes)
+
+        X_tr = self.train_df[self.input_cols].reset_index(drop=True)
+        y_tr = self.train_df["target"].astype(np.float32).reset_index(drop=True)
+        clear_lgb_dataset_cache()
+        try:
+            est_lin = LightGBMNumeraiEstimator(
+                extractor=NumeraiExtractions(top_k=6),
+                n_estimators=6,
+                num_leaves=7,
+                max_depth=3,
+                min_child_samples=5,
+                linear_tree=True,
+                reuse_binned_dataset=True,
+                n_jobs=1,
+                random_state=42,
+                lgbm_verbosity=-1,
+            )
+            est_lin.fit(X_tr, y_tr)
+            self.assertEqual(len(lgbm_utils._LGB_DATASET_CACHE), 0)
+
+            for obj in ("classification", "ranking"):
+                est_nonreg = LightGBMNumeraiEstimator(
+                    extractor=NumeraiExtractions(top_k=6),
+                    objective=obj,
+                    n_estimators=6,
+                    num_leaves=7,
+                    max_depth=3,
+                    min_child_samples=5,
+                    linear_tree=True,
+                    n_jobs=1,
+                    random_state=42,
+                    lgbm_verbosity=-1,
+                )
+                est_nonreg.fit(X_tr, y_tr)
+                preds = est_nonreg.predict(X_tr)
+                self.assertEqual(preds.shape, (len(X_tr),))
+                self.assertTrue(np.all(np.isfinite(preds)))
+        finally:
+            clear_lgb_dataset_cache()
+
+    def test_resolve_cv_parallelism_and_variance_threshold_memory_safety(self) -> None:
+        """Verify resolve_cv_parallelism scales down on large matrices/tight RAM and column-wise variance matches."""
+        cv_small, inner_small = utils_mod.resolve_cv_parallelism(
+            20_000, 100, avail_cpus=4, avail_memory_bytes=30 * (1024 ** 3), requested_n_jobs=-1, n_splits=5
+        )
+        self.assertEqual((cv_small, inner_small), (2, 2))
+
+        cv_large, inner_large = utils_mod.resolve_cv_parallelism(
+            965_000, 1040, avail_cpus=4, avail_memory_bytes=30 * (1024 ** 3), requested_n_jobs=-1, n_splits=5
+        )
+        self.assertEqual((cv_large, inner_large), (1, 4))
+
+        cv_tight, inner_tight = utils_mod.resolve_cv_parallelism(
+            50_000, 200, avail_cpus=4, avail_memory_bytes=1 * (1024 ** 3), requested_n_jobs=-1, n_splits=5
+        )
+        self.assertEqual((cv_tight, inner_tight), (1, 4))
+
+        snap = utils_mod.log_memory_snapshot("unit-test", quiet=True)
+        self.assertIn("rss_gb", snap)
+        self.assertIn("avail_gb", snap)
+
+        X_tr = self.train_df[self.input_cols].reset_index(drop=True)
+        X_tr["feature_const_zero"] = np.int8(2)
+        y_tr = self.train_df["target"].astype(np.float32).reset_index(drop=True)
+        ext = NumeraiExtractions(variance_threshold=0.02, correlation_method=None)
+        ext.fit(X_tr, y_tr)
+        self.assertNotIn("feature_const_zero", ext.selected_feature_names_)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ext_noop = NumeraiExtractions(year_horizon_filter=(99,), correlation_method=None)
+            ext_noop.fit(X_tr, y_tr)
+            self.assertTrue(any("year_horizon_filter" in str(w.message) for w in caught))
+
 
 
 class TestMiniRocketNotebookUtils(unittest.TestCase):
