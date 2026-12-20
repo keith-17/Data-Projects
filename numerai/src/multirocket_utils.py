@@ -430,7 +430,10 @@ class MultiRocketNumeraiEstimator(BaseNumeraiEstimator):
                 del Z
             diag_reg = float(self.alpha) if float(self.alpha) > 0.0 else 1e-6
             XtX.flat[:: n_feats + 1] += diag_reg
-            w = np.linalg.solve(XtX, Xty)
+            try:
+                w = np.linalg.solve(XtX, Xty)
+            except np.linalg.LinAlgError:
+                w = np.linalg.lstsq(XtX, Xty, rcond=None)[0]
             self.coef_ = np.where(np.isfinite(w), w, 0.0)
             self.intercept_ = y_mean
             self.linear_head_ = None

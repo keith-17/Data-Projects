@@ -41,6 +41,7 @@ from utils import (
     get_active_fold_start,
     is_cv_time_guard_active,
     plot_interpretability_share_and_groups,
+    release_process_memory,
 )
 from xgb_utils import build_era_ranking_groups, encode_classification_targets
 
@@ -251,30 +252,42 @@ class CatBoostNumeraiEstimator(BaseNumeraiEstimator):
         features_df, X_mat, target_values, _, sample_weights, era_values = self._prepare_fit_inputs(
             X, y, sample_weight=sample_weight, eras=eras, return_matrix=True
         )
+        del features_df
         check_time_budget(fit_start_t, context="CatBoostNumeraiEstimator.fit")
         selected_cols = list(self.selected_feature_names_)
-        X_arr = np.asarray(X_mat, dtype=np.float32)
-        check_memory_budget(int(X_arr.nbytes), context="CatBoostNumeraiEstimator.fit")
 
         self._is_ranking_ = is_catboost_ranking_objective(self.objective)
         self._is_classification_ = (not self._is_ranking_) and is_catboost_classification_objective(self.objective)
+        needs_bias = self.bias_correction not in (None, False, "None", "none", "")
+        rank_order: Optional[np.ndarray] = None
 
         if self._is_ranking_:
             self._class_values_ = None
-            order, _, sorted_qid = build_era_ranking_groups(era_values, len(target_values))
+            rank_order, _, sorted_qid = build_era_ranking_groups(era_values, len(target_values))
+            # Reorder compact int8 matrix BEFORE upcasting to float32 to avoid a second full float32 copy
+            X_arr = np.asarray(X_mat[rank_order], dtype=np.float32)
+            del X_mat
+            check_memory_budget(int(X_arr.nbytes), context="CatBoostNumeraiEstimator.fit")
             loss_fn = resolve_catboost_loss_function(self.objective, 0)
             cb_kwargs = self._build_catboost_kwargs(loss_fn)
             self.model_ = CatBoostRanker(**cb_kwargs)
-            w_sorted = np.asarray(sample_weights, dtype=np.float64)[order] if sample_weights is not None else None
+            w_sorted = np.asarray(sample_weights, dtype=np.float64)[rank_order] if sample_weights is not None else None
             train_pool = Pool(
-                data=X_arr[order],
-                label=target_values[order],
+                data=X_arr,
+                label=target_values[rank_order],
                 group_id=sorted_qid,
                 weight=w_sorted,
             )
+            if not needs_bias:
+                del X_arr
+                X_arr = None
             self.model_.fit(train_pool)
             imp = np.asarray(self.model_.get_feature_importance(data=train_pool), dtype=np.float64)
+            del train_pool
         elif self._is_classification_:
+            X_arr = np.asarray(X_mat, dtype=np.float32)
+            del X_mat
+            check_memory_budget(int(X_arr.nbytes), context="CatBoostNumeraiEstimator.fit")
             y_fit, class_values = encode_classification_targets(target_values)
             self._class_values_ = class_values
             loss_fn = resolve_catboost_loss_function(self.objective, len(class_values))
@@ -286,6 +299,9 @@ class CatBoostNumeraiEstimator(BaseNumeraiEstimator):
             self.model_.fit(X_arr, y_fit, **fit_kwargs)
             imp = np.asarray(self.model_.get_feature_importance(), dtype=np.float64)
         else:
+            X_arr = np.asarray(X_mat, dtype=np.float32)
+            del X_mat
+            check_memory_budget(int(X_arr.nbytes), context="CatBoostNumeraiEstimator.fit")
             self._class_values_ = None
             loss_fn = resolve_catboost_loss_function(self.objective, 0)
             cb_kwargs = self._build_catboost_kwargs(loss_fn)
@@ -310,14 +326,18 @@ class CatBoostNumeraiEstimator(BaseNumeraiEstimator):
             .reset_index(drop=True)
         )
 
-        if self.bias_correction not in (None, False, "None", "none", ""):
+        if needs_bias and X_arr is not None:
             raw_train_pred = self._predict_raw_matrix(X_arr)
-            self._fit_bias_correction(target_values, raw_train_pred, era_values)
+            if rank_order is not None:
+                self._fit_bias_correction(target_values[rank_order], raw_train_pred, era_values[rank_order])
+            else:
+                self._fit_bias_correction(target_values, raw_train_pred, era_values)
             del raw_train_pred
         else:
             self.learned_bias_offset_ = 0.0
 
-        del features_df
+        del X_arr
+        release_process_memory()
         return self
 
     def _predict_raw_matrix(self, X_mat: np.ndarray) -> np.ndarray:

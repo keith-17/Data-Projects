@@ -40,6 +40,7 @@ from utils import (
     get_active_fold_start,
     is_cv_time_guard_active,
     plot_interpretability_share_and_groups,
+    release_process_memory,
 )
 
 _CLASSIFICATION_OBJECTIVES = frozenset(
@@ -306,33 +307,40 @@ class XGBoostNumeraiEstimator(BaseNumeraiEstimator):
         features_df, X_mat, target_values, _, sample_weights, era_values = self._prepare_fit_inputs(
             X, y, sample_weight=sample_weight, eras=eras, return_matrix=True
         )
+        del features_df
         check_time_budget(fit_start_t, context="XGBoostNumeraiEstimator.fit")
         selected_cols = list(self.selected_feature_names_)
-        X_arr = np.asarray(X_mat, dtype=np.float32)
-        check_memory_budget(int(X_arr.nbytes), context="XGBoostNumeraiEstimator.fit")
 
         self._is_ranking_ = is_ranking_objective(self.objective)
         self._is_classification_ = (not self._is_ranking_) and is_classification_objective(self.objective)
+        rank_order: Optional[np.ndarray] = None
 
         if self._is_ranking_:
             self._class_values_ = None
-            order, _, sorted_qid = build_era_ranking_groups(era_values, len(target_values))
-            y_rank, _ = encode_classification_targets(target_values[order])
+            rank_order, _, sorted_qid = build_era_ranking_groups(era_values, len(target_values))
+            # Reorder compact int8 matrix BEFORE upcasting to float32 to avoid a second full float32 copy
+            X_arr = np.asarray(X_mat[rank_order], dtype=np.float32)
+            del X_mat
+            check_memory_budget(int(X_arr.nbytes), context="XGBoostNumeraiEstimator.fit")
+            y_rank, _ = encode_classification_targets(target_values[rank_order])
             resolved_obj = resolve_xgb_objective(self.objective, 0)
             xgb_kwargs = self._build_xgb_kwargs(resolved_obj)
             self.model_ = XGBRanker(**xgb_kwargs)
             fit_kwargs: Dict[str, Any] = {"qid": sorted_qid}
             if sample_weights is not None:
                 # Per-group weights for XGBRanker: mean weight per era group
-                w_sorted = np.asarray(sample_weights, dtype=np.float64)[order]
+                w_sorted = np.asarray(sample_weights, dtype=np.float64)[rank_order]
                 _, first_idx, counts = np.unique(sorted_qid, return_index=True, return_counts=True)
                 group_weights = np.array(
                     [float(np.mean(w_sorted[idx : idx + cnt])) for idx, cnt in zip(first_idx, counts)],
                     dtype=np.float64,
                 )
                 fit_kwargs["sample_weight"] = group_weights
-            self.model_.fit(X_arr[order], y_rank, **fit_kwargs)
+            self.model_.fit(X_arr, y_rank, **fit_kwargs)
         elif self._is_classification_:
+            X_arr = np.asarray(X_mat, dtype=np.float32)
+            del X_mat
+            check_memory_budget(int(X_arr.nbytes), context="XGBoostNumeraiEstimator.fit")
             y_fit, class_values = encode_classification_targets(target_values)
             self._class_values_ = class_values
             resolved_obj = resolve_xgb_objective(self.objective, len(class_values))
@@ -343,6 +351,9 @@ class XGBoostNumeraiEstimator(BaseNumeraiEstimator):
                 fit_kwargs["sample_weight"] = sample_weights
             self.model_.fit(X_arr, y_fit, **fit_kwargs)
         else:
+            X_arr = np.asarray(X_mat, dtype=np.float32)
+            del X_mat
+            check_memory_budget(int(X_arr.nbytes), context="XGBoostNumeraiEstimator.fit")
             self._class_values_ = None
             resolved_obj = resolve_xgb_objective(self.objective, 0)
             xgb_kwargs = self._build_xgb_kwargs(resolved_obj)
@@ -369,12 +380,16 @@ class XGBoostNumeraiEstimator(BaseNumeraiEstimator):
 
         if self.bias_correction not in (None, False, "None", "none", ""):
             raw_train_pred = self._predict_raw_matrix(X_arr)
-            self._fit_bias_correction(target_values, raw_train_pred, era_values)
+            if rank_order is not None:
+                self._fit_bias_correction(target_values[rank_order], raw_train_pred, era_values[rank_order])
+            else:
+                self._fit_bias_correction(target_values, raw_train_pred, era_values)
             del raw_train_pred
         else:
             self.learned_bias_offset_ = 0.0
 
-        del features_df
+        del X_arr
+        release_process_memory()
         return self
 
     def _predict_chunk_raw(self, X_chunk: np.ndarray) -> np.ndarray:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import functools
 import gc
 import hashlib
@@ -65,6 +67,10 @@ try:
     import threadpoolctl as _threadpoolctl_mod
 except ImportError:
     _threadpoolctl_mod = None
+try:
+    import numba as _numba_mod
+except ImportError:
+    _numba_mod = None
 from scipy import special, stats
 from scipy.stats import norm, spearmanr
 from sklearn.base import BaseEstimator, TransformerMixin, clone
@@ -821,16 +827,23 @@ def _fill_missing_features(
     return numeric_df.astype(np.float32, copy=False).fillna(col_defaults).fillna(np.float32(2.0)), col_defaults
 
 
-def drop_constant_dims(space: Mapping[str, Any], pipeline: Any) -> Dict[str, Any]:
-    """Pin any single-category search dimension onto `pipeline` and remove it from the active Bayesian search space."""
-    active: Dict[str, Any] = {}
+def extract_pinned_params(space: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return decoded `{param: value}` pairs for every single-category dimension in `space`."""
     pinned: Dict[str, Any] = {}
     for key, dim in space.items():
         if hasattr(dim, "categories") and len(dim.categories) == 1:
             pinned[key] = _decode_structured(dim.categories[0])
         elif isinstance(dim, (list, tuple)) and len(dim) == 1:
             pinned[key] = _decode_structured(dim[0])
-        else:
+    return pinned
+
+
+def drop_constant_dims(space: Mapping[str, Any], pipeline: Any) -> Dict[str, Any]:
+    """Pin any single-category search dimension onto `pipeline` and remove it from the active Bayesian search space."""
+    active: Dict[str, Any] = {}
+    pinned = extract_pinned_params(space)
+    for key, dim in space.items():
+        if key not in pinned:
             active[key] = dim
     if pinned and pipeline is not None:
         pipeline.set_params(**pinned)
@@ -1043,7 +1056,13 @@ def _pandas_mean_corr_vectorized(
 
     result = np.zeros(n_cols, dtype=np.float64)
     col_names = list(X.columns) if is_df else None
-    tf_mod = get_tf_backend() if (n_rows * n_cols >= 100_000) else None
+    # Bound per-chunk working set (~250 MB in float64) so 4 concurrent correlation workers never exceed ~2 GB total
+    chunk_size = max(8, min(64, int(256_000_000 // max(1, n_rows * 16))))
+    tf_mod = (
+        get_tf_backend()
+        if (n_rows * n_cols >= 100_000 and os.environ.get("NUMERAI_DISABLE_TF_GPU") != "1")
+        else None
+    )
 
     if tf_mod is not None:
         n_eras = len(starts)
@@ -1052,7 +1071,6 @@ def _pandas_mean_corr_vectorized(
         counts_t = tf_mod.constant(counts.astype(np.float64), dtype=tf_mod.float64)[:, None]
         y_c_t = tf_mod.constant(y_centered, dtype=tf_mod.float64)[:, None]
         y_ss_t = tf_mod.constant(y_ss, dtype=tf_mod.float64)[:, None]
-        chunk_size = 512
         for c0 in range(0, n_cols, chunk_size):
             c1 = min(n_cols, c0 + chunk_size)
             if is_df and col_names is not None:
@@ -1060,6 +1078,7 @@ def _pandas_mean_corr_vectorized(
             else:
                 x_chunk = np.asarray(X[:, c0:c1], dtype=np.float64)
             x_sorted_t = tf_mod.constant(x_chunk[order], dtype=tf_mod.float64)
+            del x_chunk
             x_sum_t = tf_mod.math.unsorted_segment_sum(x_sorted_t, seg_ids_t, n_eras)
             x_mean_t = x_sum_t / counts_t
             x_centered_t = x_sorted_t - tf_mod.gather(x_mean_t, seg_ids_t)
@@ -1077,23 +1096,23 @@ def _pandas_mean_corr_vectorized(
         del seg_ids_t, counts_t, y_c_t, y_ss_t
         return result
 
-    chunk_size = 256
     for c0 in range(0, n_cols, chunk_size):
         c1 = min(n_cols, c0 + chunk_size)
         if is_df and col_names is not None:
-            x_chunk = X[col_names[c0:c1]].to_numpy(dtype=np.float64, copy=False)
+            x_sorted = X[col_names[c0:c1]].to_numpy(dtype=np.float64, copy=False)[order]
         else:
-            x_chunk = np.asarray(X[:, c0:c1], dtype=np.float64)
-        x_sorted = x_chunk[order]
+            x_sorted = np.asarray(X[:, c0:c1], dtype=np.float64)[order]
         x_sum = np.add.reduceat(x_sorted, starts, axis=0)
         x_mean = x_sum / counts[:, None]
-        x_centered = x_sorted - np.repeat(x_mean, counts, axis=0)
-        x_ss = np.add.reduceat(x_centered * x_centered, starts, axis=0)
-        xy_cov = np.add.reduceat(x_centered * y_centered[:, None], starts, axis=0)
+        x_sorted -= np.repeat(x_mean, counts, axis=0)
+        x_ss = np.add.reduceat(x_sorted * x_sorted, starts, axis=0)
+        xy_cov = np.add.reduceat(x_sorted * y_centered[:, None], starts, axis=0)
+        del x_sorted
         denom = np.sqrt(x_ss * y_ss[:, None])
         era_corrs = np.divide(xy_cov, denom, out=np.zeros_like(xy_cov), where=denom > 1e-12)
         era_corrs = np.nan_to_num(era_corrs, nan=0.0, posinf=0.0, neginf=0.0)
         result[c0:c1] = era_corrs[valid_era_mask].mean(axis=0)
+        del x_sum, x_mean, x_ss, xy_cov, denom, era_corrs
     return result
 
 
@@ -1464,6 +1483,127 @@ def _extractor_needs_feature_correlations(extractor: "NumeraiExtractions") -> bo
         return True
 
     return False
+
+
+def _row_group_stats_numba_impl(
+    arr: np.ndarray,
+    need_mean: bool,
+    need_std: bool,
+    need_skew: bool,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute row-wise mean, sample std (ddof=1), and unbiased Fisher-Pearson skew directly on compact arrays."""
+    n_rows, n_cols = arr.shape
+    mean_out = np.empty(n_rows, dtype=np.float32) if need_mean else np.empty(0, dtype=np.float32)
+    std_out = np.empty(n_rows, dtype=np.float32) if need_std else np.empty(0, dtype=np.float32)
+    skew_out = np.empty(n_rows, dtype=np.float32) if need_skew else np.empty(0, dtype=np.float32)
+    for i in _numba_mod.prange(n_rows):
+        cnt = 0
+        s1 = 0.0
+        for j in range(n_cols):
+            v = float(arr[i, j])
+            if v == v:
+                s1 += v
+                cnt += 1
+        if cnt == 0:
+            if need_mean:
+                mean_out[i] = np.nan
+            if need_std:
+                std_out[i] = np.nan
+            if need_skew:
+                skew_out[i] = 0.0
+            continue
+        mu = s1 / float(cnt)
+        if need_mean:
+            mean_out[i] = np.float32(mu)
+        if need_std or need_skew:
+            m2 = 0.0
+            m3 = 0.0
+            for j in range(n_cols):
+                v = float(arr[i, j])
+                if v == v:
+                    d = v - mu
+                    d2 = d * d
+                    m2 += d2
+                    if need_skew:
+                        m3 += d2 * d
+            if need_std:
+                std_out[i] = np.float32(np.sqrt(m2 / float(cnt - 1))) if cnt > 1 else np.float32(np.nan)
+            if need_skew:
+                if cnt < 3 or m2 <= 0.0:
+                    skew_out[i] = np.float32(0.0)
+                else:
+                    var_sample = m2 / float(cnt - 1)
+                    denom = (var_sample ** 1.5) * float(cnt - 2)
+                    if denom <= 0.0:
+                        skew_out[i] = np.float32(0.0)
+                    else:
+                        g1 = (float(cnt) / float(cnt - 1)) * (m3 / denom)
+                        skew_out[i] = np.float32(g1) if (g1 == g1) else np.float32(0.0)
+    return mean_out, std_out, skew_out
+
+
+_ROW_GROUP_STATS_NUMBA_KERNEL = (
+    _numba_mod.njit(parallel=True)(_row_group_stats_numba_impl)
+    if _numba_mod is not None
+    else None
+)
+
+
+def compute_row_group_stats_chunked(
+    base_features: pd.DataFrame,
+    grp_cols: Sequence[str],
+    *,
+    need_mean: bool,
+    need_std: bool,
+    need_skew: bool,
+    batch_size: int = 65_536,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """Compute row-wise group mean/std/skew via zero-copy Numba (primary) or 65k-row float32 SciPy (fallback)."""
+    n_rows = len(base_features)
+    cols = list(grp_cols)
+    if n_rows == 0 or not cols:
+        empty = np.empty(0, dtype=np.float32)
+        return (
+            empty if need_mean else None,
+            empty if need_std else None,
+            empty if need_skew else None,
+        )
+
+    if _ROW_GROUP_STATS_NUMBA_KERNEL is not None:
+        try:
+            sub_arr = base_features[cols].to_numpy(copy=False)
+            if sub_arr.ndim == 2 and sub_arr.dtype.kind in ("i", "u", "f"):
+                m_out, s_out, k_out = _ROW_GROUP_STATS_NUMBA_KERNEL(
+                    sub_arr, bool(need_mean), bool(need_std), bool(need_skew)
+                )
+                return (
+                    m_out if need_mean else None,
+                    s_out if need_std else None,
+                    k_out if need_skew else None,
+                )
+        except Exception:
+            pass
+
+    mean_out = np.empty(n_rows, dtype=np.float32) if need_mean else None
+    std_out = np.empty(n_rows, dtype=np.float32) if need_std else None
+    skew_out = np.empty(n_rows, dtype=np.float32) if need_skew else None
+    step = max(1, int(batch_size))
+    sub_view = base_features[cols]
+    for start_r in range(0, n_rows, step):
+        end_r = min(n_rows, start_r + step)
+        chunk_mat = sub_view[start_r:end_r].to_numpy(dtype=np.float32, copy=False)
+        if mean_out is not None:
+            mean_out[start_r:end_r] = np.nanmean(chunk_mat, axis=1)
+        if std_out is not None:
+            std_out[start_r:end_r] = np.nanstd(chunk_mat, axis=1, ddof=1)
+        if skew_out is not None:
+            sk_chunk = np.asarray(
+                stats.skew(chunk_mat, axis=1, bias=False, nan_policy="omit"),
+                dtype=np.float32,
+            )
+            skew_out[start_r:end_r] = np.where(np.isfinite(sk_chunk), sk_chunk, np.float32(0.0))
+        del chunk_mat
+    return mean_out, std_out, skew_out
 
 
 class NumeraiExtractions(TransformerMixin, BaseEstimator):
@@ -1842,20 +1982,30 @@ class NumeraiExtractions(TransformerMixin, BaseEstimator):
         group_stat_tokens = _parse_pipe_tokens(self.basic_group_stats, ("mean", "std", "skew"))
         if not group_stat_tokens:
             return
+        need_mean = "mean" in group_stat_tokens
+        need_std = "std" in group_stat_tokens
+        need_skew = "skew" in group_stat_tokens
         for grp, grp_cols in self._resolve_feature_groups_map().items():
             if is_cv_time_guard_active():
                 check_time_budget(None, context="NumeraiExtractions.transform")
-            sub_mat = base_features[grp_cols]
-            if "mean" in group_stat_tokens:
-                extra_cols[f"feature_{grp}_mean"] = np.clip(np.rint(sub_mat.mean(axis=1)), 0, 4).astype(np.int8)
-            if "std" in group_stat_tokens:
+            row_mean, row_std, row_skew = compute_row_group_stats_chunked(
+                base_features,
+                grp_cols,
+                need_mean=need_mean,
+                need_std=need_std,
+                need_skew=need_skew,
+            )
+            if row_mean is not None:
+                extra_cols[f"feature_{grp}_mean"] = np.clip(np.rint(row_mean), 0, 4).astype(np.int8)
+            if row_std is not None:
                 extra_cols[f"feature_{grp}_std"] = self._quantize_signal(
-                    sub_mat.std(axis=1).to_numpy(), era_vals, f"feature_{grp}_std"
+                    row_std, era_vals, f"feature_{grp}_std"
                 )
-            if "skew" in group_stat_tokens:
+            if row_skew is not None:
                 extra_cols[f"feature_{grp}_skew"] = self._quantize_signal(
-                    sub_mat.skew(axis=1).fillna(0.0).to_numpy(), era_vals, f"feature_{grp}_skew"
+                    row_skew, era_vals, f"feature_{grp}_skew"
                 )
+            del row_mean, row_std, row_skew
 
     def _add_dispersion_columns(
         self,
@@ -2870,6 +3020,20 @@ def max_extractor_lookback(model_obj: Any) -> int:
     return max(wins) if wins else 0
 
 
+def release_process_memory() -> None:
+    """Run Python garbage collection and call glibc malloc_trim(0) on Linux to return freed arenas to the OS."""
+    gc.collect()
+    try:
+        libc_name = ctypes.util.find_library("c")
+        if libc_name:
+            libc = ctypes.CDLL(libc_name)
+            trim_fn = getattr(libc, "malloc_trim", None)
+            if trim_fn is not None:
+                trim_fn(0)
+    except Exception:
+        pass
+
+
 def _get_available_ram_gb() -> Optional[float]:
     """Return currently available container/system RAM in GiB via `get_available_memory_bytes`."""
     available_bytes = get_available_memory_bytes()
@@ -2895,14 +3059,13 @@ def _compute_ram_budgeted_wf_jobs(
     if avail_gb is None or avail_gb <= 0.0:
         return cap
     n_feat_eff = max(1, int(n_features))
-    work_bytes = 8 if n_feat_eff > 300 else 4
     est = estimate_chunk_memory_floor_gb(
         n_rows=max(1, int(n_rows)),
         n_features=n_feat_eff,
         input_dtype_bytes=1,
-        work_dtype_bytes=work_bytes,
-        copy_multiplier=2.5,
-        overhead_gb=2.0,
+        work_dtype_bytes=4,
+        copy_multiplier=2.0,
+        overhead_gb=1.5,
     )
     per_worker_gb = max(1.0, float(est["projected_peak_gb"]))
     budget_gb = float(avail_gb) * float(safety_fraction)
@@ -2974,7 +3137,8 @@ def walk_forward_predict(
     base_params = estimator.get_params(deep=True)
     has_inner_threads = ("estimator__lgbm_n_jobs" in base_params) or ("lgbm_n_jobs" in base_params) or ("estimator__n_jobs" in base_params) or ("n_jobs" in base_params)
     n_feat_wf = X_train.shape[1] if hasattr(X_train, "shape") and len(X_train.shape) > 1 else 1
-    worst_case_wf_rows = max(1, len(X_train) + n_val_total)
+    eff_val_fit_rows = int(np.ceil(float(n_val_total) / float(max(1, stride))))
+    worst_case_wf_rows = max(1, len(X_train) + eff_val_fit_rows)
     eff_wf_jobs = _compute_ram_budgeted_wf_jobs(
         req_jobs,
         worst_case_wf_rows,
@@ -3020,9 +3184,9 @@ def walk_forward_predict(
                         n_rows=worst_case_wf_rows,
                         n_features=n_feat,
                         input_dtype_bytes=1,
-                        work_dtype_bytes=8 if n_feat > 300 else 4,
-                        copy_multiplier=2.5,
-                        overhead_gb=2.0,
+                        work_dtype_bytes=4,
+                        copy_multiplier=2.0,
+                        overhead_gb=1.5,
                     )["projected_peak_gb"]
                 ),
             )

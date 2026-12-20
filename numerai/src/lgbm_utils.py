@@ -97,6 +97,27 @@ def estimate_lgbm_fit_bytes(
     return int(base_bytes * max(1, int(concurrent_folds)))
 
 _LGB_DATASET_CACHE: "OrderedDict[str, lgb.Dataset]" = OrderedDict()
+_LGBM_GPU_DEVICE_CACHE: Optional[str] = None
+
+
+def _detect_lgbm_gpu_device() -> str:
+    """Probe LightGBM GPU/OpenCL support once and cache `'gpu'` or `'cpu'`."""
+    global _LGBM_GPU_DEVICE_CACHE
+    if _LGBM_GPU_DEVICE_CACHE is not None:
+        return _LGBM_GPU_DEVICE_CACHE
+    try:
+        x_probe = np.array([[0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [0.2, 0.8]], dtype=np.float32)
+        y_probe = np.array([0.0, 1.0, 0.5, 0.25], dtype=np.float32)
+        ds_probe = lgb.Dataset(x_probe, label=y_probe, params={"verbosity": -1})
+        lgb.train(
+            params={"objective": "regression", "device": "gpu", "verbosity": -1, "min_data_in_leaf": 1},
+            train_set=ds_probe,
+            num_boost_round=1,
+        )
+        _LGBM_GPU_DEVICE_CACHE = "gpu"
+    except Exception:
+        _LGBM_GPU_DEVICE_CACHE = "cpu"
+    return _LGBM_GPU_DEVICE_CACHE
 _LGB_DATASET_CACHE_LOCK = threading.Lock()
 _LGB_DATASET_CACHE_MAX = 2
 _LGB_DATASET_CACHE_SUSPENDED: bool = False
@@ -423,6 +444,18 @@ class LightGBMNumeraiEstimator(BaseNumeraiEstimator):
         elif objective == "fair":
             extra_kwargs["fair_c"] = max(1e-6, float(self.fair_c))
 
+        detected_device = _detect_lgbm_gpu_device()
+        use_gpu = (
+            detected_device == "gpu"
+            and int(extra_kwargs.get("max_bin", 255)) <= 255
+            and not bool(extra_kwargs.get("linear_tree", False))
+        )
+        if use_gpu:
+            extra_kwargs["device"] = "gpu"
+            extra_kwargs["gpu_use_dp"] = False
+        else:
+            extra_kwargs["device"] = "cpu"
+
         common_kwargs: Dict[str, Any] = {
             "boosting_type": boosting,
             "num_leaves": num_leaves,
@@ -580,19 +613,39 @@ class LightGBMNumeraiEstimator(BaseNumeraiEstimator):
                             _LGB_DATASET_CACHE.move_to_end(ds_key)
                             while len(_LGB_DATASET_CACHE) > _LGB_DATASET_CACHE_MAX:
                                 _LGB_DATASET_CACHE.popitem(last=False)
-            booster = lgb.train(
-                params=raw_params,
-                train_set=train_ds,
-                num_boost_round=num_boost_round,
-                callbacks=[time_cb],
-            )
+            try:
+                booster = lgb.train(
+                    params=raw_params,
+                    train_set=train_ds,
+                    num_boost_round=num_boost_round,
+                    callbacks=[time_cb],
+                )
+            except lgb.basic.LightGBMError:
+                if raw_params.get("device") == "gpu":
+                    raw_params["device"] = "cpu"
+                    raw_params.pop("gpu_use_dp", None)
+                    booster = lgb.train(
+                        params=raw_params,
+                        train_set=train_ds,
+                        num_boost_round=num_boost_round,
+                        callbacks=[time_cb],
+                    )
+                else:
+                    raise
             self.model_ = _BoosterModelAdapter(booster, importance_type=importance_type)
         else:
             fit_kwargs: Dict[str, Any] = {"callbacks": [time_cb]}
             if sample_weights is not None:
                 fit_kwargs["sample_weight"] = sample_weights
 
-            model.fit(selected_df, target_values, **fit_kwargs)
+            try:
+                model.fit(selected_df, target_values, **fit_kwargs)
+            except lgb.basic.LightGBMError:
+                if model.get_params().get("device") == "gpu":
+                    model.set_params(device="cpu")
+                    model.fit(selected_df, target_values, **fit_kwargs)
+                else:
+                    raise
             self.model_ = model
 
         booster = self.model_.booster_
