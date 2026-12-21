@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from functools import partial
 import os
+import re
 import signal as _signal
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -1676,6 +1678,11 @@ class CandidateTimeoutError(TimeoutError):
     pass
 
 
+def _raise_candidate_timeout(limit_seconds: float, signum: int, frame) -> None:
+    """Top-level SIGALRM handler raising CandidateTimeoutError."""
+    raise CandidateTimeoutError(f"candidate fold exceeded max_candidate_seconds={limit_seconds:.0f}s, skipped")
+
+
 class TimedCandidateEstimator(BaseEstimator):
     """Wrap a pipeline; hard-interrupt a candidate fold fit after max_candidate_seconds.
 
@@ -1711,10 +1718,8 @@ class TimedCandidateEstimator(BaseEstimator):
         limit = float(self.max_candidate_seconds or 0)
         if limit <= 0:
             self.pipeline.fit(X, y, **kwargs); return self
-        def _handler(signum, frame):
-            raise CandidateTimeoutError(f"candidate fold exceeded max_candidate_seconds={limit:.0f}s, skipped")
         try:
-            old = _signal.signal(_signal.SIGALRM, _handler)
+            old = _signal.signal(_signal.SIGALRM, partial(_raise_candidate_timeout, limit))
             _signal.setitimer(_signal.ITIMER_REAL, limit)
         except (ValueError, OSError, AttributeError) as exc:
             print(f"Candidate timeout unavailable in this thread ({exc}); fitting without hard timeout", flush=True)
@@ -1796,8 +1801,7 @@ def run_model_experiment(
     )
     cv_full = pd.DataFrame(searcher.cv_results_)
     try:
-        import re as _re
-        _slug = _re.sub(r"[^A-Za-z0-9]+", "_", str(model_name)).strip("_")
+        _slug = re.sub(r"[^A-Za-z0-9]+", "_", str(model_name)).strip("_")
         _out_dir = "/kaggle/working" if os.path.isdir("/kaggle/working") else "."
         _path = os.path.join(_out_dir, f"{_slug}_candidates.csv")
         cv_full.to_csv(_path, index=False)

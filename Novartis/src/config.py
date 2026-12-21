@@ -214,6 +214,30 @@ extra_survival_trees_name: str = "Extra Survival Trees"
 blend_rsf_est_name: str = "Blend (RSF + EST)"
 blend_rf_rsf_est_name: str = "Blend (RF + RSF + EST)"
 
+# Gradient Boosting model identifiers
+xgboost_cox_name: str = "XGBoost Cox"
+lightgbm_cox_name: str = "LightGBM Cox"
+deep_lightgbm_name: str = "Deep LightGBM Cox"
+catboost_cox_name: str = "CatBoost Cox"
+componentwise_gbm_name: str = "ComponentWise GBM"
+blend_gbm_trees_name: str = "Blend (XGB+LGBM+Cat)"
+blend_all_gbm_name: str = "Blend (All GBM)"
+
+# Neural tabular survival model identifiers
+mlp_name: str = "MLP"
+realmlp_name: str = "RealMLP-TD"
+tabm_name: str = "TabM"
+blend_realmlp_tabm_name: str = "Blend (RealMLP+TabM)"
+blend_all_nn_name: str = "Blend (All NN)"
+
+# Ranking & discrete-time survival model identifiers
+fast_survival_svm_name: str = "Fast Survival SVM"
+pairwise_diff_name: str = "Pairwise Diff Classifier"
+multi_horizon_name: str = "Multi-Horizon Classifiers"
+pycox_discrete_name: str = "DeepHit / Logistic-Hazard"
+blend_ranking_name: str = "Blend (SVM+Pairwise)"
+blend_all_survival_name: str = "Blend (All Survival)"
+
 # Competition benchmark reference scores (Novartis Breast Cancer, fetched 2026-12-20)
 comp_starter_baseline_name: str = "Comp Starter Baseline"
 comp_lb_public_best_name: str = "Comp LB Public Best"
@@ -488,3 +512,10 @@ DEFAULT_HIGH_COMPLETENESS_QUANTILE: float = 0.50
 DEFAULT_QTCF_CLIP_MAX: float = 600.0
 DEFAULT_MISSING_RANK_FILL: float = 0.50
 
+# VAE-based survival model identifiers
+vae_linear_name: str = "VAE + Linear"
+vae_gbm_name: str = "VAE + LightGBM"
+vae_nn_name: str = "VAE + MLP"
+vae_surv_name: str = "VAE + CoxPH"
+vae_transformer_name: str = "VAE-Transformer"
+blend_vae_all_name: str = "Blend (All VAE)"

@@ -17,8 +17,14 @@ try:
         DEFAULT_RANDOM_STATE,
         EVENT_COL,
         TIME_COL,
+        blend_all_survival_name,
+        blend_ranking_name,
         default_five_block_scaled_columns,
+        fast_survival_svm_name,
+        multi_horizon_name,
+        pairwise_diff_name,
         penalised_coxph_name,
+        pycox_discrete_name,
         random_shuffle_name,
         scaled_feature_prefix,
         weibull_aft_name,
@@ -30,8 +36,14 @@ except ModuleNotFoundError:
         DEFAULT_RANDOM_STATE,
         EVENT_COL,
         TIME_COL,
+        blend_all_survival_name,
+        blend_ranking_name,
         default_five_block_scaled_columns,
+        fast_survival_svm_name,
+        multi_horizon_name,
+        pairwise_diff_name,
         penalised_coxph_name,
+        pycox_discrete_name,
         random_shuffle_name,
         scaled_feature_prefix,
         weibull_aft_name,
@@ -41,24 +53,26 @@ except ModuleNotFoundError:
 
 try:
     from sksurv.svm import FastSurvivalSVM
+    from sksurv.util import Surv
     SKSURV_AVAILABLE = True
 except ImportError:
     FastSurvivalSVM = None
+    Surv = None
     SKSURV_AVAILABLE = False
 try:
-    import torch  # noqa: F401
-    import torchtuples  # noqa: F401
+    import torch
+    import torchtuples as tt
     import pycox  # noqa: F401
+    from pycox.models import DeepHitSingle, LogisticHazard
+    from pycox.preprocessing.label_transforms import LabTransDiscreteTime
     PYCOX_AVAILABLE = True
 except ImportError:
+    torch = None
+    tt = None
+    DeepHitSingle = None
+    LogisticHazard = None
+    LabTransDiscreteTime = None
     PYCOX_AVAILABLE = False
-
-fast_survival_svm_name = "Fast Survival SVM"
-pairwise_diff_name = "Pairwise Diff Classifier"
-multi_horizon_name = "Multi-Horizon Classifiers"
-pycox_discrete_name = "DeepHit / Logistic-Hazard"
-blend_ranking_name = "Blend (SVM+Pairwise)"
-blend_all_survival_name = "Blend (All Survival)"
 
 
 def _select_feature_columns(frame: pd.DataFrame) -> List[str]:
@@ -68,8 +82,6 @@ def _select_feature_columns(frame: pd.DataFrame) -> List[str]:
 
 
 def _to_sksurv_target(y: pd.DataFrame):
-    from sksurv.util import Surv
-
     return Surv.from_arrays(
         event=pd.to_numeric(y[EVENT_COL], errors="coerce").to_numpy(dtype=bool),
         time=pd.to_numeric(y[TIME_COL], errors="coerce").to_numpy(dtype=float),
@@ -245,11 +257,6 @@ class PycoxDiscreteHazardEstimator(BaseEstimator):
         self.random_state = random_state
 
     def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "PycoxDiscreteHazardEstimator":
-        import torch
-        import torchtuples as tt
-        from pycox.models import DeepHitSingle, LogisticHazard
-        from pycox.preprocessing.label_transforms import LabTransDiscreteTime
-
         torch.manual_seed(int(self.random_state))
         self.feature_cols_: List[str] = _select_feature_columns(X)
         matrix = X.loc[:, self.feature_cols_].to_numpy(dtype=np.float32)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import inspect
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -11,18 +11,45 @@ from sklearn.neural_network import MLPClassifier, MLPRegressor
 from sklearn.pipeline import Pipeline
 
 try:
-    from src.config import DEFAULT_RANDOM_STATE, EVENT_COL, TIME_COL, random_shuffle_name, scaled_feature_prefix
+    from src.config import (
+        DEFAULT_RANDOM_STATE,
+        EVENT_COL,
+        TIME_COL,
+        blend_all_nn_name,
+        blend_realmlp_tabm_name,
+        mlp_name,
+        random_shuffle_name,
+        realmlp_name,
+        scaled_feature_prefix,
+        tabm_name,
+    )
     from src.utils import SurvivalPreprocessor
     from src.baseline_utils import RandomShuffleBaseline
 except ModuleNotFoundError:
-    from config import DEFAULT_RANDOM_STATE, EVENT_COL, TIME_COL, random_shuffle_name, scaled_feature_prefix
+    from config import (
+        DEFAULT_RANDOM_STATE,
+        EVENT_COL,
+        TIME_COL,
+        blend_all_nn_name,
+        blend_realmlp_tabm_name,
+        mlp_name,
+        random_shuffle_name,
+        realmlp_name,
+        scaled_feature_prefix,
+        tabm_name,
+    )
     from utils import SurvivalPreprocessor
     from baseline_utils import RandomShuffleBaseline
 
 try:
-    import torch  # noqa: F401
+    import torch
+    from torch import nn
+    from torch.optim.swa_utils import AveragedModel
     TORCH_AVAILABLE = True
 except ImportError:
+    torch = None
+    nn = None
+    AveragedModel = None
     TORCH_AVAILABLE = False
 try:
     from pytabkit import RealMLP_TD_Regressor
@@ -31,17 +58,15 @@ except ImportError:
     RealMLP_TD_Regressor = None
     PYTABKIT_AVAILABLE = False
 try:
-    from tabm import TabMRegressor
+    from pytabkit import TabM_D_Regressor as TabMRegressor
     TABM_AVAILABLE = True
 except ImportError:
-    TabMRegressor = None
-    TABM_AVAILABLE = False
-
-mlp_name = "MLP"
-realmlp_name = "RealMLP-TD"
-tabm_name = "TabM"
-blend_realmlp_tabm_name = "Blend (RealMLP+TabM)"
-blend_all_nn_name = "Blend (All NN)"
+    try:
+        from tabm import TabMRegressor
+        TABM_AVAILABLE = True
+    except ImportError:
+        TabMRegressor = None
+        TABM_AVAILABLE = False
 
 
 def _select_feature_columns(frame: pd.DataFrame) -> List[str]:
@@ -81,7 +106,6 @@ def _filtered_kwargs(estimator_cls, candidate_kwargs: dict) -> dict:
 
 def _make_scheduler(optimizer, scheduler: str, n_epochs: int, steps_per_epoch: int):
     """Learning-rate schedulers: 'cosine' (default), 'onecycle', 'plateau', 'none'."""
-    import torch
     name=str(scheduler).lower()
     if name=="cosine":
         return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1,int(n_epochs)), eta_min=0.0)
@@ -93,17 +117,149 @@ def _make_scheduler(optimizer, scheduler: str, n_epochs: int, steps_per_epoch: i
     return None
 
 
-class MLPSurvivalEstimator(BaseEstimator):
-    """PyTorch MLP on censor-adjusted log-time target, GPU, cosine LR scheduler by default.
+def _build_mlp_network(n_features: int, hidden_layer_sizes, dropout_rate: float = 0.1):
+    """Build a sequential PyTorch MLP with GELU activations and dropout."""
+    hidden_dims = (
+        tuple(int(part) for part in hidden_layer_sizes.split("x"))
+        if isinstance(hidden_layer_sizes, str)
+        else tuple(hidden_layer_sizes)
+    )
+    layers, in_dim = [], int(n_features)
+    for hidden_dim in hidden_dims:
+        layers.extend([nn.Linear(in_dim, int(hidden_dim)), nn.GELU(), nn.Dropout(float(dropout_rate))])
+        in_dim = int(hidden_dim)
+    layers.append(nn.Linear(in_dim, 1))
+    return nn.Sequential(*layers)
 
-    scheduler options: 'cosine' (CosineAnnealingLR), 'onecycle' (OneCycleLR),
-    'plateau' (ReduceLROnPlateau), 'none'. alpha maps to AdamW weight_decay.
-    max_iter kept as alias for n_epochs for old configs.
-    """
+
+def _split_internal_validation(n_rows: int, val_fraction: float, rng: np.random.Generator) -> Tuple[np.ndarray, np.ndarray]:
+    """Split training indices into internal train/validation arrays for early stopping."""
+    perm = rng.permutation(n_rows)
+    n_val = max(1, int(round(n_rows * float(val_fraction))))
+    return perm[n_val:], perm[:n_val]
+
+
+def _step_epoch_batches(network, optimizer, loss_fn, features_t, targets_t, train_idx, batch_size: int, scheduler, scheduler_name: str, rng, device: str, noise_std: float = 0.0) -> float:
+    """Run one mini-batch training epoch with optional Gaussian input jittering."""
+    network.train()
+    shuffled = rng.permutation(train_idx)
+    total_loss = 0.0
+    jitter_scale = float(noise_std or 0.0)
+    for start in range(0, len(shuffled), batch_size):
+        batch_idx = torch.tensor(shuffled[start:start + batch_size], device=device)
+        batch_x = features_t[batch_idx]
+        if jitter_scale > 0.0:
+            batch_x = batch_x + torch.randn_like(batch_x) * jitter_scale
+        optimizer.zero_grad()
+        preds = network(batch_x).squeeze(-1)
+        loss = loss_fn(preds, targets_t[batch_idx])
+        loss.backward()
+        optimizer.step()
+        total_loss += float(loss.item()) * len(batch_idx)
+        if scheduler_name == "onecycle" and scheduler is not None:
+            scheduler.step()
+    return total_loss / max(1, len(shuffled))
+
+
+def _finalize_mlp_weights(network, swa_model, swa_updates: int, best_state, best_val: float, loss_fn, features_t, targets_t, va_idx, device: str) -> None:
+    """Load the best weights between early-stopping checkpoint and SWA averaged model."""
+    if swa_model is not None and swa_updates > 0:
+        if va_idx is None:
+            network.load_state_dict(swa_model.module.state_dict())
+            return
+        swa_model.eval()
+        with torch.no_grad():
+            val_idx_t = torch.tensor(va_idx, device=device)
+            swa_val = float(loss_fn(swa_model(features_t[val_idx_t]).squeeze(-1), targets_t[val_idx_t]).item())
+        if swa_val <= best_val:
+            network.load_state_dict(swa_model.module.state_dict())
+            return
+    if best_state is not None:
+        network.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+
+
+def _prepare_mlp_training_arrays(
+    features_frame: pd.DataFrame,
+    targets_frame: pd.DataFrame,
+    feature_columns: List[str],
+    target_mode: str,
+    censor_bonus_days: float,
+    early_horizon_days: float,
+) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    """Extract clean float32 feature matrix and standardized survival target."""
+    raw_matrix = features_frame.loc[:, feature_columns].to_numpy(dtype=np.float32)
+    clean_matrix = np.nan_to_num(raw_matrix, nan=0.0, posinf=0.0, neginf=0.0)
+    raw_target, valid_mask = build_survival_regression_target(
+        targets_frame, target_mode, censor_bonus_days, early_horizon_days,
+    )
+    train_matrix = clean_matrix[valid_mask]
+    train_target = raw_target[valid_mask].astype(np.float32)
+    target_mean = float(train_target.mean())
+    target_std = float(train_target.std() or 1.0)
+    normalized_target = (train_target - target_mean) / target_std
+    return train_matrix, normalized_target, target_mean, target_std
+
+
+def _compute_validation_loss(network, loss_fn, features_tensor, targets_tensor, val_indices, device_name: str) -> float:
+    """Evaluate loss on internal validation indices without gradient tracking."""
+    network.eval()
+    with torch.no_grad():
+        val_idx_tensor = torch.tensor(val_indices, device=device_name)
+        val_preds = network(features_tensor[val_idx_tensor]).squeeze(-1)
+        return float(loss_fn(val_preds, targets_tensor[val_idx_tensor]).item())
+
+
+def _step_scheduler(scheduler, scheduler_name: str, monitor_loss: float) -> None:
+    """Advance epoch-level cosine or plateau LR scheduler."""
+    if scheduler is None:
+        return
+    if scheduler_name == "cosine":
+        scheduler.step()
+    elif scheduler_name == "plateau":
+        scheduler.step(monitor_loss)
+
+
+def _run_mlp_training_loop(
+    network, optimizer, loss_fn, features_tensor, targets_tensor,
+    train_indices: np.ndarray, val_indices: Optional[np.ndarray],
+    scheduler, scheduler_name: str, generator: np.random.Generator,
+    device_name: str, loop_cfg: Dict[str, object],
+) -> None:
+    """Run epoch loop with Gaussian jitter, SWA weight tracking, and early stopping."""
+    n_epochs, batch_size, patience = int(loop_cfg["n_epochs"]), int(loop_cfg["batch_size"]), int(loop_cfg["patience"])
+    swa_model = AveragedModel(network) if bool(loop_cfg["use_swa"]) else None
+    swa_start = max(1, int(round(n_epochs * float(loop_cfg["swa_start_frac"]))))
+    swa_updates, best_val_loss, stale_epochs, best_state = 0, float("inf"), 0, None
+    for epoch_index in range(n_epochs):
+        monitor_loss = _step_epoch_batches(
+            network, optimizer, loss_fn, features_tensor, targets_tensor,
+            train_indices, batch_size, scheduler, scheduler_name, generator, device_name, float(loop_cfg["noise_std"]),
+        )
+        if swa_model is not None and (epoch_index + 1) >= swa_start:
+            swa_model.update_parameters(network)
+            swa_updates += 1
+        if val_indices is not None:
+            monitor_loss = _compute_validation_loss(network, loss_fn, features_tensor, targets_tensor, val_indices, device_name)
+            if monitor_loss < best_val_loss - 1e-5:
+                best_val_loss, stale_epochs = monitor_loss, 0
+                best_state = {key: value.detach().cpu().clone() for key, value in network.state_dict().items()}
+            else:
+                stale_epochs += 1
+                if stale_epochs >= patience:
+                    break
+        _step_scheduler(scheduler, scheduler_name, monitor_loss)
+    _finalize_mlp_weights(network, swa_model, swa_updates, best_state, best_val_loss, loss_fn, features_tensor, targets_tensor, val_indices, device_name)
+
+
+class MLPSurvivalEstimator(BaseEstimator):
+    """PyTorch MLP on censor-adjusted log-time target with GPU, Gaussian jitter, SWA, and early stopping."""
 
     def __init__(self, hidden_layer_sizes=(128, 64), alpha: float = 0.01, learning_rate_init: float = 0.001,
-                 n_epochs: int = 100, max_iter: int = None, batch_size: int = 128,
-                 scheduler: str = "cosine", target_mode: str = "censor_adjusted_log_time",
+                 n_epochs: int = 40, max_iter: int = None, batch_size: int = 128,
+                 scheduler: str = "cosine", early_stopping: bool = True, patience: int = 12,
+                 val_fraction: float = 0.15, dropout: float = 0.1,
+                 noise_std: float = 0.03, use_swa: bool = True, swa_start_frac: float = 0.5,
+                 target_mode: str = "censor_adjusted_log_time",
                  censor_bonus_days: float = 180.0, early_horizon_days: float = 365.0,
                  device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE) -> None:
         self.hidden_layer_sizes = hidden_layer_sizes
@@ -113,6 +269,13 @@ class MLPSurvivalEstimator(BaseEstimator):
         self.max_iter = max_iter
         self.batch_size = batch_size
         self.scheduler = scheduler
+        self.early_stopping = early_stopping
+        self.patience = patience
+        self.val_fraction = val_fraction
+        self.dropout = dropout
+        self.noise_std = noise_std
+        self.use_swa = use_swa
+        self.swa_start_frac = swa_start_frac
         self.target_mode = target_mode
         self.censor_bonus_days = censor_bonus_days
         self.early_horizon_days = early_horizon_days
@@ -120,47 +283,40 @@ class MLPSurvivalEstimator(BaseEstimator):
         self.random_state = random_state
 
     def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "MLPSurvivalEstimator":
-        import torch
-        from torch import nn
-        torch.manual_seed(int(self.random_state)); np.random.seed(int(self.random_state))
+        torch.manual_seed(int(self.random_state))
+        np.random.seed(int(self.random_state))
         self.feature_cols_: List[str] = _select_feature_columns(X)
-        matrix = X.loc[:, self.feature_cols_].to_numpy(dtype=np.float32)
-        matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
-        target, mask = build_survival_regression_target(y, self.target_mode, self.censor_bonus_days, self.early_horizon_days)
-        Xtr, ytr = matrix[mask], target[mask].astype(np.float32)
-        self.target_mean_, self.target_std_ = float(ytr.mean()), float(ytr.std() or 1.0)
-        y_norm = (ytr - self.target_mean_) / self.target_std_
-        hidden = (tuple(int(s) for s in self.hidden_layer_sizes.split("x"))
-                  if isinstance(self.hidden_layer_sizes, str) else tuple(self.hidden_layer_sizes))
-        layers, d_in = [], Xtr.shape[1]
-        for h in hidden:
-            layers += [nn.Linear(d_in, int(h)), nn.GELU(), nn.Dropout(0.1)]; d_in = int(h)
-        layers += [nn.Linear(d_in, 1)]
-        dev = self.device if (self.device=="cuda" and torch.cuda.is_available()) else "cpu"
-        self.device_used_ = dev
-        print(f"MLP PyTorch device={dev} scheduler={self.scheduler} epochs={self.n_epochs}", flush=True)
-        self.net_ = nn.Sequential(*layers).to(dev)
-        opt = torch.optim.AdamW(self.net_.parameters(), lr=float(self.learning_rate_init), weight_decay=float(self.alpha))
-        epochs = int(self.max_iter) if self.max_iter is not None else int(self.n_epochs)
-        bs = int(self.batch_size); steps = max(1, int(np.ceil(len(Xtr)/bs)))
-        sched = _make_scheduler(opt, self.scheduler, epochs, steps)
-        Xt = torch.tensor(Xtr, device=dev); yt = torch.tensor(y_norm, device=dev)
-        loss_fn = nn.BCEWithLogitsLoss() if self.target_mode=="early_event_prob" else nn.MSELoss()
-        rng = np.random.default_rng(int(self.random_state))
-        for epoch in range(epochs):
-            self.net_.train(); perm = rng.permutation(len(Xtr)); epoch_loss=0.0
-            for i in range(0, len(Xtr), bs):
-                idx = torch.tensor(perm[i:i+bs], device=dev)
-                opt.zero_grad(); out = self.net_(Xt[idx]).squeeze(-1)
-                loss = loss_fn(out, yt[idx]); loss.backward(); opt.step()
-                epoch_loss += float(loss.item())*len(idx)
-                if str(self.scheduler).lower()=="onecycle" and sched is not None: sched.step()
-            if sched is not None and str(self.scheduler).lower()=="cosine": sched.step()
-            if sched is not None and str(self.scheduler).lower()=="plateau": sched.step(epoch_loss/max(1,len(Xtr)))
+        train_matrix, normalized_target, self.target_mean_, self.target_std_ = _prepare_mlp_training_arrays(
+            X, y, self.feature_cols_, self.target_mode, self.censor_bonus_days, self.early_horizon_days,
+        )
+        device_name = self.device if (self.device == "cuda" and torch.cuda.is_available()) else "cpu"
+        self.device_used_ = device_name
+        self.net_ = _build_mlp_network(train_matrix.shape[1], self.hidden_layer_sizes, self.dropout).to(device_name)
+        optimizer = torch.optim.AdamW(self.net_.parameters(), lr=float(self.learning_rate_init), weight_decay=float(self.alpha))
+        n_epochs = int(self.max_iter) if self.max_iter is not None else int(self.n_epochs)
+        batch_size = int(self.batch_size)
+        generator = np.random.default_rng(int(self.random_state))
+        use_early_stop = bool(self.early_stopping) and len(train_matrix) >= 30 and float(self.val_fraction) > 0.0
+        train_indices, val_indices = (
+            _split_internal_validation(len(train_matrix), self.val_fraction, generator)
+            if use_early_stop else (np.arange(len(train_matrix)), None)
+        )
+        steps_per_epoch = max(1, int(np.ceil(len(train_indices) / batch_size)))
+        scheduler_name = str(self.scheduler).lower()
+        scheduler = _make_scheduler(optimizer, scheduler_name, n_epochs, steps_per_epoch)
+        loss_fn = nn.BCEWithLogitsLoss() if self.target_mode == "early_event_prob" else nn.MSELoss()
+        loop_cfg = {
+            "n_epochs": n_epochs, "batch_size": batch_size, "patience": int(self.patience),
+            "noise_std": float(self.noise_std), "use_swa": bool(self.use_swa), "swa_start_frac": float(self.swa_start_frac),
+        }
+        _run_mlp_training_loop(
+            self.net_, optimizer, loss_fn,
+            torch.tensor(train_matrix, device=device_name), torch.tensor(normalized_target, device=device_name),
+            train_indices, val_indices, scheduler, scheduler_name, generator, device_name, loop_cfg,
+        )
         return self
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        import torch
         matrix = np.nan_to_num(X.loc[:, self.feature_cols_].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         self.net_.eval()
         with torch.no_grad():

@@ -9,11 +9,37 @@ from sklearn.base import BaseEstimator
 from sklearn.pipeline import Pipeline
 
 try:
-    from src.config import DEFAULT_RANDOM_STATE, EVENT_COL, TIME_COL, random_shuffle_name, scaled_feature_prefix
+    from src.config import (
+        DEFAULT_RANDOM_STATE,
+        EVENT_COL,
+        TIME_COL,
+        blend_all_gbm_name,
+        blend_gbm_trees_name,
+        catboost_cox_name,
+        componentwise_gbm_name,
+        deep_lightgbm_name,
+        lightgbm_cox_name,
+        random_shuffle_name,
+        scaled_feature_prefix,
+        xgboost_cox_name,
+    )
     from src.utils import SurvivalPreprocessor, compute_lifelines_c_index
     from src.baseline_utils import RandomShuffleBaseline
 except ModuleNotFoundError:
-    from config import DEFAULT_RANDOM_STATE, EVENT_COL, TIME_COL, random_shuffle_name, scaled_feature_prefix
+    from config import (
+        DEFAULT_RANDOM_STATE,
+        EVENT_COL,
+        TIME_COL,
+        blend_all_gbm_name,
+        blend_gbm_trees_name,
+        catboost_cox_name,
+        componentwise_gbm_name,
+        deep_lightgbm_name,
+        lightgbm_cox_name,
+        random_shuffle_name,
+        scaled_feature_prefix,
+        xgboost_cox_name,
+    )
     from utils import SurvivalPreprocessor, compute_lifelines_c_index
     from baseline_utils import RandomShuffleBaseline
 
@@ -37,18 +63,12 @@ except ImportError:
     CATBOOST_AVAILABLE = False
 try:
     from sksurv.linear_model import ComponentwiseGradientBoostingSurvivalAnalysis
+    from sksurv.util import Surv
     SKSURV_AVAILABLE = True
 except ImportError:
     ComponentwiseGradientBoostingSurvivalAnalysis = None
+    Surv = None
     SKSURV_AVAILABLE = False
-
-xgboost_cox_name = "XGBoost Cox"
-lightgbm_cox_name = "LightGBM Cox"
-deep_lightgbm_name = "Deep LightGBM Cox"
-catboost_cox_name = "CatBoost Cox"
-componentwise_gbm_name = "ComponentWise GBM"
-blend_gbm_trees_name = "Blend (XGB+LGBM+Cat)"
-blend_all_gbm_name = "Blend (All GBM)"
 
 
 def _select_feature_columns(frame: pd.DataFrame) -> List[str]:
@@ -59,8 +79,6 @@ def _select_feature_columns(frame: pd.DataFrame) -> List[str]:
 
 
 def _to_sksurv_target(y: pd.DataFrame):
-    from sksurv.util import Surv
-
     return Surv.from_arrays(
         event=pd.to_numeric(y[EVENT_COL], errors="coerce").to_numpy(dtype=bool),
         time=pd.to_numeric(y[TIME_COL], errors="coerce").to_numpy(dtype=float),
@@ -104,7 +122,7 @@ def cox_breslow_objective(y_true, y_pred):
 class XGBoostCoxEstimator(BaseEstimator):
     """XGBoost survival boosting: objective_mode='cox' (risk = hazard ratio) or 'aft' (risk = -time)."""
 
-    def __init__(self, objective_mode: str = "cox", n_estimators: int = 5000, max_depth: int = 4,
+    def __init__(self, objective_mode: str = "cox", n_estimators: int = 100, max_depth: int = 4,
                  learning_rate: float = 0.05, subsample: float = 0.8, colsample_bytree: float = 0.8,
                  min_child_weight: int = 5, reg_lambda: float = 1.0, reg_alpha: float = 0.0,
                  aft_sigma: float = 1.0, random_state: int = DEFAULT_RANDOM_STATE) -> None:
@@ -159,7 +177,7 @@ class XGBoostCoxEstimator(BaseEstimator):
 class LightGBMCoxEstimator(BaseEstimator):
     """LightGBM with a custom Breslow Cox objective; predict returns the log-risk margin."""
 
-    def __init__(self, n_estimators: int = 5000, learning_rate: float = 0.05, num_leaves: int = 15,
+    def __init__(self, n_estimators: int = 50, learning_rate: float = 0.05, num_leaves: int = 15,
                  max_depth: int = 6, min_child_samples: int = 20, subsample: float = 0.8,
                  colsample_bytree: float = 0.8, reg_lambda: float = 1.0, reg_alpha: float = 0.0,
                  boosting_type: str = "gbdt", drop_rate: float = 0.1, skip_drop: float = 0.5, max_drop: int = 50,
@@ -209,7 +227,7 @@ class DeepLightGBMCoxEstimator(LightGBMCoxEstimator):
     Note: the separate DeepGBM library (GBDT+NN, deepgbm package) is not available on PyPI/Kaggle,
     so this is a clearly labelled LightGBM DART/deep variant, not the DeepGBM library.
     """
-    def __init__(self, n_estimators: int = 5000, learning_rate: float = 0.03, num_leaves: int = 127,
+    def __init__(self, n_estimators: int = 250, learning_rate: float = 0.03, num_leaves: int = 127,
                  max_depth: int = 10, min_child_samples: int = 10, subsample: float = 0.8,
                  colsample_bytree: float = 0.8, reg_lambda: float = 1.0, reg_alpha: float = 0.0,
                  boosting_type: str = "dart", drop_rate: float = 0.1, skip_drop: float = 0.5, max_drop: int = 50,
@@ -227,7 +245,7 @@ class CatBoostCoxEstimator(BaseEstimator):
     Fallback loss_mode='censor_adjusted_log_time' mirrors the RF notebook's regression adaptation.
     """
 
-    def __init__(self, loss_mode: str = "cox", iterations: int = 5000, learning_rate: float = 0.05,
+    def __init__(self, loss_mode: str = "cox", iterations: int = 100, learning_rate: float = 0.05,
                  depth: int = 5, l2_leaf_reg: float = 3.0, subsample: float = 0.8,
                  censor_bonus_days: float = 180.0, random_state: int = DEFAULT_RANDOM_STATE) -> None:
         self.loss_mode = loss_mode
@@ -271,7 +289,7 @@ class CatBoostCoxEstimator(BaseEstimator):
 class ComponentwiseGBMEstimator(BaseEstimator):
     """sksurv component-wise (per-feature) CoxPH boosting — sparse, interpretable selection."""
 
-    def __init__(self, loss: str = "coxph", n_estimators: int = 5000, learning_rate: float = 0.1,
+    def __init__(self, loss: str = "coxph", n_estimators: int = 200, learning_rate: float = 0.1,
                  subsample: float = 0.8, dropout_rate: float = 0.0,
                  random_state: int = DEFAULT_RANDOM_STATE) -> None:
         self.loss = loss

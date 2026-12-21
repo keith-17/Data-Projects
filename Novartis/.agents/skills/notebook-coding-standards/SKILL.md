@@ -2,10 +2,11 @@
 name: notebook-coding-standards
 description: >-
   Enforces strict Jupyter notebook and Python module coding conventions for this
-  repository: all notebook imports MUST live in the top imports cell (Cell 1)
-  only, no `def`/`class`/`lambda` in notebooks, no positional indexers anywhere,
-  NO nested functions/classes or anonymous `lambda` functions anywhere, short
-  single-purpose functions (< half a page) with descriptive variable names,
+  repository: all imports MUST live at the top of the file (Cell 1 in notebooks,
+  module top level in `src/*.py` and `tests/*.py` — NEVER inside functions or
+  methods), no `def`/`class`/`lambda` in notebooks, no positional indexers
+  anywhere, NO nested functions/classes or anonymous `lambda` functions anywhere,
+  short single-purpose functions (< half a page) with descriptive variable names,
   centralized configuration in `src/config.py`, vectorized pandas/NumPy
   operations, and an empty code cell immediately after every non-empty code cell.
   Activate before creating or editing any `.ipynb`, `src/*.py`, or `tests/*.py` file.
@@ -15,8 +16,9 @@ description: >-
 
 Follow these non-negotiable rules whenever creating, editing, or refactoring any Jupyter notebook (`.ipynb`), helper module (`src/*.py`), or test file (`tests/*.py`) in this repository:
 
-## 1. All Notebook Imports at the Top Only (Cell 1)
-- **NEVER** place `import ...` or `from ... import ...` statements in any code cell other than the top imports cell (Cell 1).
+## 1. All Imports at the Top Only (Cell 1 in Notebooks, Module Top in `src/*.py`)
+- **NEVER** place `import ...` or `from ... import ...` statements in any notebook code cell other than the top imports cell (Cell 1).
+- **NEVER** place `import ...` or `from ... import ...` statements inside functions, methods, or classes in `src/*.py` or `tests/*.py`. Always put every import at the top of the module (use module-level `try / except ImportError` blocks for optional dependencies such as `torch`, `sksurv`, `pycox`, `pytabkit`).
 - Whenever a later cell needs a new library, helper function, or class, add its import to Cell 1 and reference the symbol in the downstream cell.
 
 ## 2. No Function Definitions in Notebooks
