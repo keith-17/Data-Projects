@@ -1,0 +1,12 @@
+- Do not put functions (`def`), classes (`class`), or `lambda` expressions in any notebook.
+- NEVER write nested functions (`def` or `async def` inside another function), nested classes inside functions, or anonymous `lambda` functions anywhere in the codebase (`src/` or `tests/`). Every function must be top-level (or a class method), short (less than half a page), single-purpose, and explicitly named with descriptive variable names.
+- Do not use positional `.iloc` indexing anywhere (notebooks or Python modules).
+- Never put `import` or `from ... import ...` statements anywhere outside the top imports cell (Cell 1) of any Jupyter notebook. All imports must live at the very top of the notebook.
+- Always place an empty code cell (`""`) immediately after every non-empty code cell (before the next code cell or markdown/header cell) in any Jupyter notebook.
+- Keep all constants, column names, paths, sentinel defaults, plausibility ranges, and horizon thresholds in `src/config.py`, and pass them as configurable function parameters with defaults.
+- Vectorize with pandas and NumPy wherever possible; try not to reinvent the wheel and use established library functions when available.
+- Keep tests fast using small synthetic or sliced data.
+- Kaggle Deployment Targets:
+  - Push `src/*.py` updates to Kaggle dataset `keithmarange/tabularnorvatis` (`https://www.kaggle.com/datasets/keithmarange/tabularnorvatis`) before pushing notebooks.
+  - Competition data source: `novartis-breastcancer`.
+  - EDA notebook kernel: `notebooks/eda.ipynb` -> `keithmarange/novartis-breast-cancer-progression-clinical-eda` (`https://www.kaggle.com/code/keithmarange/novartis-breast-cancer-progression-clinical-eda`).
