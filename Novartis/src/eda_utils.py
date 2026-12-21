@@ -108,12 +108,12 @@ except ModuleNotFoundError:
     from utils import SurvivalPreprocessor, build_cv_splits
 
 try:
-    from src.nn_utils import _build_mlp_network, build_survival_regression_target
+    from src.nn_utils import BaseTorchSurvivalEstimator, build_survival_regression_target
 except ImportError:
     try:
-        from nn_utils import _build_mlp_network, build_survival_regression_target
+        from nn_utils import BaseTorchSurvivalEstimator, build_survival_regression_target
     except ImportError:
-        _build_mlp_network = None
+        BaseTorchSurvivalEstimator = None
         build_survival_regression_target = None
 
 
@@ -1005,339 +1005,238 @@ def summarize_domain_shift(
 
 
 # ==============================================================================
-# Training & Validation Diagnostic Curves
+# Training & Validation Diagnostic Curves (Hexagonal Runner Hierarchy)
 # ==============================================================================
-def _output_directory() -> str:
-    """Return Kaggle working directory when running on Kaggle, else current directory."""
-    return "/kaggle/working" if os.path.isdir("/kaggle/working") else "."
+class BaseDiagnosticCurveRunner:
+    """Parent runner for diagnostic train/validation C-index curves (zero extra files written)."""
+
+    def __init__(self, holdout_size: float = 0.2, random_state: int = DEFAULT_RANDOM_STATE) -> None:
+        self.holdout_size = holdout_size
+        self.random_state = random_state
+
+    @staticmethod
+    def slice_by_positions(frame: pd.DataFrame, positions: np.ndarray) -> pd.DataFrame:
+        return frame.loc[frame.index.to_numpy()[positions]]
+
+    @staticmethod
+    def score_predictions(survival_frame: pd.DataFrame, predictions) -> float:
+        risk = predictions.to_numpy(dtype=float) if hasattr(predictions, "to_numpy") else np.asarray(predictions, dtype=float)
+        return float(harrell_c_index(survival_frame[TIME_COL].to_numpy(dtype=float), survival_frame[EVENT_COL].to_numpy(dtype=int), risk))
+
+    @staticmethod
+    def select_best_model_name(model_names: Sequence[str], experiment_results: Dict[str, dict]) -> Optional[str]:
+        best_name, best_score = None, -float("inf")
+        for model_label in model_names:
+            val_score = float(experiment_results.get(model_label, {}).get("Val_C", -float("inf")))
+            if val_score > best_score:
+                best_name, best_score = model_label, val_score
+        return best_name
+
+    def subsample_positions(self, events: np.ndarray, fraction: float) -> np.ndarray:
+        if fraction >= 1.0:
+            return np.arange(len(events))
+        generator = np.random.default_rng(int(self.random_state))
+        groups = []
+        for event_value in np.unique(events):
+            positions = np.flatnonzero(events == event_value)
+            generator.shuffle(positions)
+            groups.append(positions[:max(10, int(round(fraction * len(positions))))])
+        return np.sort(np.concatenate(groups))
+
+    @staticmethod
+    def plot_curve_inline(rows: List[Dict[str, object]], x_column: str, x_label: str, chart_title: str) -> pd.DataFrame:
+        curve_frame = pd.DataFrame(rows)
+        display(curve_frame)
+        figure, axis = plt.subplots(figsize=(9, 5))
+        for model_label, group_frame in curve_frame.groupby("model"):
+            ordered = group_frame.sort_values(x_column)
+            axis.plot(ordered[x_column], ordered["train_c"], marker="o", linestyle="--", label=f"{model_label} train")
+            axis.plot(ordered[x_column], ordered["val_c"], marker="s", label=f"{model_label} val")
+        axis.axhline(0.5, color="#666666", linestyle=":", label="Random (0.50)")
+        axis.set(xlabel=x_label, ylabel="Harrell C-index", title=chart_title)
+        axis.grid(True, alpha=0.3)
+        axis.legend(fontsize=8, ncol=2)
+        figure.tight_layout()
+        plt.show()
+        return curve_frame
+
+    @staticmethod
+    def noop_setter(estimator, model_label: str, point_value) -> None:
+        return None
+
+    def fit_curve_point(
+        self, model_label: str, point_value, x_key: str, apply_point: Callable, base_estimator,
+        train_features: pd.DataFrame, val_features: pd.DataFrame, train_targets: pd.DataFrame, val_targets: pd.DataFrame, train_events: np.ndarray,
+    ) -> Dict[str, object]:
+        row: Dict[str, object] = {"model": model_label, x_key: point_value, "train_c": np.nan, "val_c": np.nan, "fit_sec": np.nan, "status": "ok"}
+        try:
+            estimator = copy.deepcopy(base_estimator)
+            apply_point(estimator, model_label, point_value)
+            fit_features, fit_targets = train_features, train_targets
+            if x_key == "train_frac":
+                sub_pos = self.subsample_positions(train_events, float(point_value))
+                fit_features, fit_targets = self.slice_by_positions(train_features, sub_pos), self.slice_by_positions(train_targets, sub_pos)
+                row["n_train"] = len(sub_pos)
+            start_time = time.perf_counter()
+            estimator.fit(fit_features, fit_targets)
+            row["train_c"] = self.score_predictions(fit_targets, estimator.predict(fit_features))
+            row["val_c"] = self.score_predictions(val_targets, estimator.predict(val_features))
+            row["fit_sec"] = round(time.perf_counter() - start_time, 1)
+        except Exception as exc:
+            row["status"] = f"skipped: {type(exc).__name__}: {exc}"[:300]
+        return row
+
+    def evaluate_points(
+        self, model_names: Sequence[str], points: Sequence[object], x_key: str, apply_point: Callable,
+        experiment_results: Dict[str, dict], train_features: pd.DataFrame, val_features: pd.DataFrame,
+        train_targets: pd.DataFrame, val_targets: pd.DataFrame,
+    ) -> List[Dict[str, object]]:
+        rows: List[Dict[str, object]] = []
+        train_events = train_targets[EVENT_COL].to_numpy(dtype=int)
+        for model_label in model_names:
+            entry = experiment_results.get(model_label, {})
+            if "best_estimator" not in entry:
+                continue
+            for point_value in points:
+                row = self.fit_curve_point(model_label, point_value, x_key, apply_point, entry["best_estimator"], train_features, val_features, train_targets, val_targets, train_events)
+                rows.append(row)
+        return rows
 
 
-def _slice_by_positions(frame: pd.DataFrame, positions: np.ndarray) -> pd.DataFrame:
-    """Label-based row selection from integer split positions without positional .iloc."""
-    selected_labels = frame.index.to_numpy()[positions]
-    return frame.loc[selected_labels]
+class GBMDiagnosticCurveRunner(BaseDiagnosticCurveRunner):
+    """Child runner for GBM boosting-iteration, sample-size, and tree-complexity curves."""
+
+    @staticmethod
+    def set_tree_count(estimator, model_label: str, tree_count) -> None:
+        param_name = "model__iterations" if "CatBoost" in model_label else "model__n_estimators"
+        estimator.set_params(**{param_name: int(tree_count)})
+
+    @staticmethod
+    def set_complexity(estimator, model_label: str, param_value) -> None:
+        if "LightGBM" in model_label:
+            estimator.set_params(model__num_leaves=int(param_value))
+        elif "CatBoost" in model_label:
+            estimator.set_params(model__depth=int(param_value))
+        elif "XGBoost" in model_label:
+            estimator.set_params(model__max_depth=int(param_value))
+
+    def run(self, master_train: pd.DataFrame, y_survival: pd.DataFrame, experiment_results: Dict[str, dict], tuned_model_names: Sequence[str]) -> None:
+        train_pos, val_pos = build_cv_splits(y_survival[EVENT_COL].to_numpy(), "single_split", 1, self.holdout_size, self.random_state)[0]
+        tr_x, va_x = self.slice_by_positions(master_train, train_pos), self.slice_by_positions(master_train, val_pos)
+        tr_y, va_y = self.slice_by_positions(y_survival, train_pos), self.slice_by_positions(y_survival, val_pos)
+        models = [name for name in tuned_model_names if name in experiment_results]
+        best_model = self.select_best_model_name(models, experiment_results)
+        iter_rows = self.evaluate_points(models, [25, 50, 100, 200, 350, 500], "n_trees", self.set_tree_count, experiment_results, tr_x, va_x, tr_y, va_y)
+        if iter_rows:
+            self.plot_curve_inline(iter_rows, "n_trees", "Boosting rounds (trees)", "Boosting Iteration Curves: Train vs Validation C-index")
+        if best_model is None:
+            return
+        learn_rows = self.evaluate_points([best_model], [0.1, 0.3, 0.5, 0.7, 1.0], "train_frac", self.noop_setter, experiment_results, tr_x, va_x, tr_y, va_y)
+        if learn_rows:
+            self.plot_curve_inline(learn_rows, "train_frac", "Fraction of training rows", f"Sample-Size Learning Curve: {best_model}")
+        comp_pts = [7, 15, 31, 63, 127] if "LightGBM" in best_model else [2, 3, 4, 6, 8]
+        comp_label = "model__num_leaves" if "LightGBM" in best_model else "model__depth"
+        val_rows = self.evaluate_points([best_model], comp_pts, "param_value", self.set_complexity, experiment_results, tr_x, va_x, tr_y, va_y)
+        if val_rows:
+            self.plot_curve_inline(val_rows, "param_value", comp_label, f"Validation Curve ({comp_label}): {best_model}")
 
 
-def _score_predictions(survival_frame: pd.DataFrame, predictions) -> float:
-    """Compute Harrell's C-index for survival_frame and risk predictions."""
-    risk_array = (
-        predictions.to_numpy(dtype=float)
-        if hasattr(predictions, "to_numpy")
-        else np.asarray(predictions, dtype=float)
-    )
-    times = survival_frame[TIME_COL].to_numpy(dtype=float)
-    events = survival_frame[EVENT_COL].to_numpy(dtype=int)
-    return float(harrell_c_index(times, events, risk_array))
+class RFDiagnosticCurveRunner(BaseDiagnosticCurveRunner):
+    """Child runner for RF/RSF/EST learning, leaf-size, and tree-count curves."""
+
+    @staticmethod
+    def set_leaf_size(estimator, model_label: str, leaf_size) -> None:
+        estimator.set_params(model__min_samples_leaf=int(leaf_size))
+
+    @staticmethod
+    def set_tree_count(estimator, model_label: str, tree_count) -> None:
+        estimator.set_params(model__n_estimators=int(tree_count))
+
+    def run(self, master_train: pd.DataFrame, y_survival: pd.DataFrame, experiment_results: Dict[str, dict], tuned_model_names: Sequence[str]) -> None:
+        train_pos, val_pos = build_cv_splits(y_survival[EVENT_COL].to_numpy(), "single_split", 1, self.holdout_size, self.random_state)[0]
+        tr_x, va_x = self.slice_by_positions(master_train, train_pos), self.slice_by_positions(master_train, val_pos)
+        tr_y, va_y = self.slice_by_positions(y_survival, train_pos), self.slice_by_positions(y_survival, val_pos)
+        models = [name for name in tuned_model_names if name in experiment_results]
+        best_model = self.select_best_model_name(models, experiment_results)
+        learn_rows = self.evaluate_points(models, [0.1, 0.3, 0.5, 0.7, 1.0], "train_frac", self.noop_setter, experiment_results, tr_x, va_x, tr_y, va_y)
+        if learn_rows:
+            self.plot_curve_inline(learn_rows, "train_frac", "Fraction of training rows", "Sample-Size Learning Curves: Train vs Validation C-index")
+        if best_model is None:
+            return
+        leaf_rows = self.evaluate_points([best_model], [1, 3, 5, 10, 20, 30], "param_value", self.set_leaf_size, experiment_results, tr_x, va_x, tr_y, va_y)
+        if leaf_rows:
+            self.plot_curve_inline(leaf_rows, "param_value", "model__min_samples_leaf", f"Validation Curve (min_samples_leaf): {best_model}")
+        tree_rows = self.evaluate_points([best_model], [50, 100, 250, 500, 1000], "n_trees", self.set_tree_count, experiment_results, tr_x, va_x, tr_y, va_y)
+        if tree_rows:
+            self.plot_curve_inline(tree_rows, "n_trees", "Trees (n_estimators)", f"Trees Curve: {best_model}")
 
 
-def _stratified_subsample_positions(events: np.ndarray, fraction: float, random_state: int) -> np.ndarray:
-    """Stratified subsample of local training positions for sample-size learning curves."""
-    if fraction >= 1.0:
-        return np.arange(len(events))
-    generator = np.random.default_rng(int(random_state))
-    selected_groups = []
-    for event_value in np.unique(events):
-        group_positions = np.flatnonzero(events == event_value)
-        generator.shuffle(group_positions)
-        keep_count = max(10, int(round(fraction * len(group_positions))))
-        selected_groups.append(group_positions[:keep_count])
-    return np.sort(np.concatenate(selected_groups))
+class MLPDiagnosticCurveRunner(BaseDiagnosticCurveRunner):
+    """Child runner for per-epoch PyTorch MLP loss and C-index diagnostic curves."""
+
+    def prepare_tensors(self, master_train: pd.DataFrame, y_survival: pd.DataFrame, cv_splits: Sequence[Tuple[np.ndarray, np.ndarray]], experiment_results: Dict[str, dict]):
+        tr_pos, va_pos = cv_splits[0]
+        tr_frame, va_frame = self.slice_by_positions(master_train, tr_pos), self.slice_by_positions(master_train, va_pos)
+        tr_y_frame, va_y_frame = self.slice_by_positions(y_survival, tr_pos), self.slice_by_positions(y_survival, va_pos)
+        best_params = experiment_results.get(mlp_name, {}).get("Best_Params", {})
+        prep_kwargs = {k.replace("preprocessor__", ""): v for k, v in best_params.items() if k.startswith("preprocessor__")}
+        prep = SurvivalPreprocessor(**prep_kwargs)
+        tr_prep, va_prep = prep.fit_transform(tr_frame, tr_y_frame), prep.transform(va_frame)
+        cols = [col for col in tr_prep.columns if col.startswith(scaled_feature_prefix)]
+        tr_mat = np.nan_to_num(tr_prep[cols].to_numpy(dtype=np.float32))
+        va_mat = np.nan_to_num(va_prep[cols].to_numpy(dtype=np.float32))
+        y_tr, _ = build_survival_regression_target(tr_y_frame, "censor_adjusted_log_time", 180.0)
+        y_va, _ = build_survival_regression_target(va_y_frame, "censor_adjusted_log_time", 180.0)
+        mu, sd = float(y_tr.mean()), float(y_tr.std() or 1.0)
+        return tr_mat, va_mat, ((y_tr - mu) / sd).astype(np.float32), ((y_va - mu) / sd).astype(np.float32), tr_y_frame, va_y_frame
+
+    def run(self, master_train: pd.DataFrame, y_survival: pd.DataFrame, cv_splits: Sequence[Tuple[np.ndarray, np.ndarray]], experiment_results: Dict[str, dict], n_epochs: int = 50) -> None:
+        tr_mat, va_mat, norm_tr, norm_va, tr_y, va_y = self.prepare_tensors(master_train, y_survival, cv_splits, experiment_results)
+        torch.manual_seed(int(self.random_state))
+        network = BaseTorchSurvivalEstimator.build_mlp_network(tr_mat.shape[1], (256, 128), dropout_rate=0.1)
+        optimizer = torch.optim.AdamW(network.parameters(), lr=0.001, weight_decay=0.01)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=int(n_epochs))
+        tr_t, y_t, va_t = torch.tensor(tr_mat), torch.tensor(norm_tr), torch.tensor(va_mat)
+        generator = np.random.default_rng(int(self.random_state))
+        history: Dict[str, List[float]] = {k: [] for k in ("epoch", "train_loss", "val_loss", "train_c", "val_c")}
+        for epoch_idx in range(int(n_epochs)):
+            network.train()
+            perm = generator.permutation(len(tr_mat))
+            for start in range(0, len(tr_mat), 256):
+                idx = torch.tensor(perm[start:start + 256])
+                optimizer.zero_grad()
+                nn.MSELoss()(network(tr_t[idx]).squeeze(-1), y_t[idx]).backward()
+                optimizer.step()
+            scheduler.step()
+            network.eval()
+            with torch.no_grad():
+                pred_tr, pred_va = network(tr_t).squeeze(-1).numpy(), network(va_t).squeeze(-1).numpy()
+            history["epoch"].append(epoch_idx + 1)
+            history["train_loss"].append(float(((pred_tr - norm_tr) ** 2).mean()))
+            history["val_loss"].append(float(((pred_va - norm_va) ** 2).mean()))
+            history["train_c"].append(self.score_predictions(tr_y, -pred_tr))
+            history["val_c"].append(self.score_predictions(va_y, -pred_va))
+        figure, axes = plt.subplots(1, 2, figsize=(12, 4))
+        axes[0].plot(history["epoch"], history["train_loss"], label="train")
+        axes[0].plot(history["epoch"], history["val_loss"], label="val")
+        axes[0].set(title="MLP loss", xlabel="epoch")
+        axes[0].legend()
+        axes[1].plot(history["epoch"], history["train_c"], label="train")
+        axes[1].plot(history["epoch"], history["val_c"], label="val")
+        axes[1].axhline(0.5, color="grey", linestyle="--")
+        axes[1].set(title="MLP C-index", xlabel="epoch")
+        axes[1].legend()
+        figure.tight_layout()
+        plt.show()
 
 
-def _save_and_plot_curve(
-    rows: List[Dict[str, object]],
-    csv_filename: str,
-    png_filename: str,
-    x_column: str,
-    x_label: str,
-    chart_title: str,
-    output_dir: str,
-) -> pd.DataFrame:
-    """Save curve metrics to CSV, render train/val C-index plot, and display summary."""
-    curve_frame = pd.DataFrame(rows)
-    curve_frame.to_csv(os.path.join(output_dir, csv_filename), index=False)
-    display(curve_frame)
-    figure, axis = plt.subplots(figsize=(9, 5))
-    for model_label, group_frame in curve_frame.groupby("model"):
-        ordered_frame = group_frame.sort_values(x_column)
-        axis.plot(ordered_frame[x_column], ordered_frame["train_c"], marker="o", linestyle="--", label=f"{model_label} train")
-        axis.plot(ordered_frame[x_column], ordered_frame["val_c"], marker="s", label=f"{model_label} val")
-    axis.axhline(0.5, color="#666666", linestyle=":", label="Random (0.50)")
-    axis.set_xlabel(x_label)
-    axis.set_ylabel("Harrell C-index")
-    axis.set_title(chart_title)
-    axis.grid(True, alpha=0.3)
-    axis.legend(fontsize=8, ncol=2)
-    figure.tight_layout()
-    figure.savefig(os.path.join(output_dir, png_filename), dpi=150)
-    plt.show()
-    print(f"Saved {csv_filename} and {png_filename} to {output_dir}", flush=True)
-    return curve_frame
+def run_gbm_training_validation_curves(master_train: pd.DataFrame, y_survival: pd.DataFrame, experiment_results: Dict[str, dict], tuned_model_names: Sequence[str], holdout_size: float = 0.2, random_state: int = DEFAULT_RANDOM_STATE) -> None:
+    GBMDiagnosticCurveRunner(holdout_size=holdout_size, random_state=random_state).run(master_train, y_survival, experiment_results, tuned_model_names)
 
 
-def _noop_param_setter(estimator, model_label: str, point_value) -> None:
-    """No-op parameter hook for sample-size learning curves."""
-    return None
+def run_rf_training_validation_curves(master_train: pd.DataFrame, y_survival: pd.DataFrame, experiment_results: Dict[str, dict], tuned_model_names: Sequence[str], holdout_size: float = 0.2, random_state: int = DEFAULT_RANDOM_STATE) -> None:
+    RFDiagnosticCurveRunner(holdout_size=holdout_size, random_state=random_state).run(master_train, y_survival, experiment_results, tuned_model_names)
 
 
-def _set_gbm_tree_count(estimator, model_label: str, tree_count) -> None:
-    """Set boosting iterations on CatBoost or tree count on XGBoost/LightGBM."""
-    param_name = "model__iterations" if "CatBoost" in model_label else "model__n_estimators"
-    estimator.set_params(**{param_name: int(tree_count)})
-
-
-def _set_gbm_complexity(estimator, model_label: str, param_value) -> None:
-    """Set tree complexity parameter appropriate for the GBM model family."""
-    if "LightGBM" in model_label:
-        estimator.set_params(model__num_leaves=int(param_value))
-    elif "CatBoost" in model_label:
-        estimator.set_params(model__depth=int(param_value))
-    elif "XGBoost" in model_label:
-        estimator.set_params(model__max_depth=int(param_value))
-
-
-def _set_rf_min_samples_leaf(estimator, model_label: str, leaf_size) -> None:
-    """Set min_samples_leaf on a forest pipeline."""
-    estimator.set_params(model__min_samples_leaf=int(leaf_size))
-
-
-def _set_rf_tree_count(estimator, model_label: str, tree_count) -> None:
-    """Set n_estimators on a forest pipeline."""
-    estimator.set_params(model__n_estimators=int(tree_count))
-
-
-def _evaluate_curve_points(
-    model_names: Sequence[str],
-    points: Sequence[object],
-    x_key: str,
-    apply_point: Callable,
-    experiment_results: Dict[str, dict],
-    train_features: pd.DataFrame,
-    val_features: pd.DataFrame,
-    train_targets: pd.DataFrame,
-    val_targets: pd.DataFrame,
-    random_state: int,
-) -> List[Dict[str, object]]:
-    """Refit cloned best estimators across diagnostic curve points."""
-    rows: List[Dict[str, object]] = []
-    train_events = train_targets[EVENT_COL].to_numpy(dtype=int)
-    for model_label in model_names:
-        result_entry = experiment_results.get(model_label, {})
-        if "best_estimator" not in result_entry:
-            print(f"SKIPPED curve {model_label}: no best estimator", flush=True)
-            continue
-        for point_value in points:
-            row = _fit_single_curve_point(
-                model_label, point_value, x_key, apply_point, result_entry["best_estimator"],
-                train_features, val_features, train_targets, val_targets, train_events, random_state,
-            )
-            rows.append(row)
-            print(row, flush=True)
-    return rows
-
-
-def _fit_single_curve_point(
-    model_label: str,
-    point_value,
-    x_key: str,
-    apply_point: Callable,
-    base_estimator,
-    train_features: pd.DataFrame,
-    val_features: pd.DataFrame,
-    train_targets: pd.DataFrame,
-    val_targets: pd.DataFrame,
-    train_events: np.ndarray,
-    random_state: int,
-) -> Dict[str, object]:
-    """Fit one diagnostic curve point and return its metrics row."""
-    row: Dict[str, object] = {"model": model_label, x_key: point_value, "train_c": np.nan, "val_c": np.nan, "fit_sec": np.nan, "status": "ok"}
-    try:
-        estimator = copy.deepcopy(base_estimator)
-        apply_point(estimator, model_label, point_value)
-        fit_features, fit_targets = train_features, train_targets
-        if x_key == "train_frac":
-            sub_positions = _stratified_subsample_positions(train_events, float(point_value), random_state)
-            fit_features = _slice_by_positions(train_features, sub_positions)
-            fit_targets = _slice_by_positions(train_targets, sub_positions)
-            row["n_train"] = len(sub_positions)
-        start_time = time.perf_counter()
-        estimator.fit(fit_features, fit_targets)
-        row["train_c"] = _score_predictions(fit_targets, estimator.predict(fit_features))
-        row["val_c"] = _score_predictions(val_targets, estimator.predict(val_features))
-        row["fit_sec"] = round(time.perf_counter() - start_time, 1)
-    except Exception as exc:
-        row["status"] = f"skipped: {type(exc).__name__}: {exc}"[:300]
-        print(f"SKIPPED curve fit {model_label} {x_key}={point_value}: {exc}", flush=True)
-    return row
-
-
-def _select_best_model_name(model_names: Sequence[str], experiment_results: Dict[str, dict]) -> Optional[str]:
-    """Return the model name with the highest Val_C in experiment_results."""
-    best_name, best_score = None, -float("inf")
-    for model_label in model_names:
-        val_score = float(experiment_results.get(model_label, {}).get("Val_C", -float("inf")))
-        if val_score > best_score:
-            best_name, best_score = model_label, val_score
-    return best_name
-
-
-def run_gbm_training_validation_curves(
-    master_train: pd.DataFrame,
-    y_survival: pd.DataFrame,
-    experiment_results: Dict[str, dict],
-    tuned_model_names: Sequence[str],
-    holdout_size: float = 0.2,
-    random_state: int = DEFAULT_RANDOM_STATE,
-) -> None:
-    """Run and save boosting-iteration, learning, and complexity validation curves for GBMs."""
-    output_dir = _output_directory()
-    train_pos, val_pos = build_cv_splits(y_survival[EVENT_COL].to_numpy(), "single_split", 1, holdout_size, random_state)[0]
-    train_features, val_features = _slice_by_positions(master_train, train_pos), _slice_by_positions(master_train, val_pos)
-    train_targets, val_targets = _slice_by_positions(y_survival, train_pos), _slice_by_positions(y_survival, val_pos)
-    gbm_models = [name for name in tuned_model_names if name in experiment_results]
-    best_gbm = _select_best_model_name(gbm_models, experiment_results)
-    print(f"Curve diagnostics | models={gbm_models} best={best_gbm} split train={len(train_pos)} val={len(val_pos)}", flush=True)
-    iter_rows = _evaluate_curve_points(gbm_models, [25, 50, 100, 200, 350, 500], "n_trees", _set_gbm_tree_count, experiment_results, train_features, val_features, train_targets, val_targets, random_state)
-    if iter_rows:
-        _save_and_plot_curve(iter_rows, "gbm_boosting_iteration_curves.csv", "gbm_boosting_iteration_curves.png", "n_trees", "Boosting rounds (trees)", "Boosting Iteration Curves: Train vs Validation C-index", output_dir)
-    if best_gbm is None:
-        return
-    learn_rows = _evaluate_curve_points([best_gbm], [0.1, 0.3, 0.5, 0.7, 1.0], "train_frac", _noop_param_setter, experiment_results, train_features, val_features, train_targets, val_targets, random_state)
-    if learn_rows:
-        _save_and_plot_curve(learn_rows, "gbm_learning_curve.csv", "gbm_learning_curve.png", "train_frac", "Fraction of training rows", f"Sample-Size Learning Curve: {best_gbm}", output_dir)
-    complexity_points = [7, 15, 31, 63, 127] if "LightGBM" in best_gbm else [2, 3, 4, 6, 8]
-    complexity_label = "model__num_leaves" if "LightGBM" in best_gbm else "model__depth"
-    val_rows = _evaluate_curve_points([best_gbm], complexity_points, "param_value", _set_gbm_complexity, experiment_results, train_features, val_features, train_targets, val_targets, random_state)
-    if val_rows:
-        _save_and_plot_curve(val_rows, "gbm_validation_curve.csv", "gbm_validation_curve.png", "param_value", complexity_label, f"Validation Curve ({complexity_label}): {best_gbm}", output_dir)
-
-
-def run_rf_training_validation_curves(
-    master_train: pd.DataFrame,
-    y_survival: pd.DataFrame,
-    experiment_results: Dict[str, dict],
-    tuned_model_names: Sequence[str],
-    holdout_size: float = 0.2,
-    random_state: int = DEFAULT_RANDOM_STATE,
-) -> None:
-    """Run and save learning, leaf-size validation, and tree-count curves for forest models."""
-    output_dir = _output_directory()
-    train_pos, val_pos = build_cv_splits(y_survival[EVENT_COL].to_numpy(), "single_split", 1, holdout_size, random_state)[0]
-    train_features, val_features = _slice_by_positions(master_train, train_pos), _slice_by_positions(master_train, val_pos)
-    train_targets, val_targets = _slice_by_positions(y_survival, train_pos), _slice_by_positions(y_survival, val_pos)
-    rf_models = [name for name in tuned_model_names if name in experiment_results]
-    best_rf = _select_best_model_name(rf_models, experiment_results)
-    print(f"Curve diagnostics | models={rf_models} best={best_rf} split train={len(train_pos)} val={len(val_pos)}", flush=True)
-    learn_rows = _evaluate_curve_points(rf_models, [0.1, 0.3, 0.5, 0.7, 1.0], "train_frac", _noop_param_setter, experiment_results, train_features, val_features, train_targets, val_targets, random_state)
-    if learn_rows:
-        _save_and_plot_curve(learn_rows, "rf_learning_curves.csv", "rf_learning_curves.png", "train_frac", "Fraction of training rows", "Sample-Size Learning Curves: Train vs Validation C-index", output_dir)
-    if best_rf is None:
-        return
-    leaf_rows = _evaluate_curve_points([best_rf], [1, 3, 5, 10, 20, 30], "param_value", _set_rf_min_samples_leaf, experiment_results, train_features, val_features, train_targets, val_targets, random_state)
-    if leaf_rows:
-        _save_and_plot_curve(leaf_rows, "rf_validation_curve.csv", "rf_validation_curve.png", "param_value", "model__min_samples_leaf", f"Validation Curve (min_samples_leaf): {best_rf}", output_dir)
-    tree_rows = _evaluate_curve_points([best_rf], [50, 100, 250, 500, 1000], "n_trees", _set_rf_tree_count, experiment_results, train_features, val_features, train_targets, val_targets, random_state)
-    if tree_rows:
-        _save_and_plot_curve(tree_rows, "rf_trees_curve.csv", "rf_trees_curve.png", "n_trees", "Trees (n_estimators)", f"Trees Curve: {best_rf}", output_dir)
-
-
-def _plot_mlp_history(history: Dict[str, List[float]], output_dir: str) -> None:
-    """Save MLP training history CSV and dual loss/C-index curve figure."""
-    pd.DataFrame(history).to_csv(os.path.join(output_dir, "mlp_training_history.csv"), index=False)
-    figure, axes = plt.subplots(1, 2, figsize=(12, 4))
-    axes[0].plot(history["epoch"], history["train_loss"], label="train")
-    axes[0].plot(history["epoch"], history["val_loss"], label="val")
-    axes[0].set_title("MLP loss")
-    axes[0].set_xlabel("epoch")
-    axes[0].legend()
-    axes[1].plot(history["epoch"], history["train_c"], label="train")
-    axes[1].plot(history["epoch"], history["val_c"], label="val")
-    axes[1].axhline(0.5, color="grey", linestyle="--")
-    axes[1].set_title("MLP C-index")
-    axes[1].set_xlabel("epoch")
-    axes[1].legend()
-    figure.tight_layout()
-    figure.savefig(os.path.join(output_dir, "mlp_training_validation.png"), dpi=150)
-    plt.show()
-    print("Saved mlp_training_validation.png and mlp_training_history.csv", flush=True)
-
-
-def _record_mlp_epoch_history(
-    network,
-    train_tensor,
-    val_tensor,
-    norm_train_y: np.ndarray,
-    norm_val_y: np.ndarray,
-    train_targets: pd.DataFrame,
-    val_targets: pd.DataFrame,
-    epoch_number: int,
-    history: Dict[str, List[float]],
-) -> None:
-    """Append one epoch's train/val MSE loss and Harrell C-index to history."""
-    network.eval()
-    with torch.no_grad():
-        pred_train = network(train_tensor).squeeze(-1).numpy()
-        pred_val = network(val_tensor).squeeze(-1).numpy()
-    history["epoch"].append(epoch_number)
-    history["train_loss"].append(float(((pred_train - norm_train_y) ** 2).mean()))
-    history["val_loss"].append(float(((pred_val - norm_val_y) ** 2).mean()))
-    history["train_c"].append(_score_predictions(train_targets, -pred_train))
-    history["val_c"].append(_score_predictions(val_targets, -pred_val))
-
-
-def _prepare_mlp_curve_tensors(
-    master_train: pd.DataFrame,
-    y_survival: pd.DataFrame,
-    cv_splits: Sequence[Tuple[np.ndarray, np.ndarray]],
-    experiment_results: Dict[str, dict],
-):
-    """Preprocess split 0 for MLP curve diagnostics without positional .iloc."""
-    train_pos, val_pos = cv_splits[0]
-    train_frame, val_frame = _slice_by_positions(master_train, train_pos), _slice_by_positions(master_train, val_pos)
-    train_targets, val_targets = _slice_by_positions(y_survival, train_pos), _slice_by_positions(y_survival, val_pos)
-    best_params = experiment_results.get(mlp_name, {}).get("Best_Params", {})
-    prep_kwargs = {k.replace("preprocessor__", ""): v for k, v in best_params.items() if k.startswith("preprocessor__")}
-    preprocessor = SurvivalPreprocessor(**prep_kwargs)
-    transformed_train = preprocessor.fit_transform(train_frame, train_targets)
-    transformed_val = preprocessor.transform(val_frame)
-    feature_cols = [col for col in transformed_train.columns if col.startswith(scaled_feature_prefix)]
-    train_matrix = np.nan_to_num(transformed_train[feature_cols].to_numpy(dtype=np.float32))
-    val_matrix = np.nan_to_num(transformed_val[feature_cols].to_numpy(dtype=np.float32))
-    y_train, _ = build_survival_regression_target(train_targets, "censor_adjusted_log_time", 180.0)
-    y_val, _ = build_survival_regression_target(val_targets, "censor_adjusted_log_time", 180.0)
-    target_mean, target_std = float(y_train.mean()), float(y_train.std() or 1.0)
-    norm_train_y = ((y_train - target_mean) / target_std).astype(np.float32)
-    norm_val_y = ((y_val - target_mean) / target_std).astype(np.float32)
-    return train_matrix, val_matrix, norm_train_y, norm_val_y, train_targets, val_targets
-
-
-def run_mlp_training_validation_curves(
-    master_train: pd.DataFrame,
-    y_survival: pd.DataFrame,
-    cv_splits: Sequence[Tuple[np.ndarray, np.ndarray]],
-    experiment_results: Dict[str, dict],
-    n_epochs: int = 50,
-    random_state: int = DEFAULT_RANDOM_STATE,
-) -> None:
-    """Run diagnostic per-epoch train/val loss and C-index curves for the PyTorch MLP."""
-    train_matrix, val_matrix, norm_train_y, norm_val_y, train_targets, val_targets = _prepare_mlp_curve_tensors(
-        master_train, y_survival, cv_splits, experiment_results,
-    )
-    torch.manual_seed(int(random_state))
-    network = _build_mlp_network(train_matrix.shape[1], (256, 128), dropout_rate=0.1)
-    optimizer = torch.optim.AdamW(network.parameters(), lr=0.001, weight_decay=0.01)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=int(n_epochs))
-    train_tensor, target_tensor, val_tensor = torch.tensor(train_matrix), torch.tensor(norm_train_y), torch.tensor(val_matrix)
-    generator = np.random.default_rng(int(random_state))
-    history: Dict[str, List[float]] = {"epoch": [], "train_loss": [], "val_loss": [], "train_c": [], "val_c": []}
-    for epoch_index in range(int(n_epochs)):
-        network.train()
-        permutation = generator.permutation(len(train_matrix))
-        for start in range(0, len(train_matrix), 256):
-            batch_idx = torch.tensor(permutation[start:start + 256])
-            optimizer.zero_grad()
-            nn.MSELoss()(network(train_tensor[batch_idx]).squeeze(-1), target_tensor[batch_idx]).backward()
-            optimizer.step()
-        scheduler.step()
-        _record_mlp_epoch_history(network, train_tensor, val_tensor, norm_train_y, norm_val_y, train_targets, val_targets, epoch_index + 1, history)
-    _plot_mlp_history(history, _output_directory())
+def run_mlp_training_validation_curves(master_train: pd.DataFrame, y_survival: pd.DataFrame, cv_splits: Sequence[Tuple[np.ndarray, np.ndarray]], experiment_results: Dict[str, dict], n_epochs: int = 50, random_state: int = DEFAULT_RANDOM_STATE) -> None:
+    MLPDiagnosticCurveRunner(random_state=random_state).run(master_train, y_survival, cv_splits, experiment_results, n_epochs=n_epochs)

@@ -131,8 +131,33 @@ def resolve_forest_n_jobs(requested_jobs: int = -1) -> int:
     return requested_jobs
 
 
-class RandomForestSurvivalEstimator(BaseEstimator):
-    """Sklearn RandomForest adapted for censored survival risk ranking."""
+class BaseForestSurvivalEstimator(BaseEstimator):
+    """Parent adapter for tree-ensemble survival models (RF, RSF, ExtraSurvivalTrees)."""
+
+    model_display_name: str = "ForestSurvival"
+
+    def common_forest_kwargs(self) -> Dict[str, Any]:
+        return {
+            "n_estimators": self.n_estimators,
+            "max_depth": self.max_depth,
+            "min_samples_split": self.min_samples_split,
+            "min_samples_leaf": self.min_samples_leaf,
+            "max_features": self.max_features,
+            "bootstrap": self.bootstrap,
+            "random_state": self.random_state,
+            "n_jobs": resolve_forest_n_jobs(),
+        }
+
+    def prepare_feature_matrix(self, frame: pd.DataFrame, fit_columns: bool = False) -> np.ndarray:
+        if fit_columns:
+            self.feature_cols_ = resolve_scaled_feature_columns(frame, self.feature_prefix)
+        return frame.loc[:, self.feature_cols_].to_numpy(dtype=float)
+
+
+class RandomForestSurvivalEstimator(BaseForestSurvivalEstimator):
+    """Sklearn RandomForest adapter for censored survival risk ranking."""
+
+    model_display_name = random_forest_name
 
     def __init__(
         self,
@@ -176,35 +201,24 @@ class RandomForestSurvivalEstimator(BaseEstimator):
             event_col=self.event_col,
         )
         design_matrix = X.loc[train_mask, self.feature_cols_].to_numpy(dtype=float)
-        forest_kwargs: Dict[str, Any] = {
-            "n_estimators": self.n_estimators,
-            "max_depth": self.max_depth,
-            "min_samples_split": self.min_samples_split,
-            "min_samples_leaf": self.min_samples_leaf,
-            "max_features": self.max_features,
-            "bootstrap": self.bootstrap,
-            "random_state": self.random_state,
-            "n_jobs": resolve_forest_n_jobs(),
-        }
-        if self.target_mode == "early_event_prob":
-            self.model_ = RandomForestClassifier(**forest_kwargs)
-        else:
-            self.model_ = RandomForestRegressor(**forest_kwargs)
-        self.model_.fit(design_matrix, target_values)
+        forest_cls = RandomForestClassifier if self.target_mode == "early_event_prob" else RandomForestRegressor
+        self.model_ = forest_cls(**self.common_forest_kwargs()).fit(design_matrix, target_values)
         return self
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        design_matrix = X.loc[:, self.feature_cols_].to_numpy(dtype=float)
+        design_matrix = self.prepare_feature_matrix(X, fit_columns=False)
         if self.target_mode == "early_event_prob":
             probs = self.model_.predict_proba(design_matrix)
             risk_values = probs[:, 1] if probs.shape[1] > 1 else probs[:, 0]
         else:
             risk_values = self.model_.predict(design_matrix)
-        return pd.Series(risk_values, index=X.index, name=random_forest_name)
+        return pd.Series(risk_values, index=X.index, name=self.model_display_name)
 
 
-class RandomSurvivalForestEstimator(BaseEstimator):
-    """Wrapper for sksurv.ensemble.RandomSurvivalForest with native right-censoring support."""
+class BaseSksurvForestEstimator(BaseForestSurvivalEstimator):
+    """Parent adapter for scikit-survival forest ensembles (RSF and ExtraSurvivalTrees)."""
+
+    sksurv_forest_cls: Any = None
 
     def __init__(
         self,
@@ -230,32 +244,32 @@ class RandomSurvivalForestEstimator(BaseEstimator):
         self.duration_col = duration_col
         self.event_col = event_col
 
-    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "RandomSurvivalForestEstimator":
+    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "BaseSksurvForestEstimator":
         if not SKSURV_AVAILABLE:
-            raise ImportError("scikit-survival (sksurv) is required for RandomSurvivalForestEstimator.")
-        self.feature_cols_ = resolve_scaled_feature_columns(X, self.feature_prefix)
+            raise ImportError(f"scikit-survival (sksurv) is required for {type(self).__name__}.")
+        design_matrix = self.prepare_feature_matrix(X, fit_columns=True)
         target_frame = normalize_survival_target_frame(X, y, self.duration_col, self.event_col)
         structured_target = pack_structured_survival_target(target_frame, self.duration_col, self.event_col)
-        self.model_ = RandomSurvivalForest(
-            n_estimators=self.n_estimators,
-            max_depth=self.max_depth,
-            min_samples_split=self.min_samples_split,
-            min_samples_leaf=self.min_samples_leaf,
-            max_features=self.max_features,
-            bootstrap=self.bootstrap,
-            random_state=self.random_state,
-            n_jobs=resolve_forest_n_jobs(),
-        )
-        self.model_.fit(X.loc[:, self.feature_cols_].to_numpy(dtype=float), structured_target)
+        self.model_ = self.sksurv_forest_cls(**self.common_forest_kwargs()).fit(design_matrix, structured_target)
         return self
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        risk_values = self.model_.predict(X.loc[:, self.feature_cols_].to_numpy(dtype=float))
-        return pd.Series(risk_values, index=X.index, name=random_survival_forest_name)
+        risk_values = self.model_.predict(self.prepare_feature_matrix(X, fit_columns=False))
+        return pd.Series(risk_values, index=X.index, name=self.model_display_name)
 
 
-class ExtraSurvivalTreesEstimator(BaseEstimator):
-    """Wrapper for sksurv.ensemble.ExtraSurvivalTrees with randomized split thresholds."""
+class RandomSurvivalForestEstimator(BaseSksurvForestEstimator):
+    """Adapter for sksurv.ensemble.RandomSurvivalForest."""
+
+    model_display_name = random_survival_forest_name
+    sksurv_forest_cls = RandomSurvivalForest
+
+
+class ExtraSurvivalTreesEstimator(BaseSksurvForestEstimator):
+    """Adapter for sksurv.ensemble.ExtraSurvivalTrees (bootstrap=False by default)."""
+
+    model_display_name = extra_survival_trees_name
+    sksurv_forest_cls = ExtraSurvivalTrees
 
     def __init__(
         self,
@@ -270,39 +284,10 @@ class ExtraSurvivalTreesEstimator(BaseEstimator):
         duration_col: str = TIME_COL,
         event_col: str = EVENT_COL,
     ) -> None:
-        self.n_estimators = n_estimators
-        self.max_depth = max_depth
-        self.min_samples_split = min_samples_split
-        self.min_samples_leaf = min_samples_leaf
-        self.max_features = max_features
-        self.bootstrap = bootstrap
-        self.random_state = random_state
-        self.feature_prefix = feature_prefix
-        self.duration_col = duration_col
-        self.event_col = event_col
-
-    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "ExtraSurvivalTreesEstimator":
-        if not SKSURV_AVAILABLE:
-            raise ImportError("scikit-survival (sksurv) is required for ExtraSurvivalTreesEstimator.")
-        self.feature_cols_ = resolve_scaled_feature_columns(X, self.feature_prefix)
-        target_frame = normalize_survival_target_frame(X, y, self.duration_col, self.event_col)
-        structured_target = pack_structured_survival_target(target_frame, self.duration_col, self.event_col)
-        self.model_ = ExtraSurvivalTrees(
-            n_estimators=self.n_estimators,
-            max_depth=self.max_depth,
-            min_samples_split=self.min_samples_split,
-            min_samples_leaf=self.min_samples_leaf,
-            max_features=self.max_features,
-            bootstrap=self.bootstrap,
-            random_state=self.random_state,
-            n_jobs=resolve_forest_n_jobs(),
+        super().__init__(
+            n_estimators, max_depth, min_samples_split, min_samples_leaf, max_features,
+            bootstrap, random_state, feature_prefix, duration_col, event_col,
         )
-        self.model_.fit(X.loc[:, self.feature_cols_].to_numpy(dtype=float), structured_target)
-        return self
-
-    def predict(self, X: pd.DataFrame) -> pd.Series:
-        risk_values = self.model_.predict(X.loc[:, self.feature_cols_].to_numpy(dtype=float))
-        return pd.Series(risk_values, index=X.index, name=extra_survival_trees_name)
 
 
 def build_rf_pipelines(

@@ -1678,20 +1678,46 @@ class CandidateTimeoutError(TimeoutError):
     pass
 
 
-def _raise_candidate_timeout(limit_seconds: float, signum: int, frame) -> None:
-    """Top-level SIGALRM handler raising CandidateTimeoutError."""
-    raise CandidateTimeoutError(f"candidate fold exceeded max_candidate_seconds={limit_seconds:.0f}s, skipped")
+class CandidateCsvRepository:
+    """Hexagonal outbound repository persisting all notebook model candidates into one CSV."""
+
+    def __init__(self, filename: str = "all_candidates.csv") -> None:
+        self.filename = filename
+
+    def resolve_path(self) -> str:
+        output_dir = "/kaggle/working" if os.path.isdir("/kaggle/working") else "."
+        return os.path.join(output_dir, self.filename)
+
+    def upsert(self, cv_results_frame: pd.DataFrame, model_name: str) -> str:
+        csv_path = self.resolve_path()
+        labeled = cv_results_frame.copy()
+        labeled.insert(0, "model_name", str(model_name))
+        labeled["skipped_timeout_or_error"] = (
+            labeled["mean_test_score"].isna() if "mean_test_score" in labeled else False
+        )
+        skipped_count = int(labeled["skipped_timeout_or_error"].sum())
+        if os.path.exists(csv_path):
+            existing = pd.read_csv(csv_path)
+            if "model_name" in existing.columns:
+                existing = existing.loc[existing["model_name"] != str(model_name)]
+            combined = pd.concat([existing, labeled], ignore_index=True)
+        else:
+            combined = labeled
+        combined.to_csv(csv_path, index=False)
+        print(
+            f"Saved {len(labeled)} candidates for {model_name} into {csv_path} "
+            f"(total rows={len(combined)}, skipped={skipped_count})",
+            flush=True,
+        )
+        return csv_path
 
 
 class TimedCandidateEstimator(BaseEstimator):
-    """Wrap a pipeline; hard-interrupt a candidate fold fit after max_candidate_seconds.
+    """Wrap a pipeline; hard-interrupt a candidate fold fit after max_candidate_seconds."""
 
-    Uses SIGALRM/setitimer in the worker process main thread. Pure-Python and most
-    sklearn fits interrupt promptly; native GPU/C++ fits (XGBoost/CatBoost/LightGBM/
-    torch CUDA kernels) may only raise when control returns to Python, so a single
-    native call can overrun. Searchers use error_score=nan so timed-out candidates
-    are skipped completely and the search continues.
-    """
+    @staticmethod
+    def raise_timeout(limit_seconds: float, signum: int, frame) -> None:
+        raise CandidateTimeoutError(f"candidate fold exceeded max_candidate_seconds={limit_seconds:.0f}s, skipped")
 
     def __init__(self, pipeline=None, max_candidate_seconds: float = 300.0):
         self.pipeline = pipeline
@@ -1719,7 +1745,7 @@ class TimedCandidateEstimator(BaseEstimator):
         if limit <= 0:
             self.pipeline.fit(X, y, **kwargs); return self
         try:
-            old = _signal.signal(_signal.SIGALRM, partial(_raise_candidate_timeout, limit))
+            old = _signal.signal(_signal.SIGALRM, partial(self.raise_timeout, limit))
             _signal.setitimer(_signal.ITIMER_REAL, limit)
         except (ValueError, OSError, AttributeError) as exc:
             print(f"Candidate timeout unavailable in this thread ({exc}); fitting without hard timeout", flush=True)
@@ -1801,16 +1827,9 @@ def run_model_experiment(
     )
     cv_full = pd.DataFrame(searcher.cv_results_)
     try:
-        _slug = re.sub(r"[^A-Za-z0-9]+", "_", str(model_name)).strip("_")
-        _out_dir = "/kaggle/working" if os.path.isdir("/kaggle/working") else "."
-        _path = os.path.join(_out_dir, f"{_slug}_candidates.csv")
-        cv_full.to_csv(_path, index=False)
-        _skipped = int(cv_full["mean_test_score"].isna().sum()) if "mean_test_score" in cv_full else 0
-        cv_full["skipped_timeout_or_error"] = cv_full["mean_test_score"].isna() if "mean_test_score" in cv_full else False
-        cv_full.to_csv(_path, index=False)
-        print(f"Saved {len(cv_full)} candidates to {_path}; skipped (timeout/error)={_skipped}", flush=True)
-    except Exception as _exc:
-        print(f"Candidate CSV save failed for {model_name}: {_exc}", flush=True)
+        CandidateCsvRepository().upsert(cv_full, model_name=model_name)
+    except Exception as save_exc:
+        print(f"Candidate CSV save failed for {model_name}: {save_exc}", flush=True)
     cv_table = cv_full.sort_values("rank_test_score").head(10)
 
     return {

@@ -1,8 +1,8 @@
-"""Baseline-only survival estimators (Random Shuffle + ordered clinical/statistical baselines)."""
+"""Hexagonal baseline survival adapters built on BaseZeroFitBaseline and BaseLifelinesEstimator."""
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -66,42 +66,51 @@ except ModuleNotFoundError:
     from utils import SurvivalPreprocessor, rank_normalize_series
 
 
-class RandomShuffleBaseline(BaseEstimator):
+class BaseZeroFitBaseline(BaseEstimator):
+    """Parent class for zero-fit handcrafted clinical baselines."""
+
+    model_display_name: str = "Baseline"
+
+    def fit(self, X: pd.DataFrame, y: Optional[pd.DataFrame] = None) -> "BaseZeroFitBaseline":
+        self.is_fitted_ = True
+        return self
+
+    @staticmethod
+    def weighted_average(frame: pd.DataFrame, weights: pd.Series, name: str) -> pd.Series:
+        total_weight = max(1e-8, float(weights.sum()))
+        return frame.mul(weights, axis="columns").sum(axis="columns").div(total_weight).rename(name)
+
+
+class RandomShuffleBaseline(BaseZeroFitBaseline):
     """Zero-skill sanity baseline generating reproducible random risk scores (~0.50 C-index)."""
+
+    model_display_name = random_shuffle_name
 
     def __init__(self, random_state: int = DEFAULT_RANDOM_STATE) -> None:
         self.random_state = random_state
 
-    def fit(self, X: pd.DataFrame, y: Optional[pd.DataFrame] = None) -> "RandomShuffleBaseline":
-        self.is_fitted_ = True
-        return self
-
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        rng = np.random.default_rng(self.random_state)
-        return pd.Series(rng.random(len(X)), index=X.index, name=random_shuffle_name)
+        generator = np.random.default_rng(self.random_state)
+        return pd.Series(generator.random(len(X)), index=X.index, name=self.model_display_name)
 
 
-class LatestEcogBaseline(BaseEstimator):
+class LatestEcogBaseline(BaseZeroFitBaseline):
     """Zero-fit floor: ranks patients strictly by latest Day 0-99 ECOG score."""
 
-    def __init__(
-        self,
-        ecog_column: str = raw_ecog_column,
-        missing_fill: float = 0.5,
-    ) -> None:
+    model_display_name = latest_ecog_name
+
+    def __init__(self, ecog_column: str = raw_ecog_column, missing_fill: float = 0.5) -> None:
         self.ecog_column = ecog_column
         self.missing_fill = missing_fill
 
-    def fit(self, X: pd.DataFrame, y: Optional[pd.DataFrame] = None) -> "LatestEcogBaseline":
-        self.is_fitted_ = True
-        return self
-
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        return pd.to_numeric(X[self.ecog_column], errors="coerce").fillna(self.missing_fill).rename(latest_ecog_name)
+        return pd.to_numeric(X[self.ecog_column], errors="coerce").fillna(self.missing_fill).rename(self.model_display_name)
 
 
-class DayZeroStaticBaseline(BaseEstimator):
-    """Zero-fit, no joins: equal-weighted Day-Zero static clinical score."""
+class DayZeroStaticBaseline(BaseZeroFitBaseline):
+    """Zero-fit, no joins: weighted Day-Zero static clinical risk score."""
+
+    model_display_name = dayzero_static_name
 
     def __init__(
         self,
@@ -123,12 +132,8 @@ class DayZeroStaticBaseline(BaseEstimator):
         self.histgrad_col = histgrad_col
         self.therapies_col = therapies_col
 
-    def fit(self, X: pd.DataFrame, y: Optional[pd.DataFrame] = None) -> "DayZeroStaticBaseline":
-        self.is_fitted_ = True
-        return self
-
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        ranked_frame = pd.DataFrame(
+        ranked = pd.DataFrame(
             {
                 self.meta_sites_col: rank_normalize_series(X[self.meta_sites_col], higher_is_worse=True),
                 self.stage_col: rank_normalize_series(X[self.stage_col], higher_is_worse=True),
@@ -138,20 +143,16 @@ class DayZeroStaticBaseline(BaseEstimator):
             index=X.index,
         )
         weights = pd.Series(
-            {
-                self.meta_sites_col: self.weight_metaloc,
-                self.stage_col: self.weight_stage,
-                self.histgrad_col: self.weight_histgrad,
-                self.therapies_col: self.weight_therapy,
-            },
+            {self.meta_sites_col: self.weight_metaloc, self.stage_col: self.weight_stage, self.histgrad_col: self.weight_histgrad, self.therapies_col: self.weight_therapy},
             dtype=float,
         )
-        total_weight = max(1e-8, float(weights.sum()))
-        return ranked_frame.mul(weights, axis="columns").sum(axis="columns").div(total_weight).rename(dayzero_static_name)
+        return self.weighted_average(ranked, weights, self.model_display_name)
 
 
-class FiveBlockClinicalBaseline(BaseEstimator):
+class FiveBlockClinicalBaseline(BaseZeroFitBaseline):
     """Zero-fit, 5 joins: domain-weighted 5-block clinical risk score."""
+
+    model_display_name = five_block_clinical_name
 
     def __init__(
         self,
@@ -177,10 +178,6 @@ class FiveBlockClinicalBaseline(BaseEstimator):
         self.weight_qol_col = weight_qol_col
         self.adverse_events_col = adverse_events_col
 
-    def fit(self, X: pd.DataFrame, y: Optional[pd.DataFrame] = None) -> "FiveBlockClinicalBaseline":
-        self.is_fitted_ = True
-        return self
-
     def predict(self, X: pd.DataFrame) -> pd.Series:
         weights = pd.Series(
             {
@@ -192,13 +189,15 @@ class FiveBlockClinicalBaseline(BaseEstimator):
             },
             dtype=float,
         )
-        total_weight = max(1e-8, float(weights.sum()))
-        block_frame = X.loc[:, list(weights.index)]
-        return block_frame.mul(weights, axis="columns").sum(axis="columns").div(total_weight).rename(five_block_clinical_name)
+        return self.weighted_average(X.loc[:, list(weights.index)], weights, self.model_display_name)
 
 
-class CoxPHSurvivalEstimator(BaseEstimator):
-    """Penalised semi-parametric lifelines.CoxPHFitter wrapper."""
+class BaseLifelinesEstimator(BaseEstimator):
+    """Parent adapter for penalised lifelines survival models (CoxPH and Weibull AFT)."""
+
+    model_display_name: str = "LifelinesSurvival"
+    lifelines_cls: Any = None
+    clip_positive_duration: bool = False
 
     def __init__(
         self,
@@ -218,85 +217,59 @@ class CoxPHSurvivalEstimator(BaseEstimator):
         self.duration_col = duration_col
         self.event_col = event_col
 
-    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "CoxPHSurvivalEstimator":
+    def resolve_feature_columns(self, frame: pd.DataFrame) -> List[str]:
         if self.use_only_five_blocks:
-            self.feature_cols_: List[str] = [col for col in self.feature_columns if col in X.columns]
-        else:
-            self.feature_cols_ = [col for col in X.columns if col.startswith(self.feature_prefix)]
+            return [col for col in self.feature_columns if col in frame.columns]
+        return [col for col in frame.columns if col.startswith(self.feature_prefix)]
 
+    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "BaseLifelinesEstimator":
+        self.feature_cols_: List[str] = self.resolve_feature_columns(X)
         target_frame = y if isinstance(y, pd.DataFrame) else pd.DataFrame(y, index=X.index, columns=[self.duration_col, self.event_col])
         fit_frame = X.loc[:, self.feature_cols_].copy()
-        fit_frame[self.duration_col] = pd.to_numeric(target_frame[self.duration_col], errors="coerce").to_numpy(dtype=float)
+        durations = pd.to_numeric(target_frame[self.duration_col], errors="coerce")
+        if self.clip_positive_duration:
+            durations = durations.clip(lower=1e-3)
+        fit_frame[self.duration_col] = durations.to_numpy(dtype=float)
         fit_frame[self.event_col] = pd.to_numeric(target_frame[self.event_col], errors="coerce").to_numpy(dtype=int)
-
-        self.model_ = CoxPHFitter(penalizer=self.penalizer, l1_ratio=self.l1_ratio)
+        self.model_ = self.lifelines_cls(penalizer=self.penalizer, l1_ratio=self.l1_ratio)
         self.model_.fit(fit_frame, duration_col=self.duration_col, event_col=self.event_col)
         return self
+
+
+class CoxPHSurvivalEstimator(BaseLifelinesEstimator):
+    """Penalised semi-parametric lifelines.CoxPHFitter adapter."""
+
+    model_display_name = penalised_coxph_name
+    lifelines_cls = CoxPHFitter
+    clip_positive_duration = False
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
-        return self.model_.predict_partial_hazard(X.loc[:, self.feature_cols_]).rename(penalised_coxph_name)
+        return self.model_.predict_partial_hazard(X.loc[:, self.feature_cols_]).rename(self.model_display_name)
 
 
-class WeibullAFTSurvivalEstimator(BaseEstimator):
-    """Penalised parametric lifelines.WeibullAFTFitter returning -predict_median."""
+class WeibullAFTSurvivalEstimator(BaseLifelinesEstimator):
+    """Penalised parametric lifelines.WeibullAFTFitter adapter returning -predict_median."""
 
-    def __init__(
-        self,
-        penalizer: float = 0.1,
-        l1_ratio: float = 0.0,
-        use_only_five_blocks: bool = True,
-        feature_columns: Sequence[str] = default_five_block_scaled_columns,
-        feature_prefix: str = scaled_feature_prefix,
-        duration_col: str = TIME_COL,
-        event_col: str = EVENT_COL,
-    ) -> None:
-        self.penalizer = penalizer
-        self.l1_ratio = l1_ratio
-        self.use_only_five_blocks = use_only_five_blocks
-        self.feature_columns = feature_columns
-        self.feature_prefix = feature_prefix
-        self.duration_col = duration_col
-        self.event_col = event_col
-
-    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "WeibullAFTSurvivalEstimator":
-        if self.use_only_five_blocks:
-            self.feature_cols_: List[str] = [col for col in self.feature_columns if col in X.columns]
-        else:
-            self.feature_cols_ = [col for col in X.columns if col.startswith(self.feature_prefix)]
-
-        target_frame = y if isinstance(y, pd.DataFrame) else pd.DataFrame(y, index=X.index, columns=[self.duration_col, self.event_col])
-        fit_frame = X.loc[:, self.feature_cols_].copy()
-        fit_frame[self.duration_col] = pd.to_numeric(target_frame[self.duration_col], errors="coerce").clip(lower=1e-3).to_numpy(dtype=float)
-        fit_frame[self.event_col] = pd.to_numeric(target_frame[self.event_col], errors="coerce").to_numpy(dtype=int)
-
-        self.model_ = WeibullAFTFitter(penalizer=self.penalizer, l1_ratio=self.l1_ratio)
-        self.model_.fit(fit_frame, duration_col=self.duration_col, event_col=self.event_col)
-        return self
+    model_display_name = weibull_aft_name
+    lifelines_cls = WeibullAFTFitter
+    clip_positive_duration = True
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
         median_time = self.model_.predict_median(X.loc[:, self.feature_cols_])
         filled_median = median_time.fillna(float(median_time.median()))
-        return (-filled_median).rename(weibull_aft_name)
+        return (-filled_median).rename(self.model_display_name)
 
 
 def build_baseline_pipelines(
     random_state: int = DEFAULT_RANDOM_STATE,
     five_block_columns: Sequence[str] = default_five_block_scaled_columns,
 ) -> Dict[str, Pipeline]:
-    """Construct the ordered baseline sklearn Pipelines keyed by config baseline names."""
+    """Composition root wiring SurvivalPreprocessor + ordered baseline adapters."""
     return {
-        random_shuffle_name: Pipeline(
-            [("preprocessor", SurvivalPreprocessor()), ("model", RandomShuffleBaseline(random_state=random_state))]
-        ),
+        random_shuffle_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", RandomShuffleBaseline(random_state=random_state))]),
         latest_ecog_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", LatestEcogBaseline())]),
         dayzero_static_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", DayZeroStaticBaseline())]),
-        five_block_clinical_name: Pipeline(
-            [("preprocessor", SurvivalPreprocessor()), ("model", FiveBlockClinicalBaseline())]
-        ),
-        penalised_coxph_name: Pipeline(
-            [("preprocessor", SurvivalPreprocessor()), ("model", CoxPHSurvivalEstimator(feature_columns=five_block_columns))]
-        ),
-        weibull_aft_name: Pipeline(
-            [("preprocessor", SurvivalPreprocessor()), ("model", WeibullAFTSurvivalEstimator(feature_columns=five_block_columns))]
-        ),
+        five_block_clinical_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", FiveBlockClinicalBaseline())]),
+        penalised_coxph_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", CoxPHSurvivalEstimator(feature_columns=five_block_columns))]),
+        weibull_aft_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", WeibullAFTSurvivalEstimator(feature_columns=five_block_columns))]),
     }
