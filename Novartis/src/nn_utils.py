@@ -25,13 +25,14 @@ try:
         realmlp_name,
         scaled_feature_prefix,
         tabm_name,
+        tabpfn_name,
         vae_gbm_name,
         vae_linear_name,
         vae_nn_name,
         vae_surv_name,
         vae_transformer_name,
     )
-    from src.utils import SurvivalPreprocessor
+    from src.utils import SurvivalPreprocessor, augment_survival_training_data
     from src.baseline_utils import RandomShuffleBaseline
 except ModuleNotFoundError:
     from config import (
@@ -46,13 +47,14 @@ except ModuleNotFoundError:
         realmlp_name,
         scaled_feature_prefix,
         tabm_name,
+        tabpfn_name,
         vae_gbm_name,
         vae_linear_name,
         vae_nn_name,
         vae_surv_name,
         vae_transformer_name,
     )
-    from utils import SurvivalPreprocessor
+    from utils import SurvivalPreprocessor, augment_survival_training_data
     from baseline_utils import RandomShuffleBaseline
 
 try:
@@ -65,6 +67,13 @@ except ImportError:
     nn = None
     AveragedModel = None
     TORCH_AVAILABLE = False
+
+try:
+    from tabpfn import TabPFNRegressor
+    TABPFN_AVAILABLE = True
+except ImportError:
+    TabPFNRegressor = None
+    TABPFN_AVAILABLE = False
 try:
     from lightgbm import LGBMRegressor, early_stopping as lgb_early_stopping, log_evaluation as lgb_log_evaluation
     LIGHTGBM_AVAILABLE = True
@@ -374,9 +383,16 @@ class BasePyTabKitEstimator(BaseSurvivalEstimator):
         matrix = self.prepare_feature_matrix(X, fit_columns=True)
         target_spec = SurvivalTargetSpec("censor_adjusted_log_time", float(self.censor_bonus_days))
         raw_target, valid_mask = target_spec.transform(y)
+        aug_x, aug_y = augment_survival_training_data(
+            matrix[valid_mask],
+            raw_target[valid_mask].astype(np.float32),
+            n_copies=getattr(self, "augment_copies", 0),
+            noise_std=getattr(self, "augment_noise_std", 0.05),
+            random_state=self.random_state,
+        )
         safe_kwargs = self.filter_adapter_kwargs(self.adapter_class, self.build_adapter_kwargs())
         self.model_ = self.adapter_class(**safe_kwargs)
-        self.model_.fit(matrix[valid_mask], raw_target[valid_mask].astype(np.float32))
+        self.model_.fit(aug_x, aug_y.astype(np.float32))
         return self
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
@@ -396,8 +412,8 @@ class MLPSurvivalEstimator(BaseTorchSurvivalEstimator):
 
     def __init__(
         self, hidden_layer_sizes=(128, 64), alpha: float = 0.01, learning_rate_init: float = 0.001,
-        n_epochs: int = 40, max_iter: Optional[int] = None, batch_size: int = 128,
-        scheduler: str = "cosine", early_stopping: bool = True, patience: int = 12,
+        n_epochs: int = 50, max_iter: Optional[int] = None, batch_size: int = 128,
+        scheduler: str = "cosine", eta_min: float = 1e-6, early_stopping: bool = False, patience: int = 30,
         val_fraction: float = 0.15, dropout: float = 0.1,
         noise_std: float = 0.03, use_swa: bool = True, swa_start_frac: float = 0.5,
         target_mode: str = "censor_adjusted_log_time",
@@ -411,6 +427,7 @@ class MLPSurvivalEstimator(BaseTorchSurvivalEstimator):
         self.max_iter = max_iter
         self.batch_size = batch_size
         self.scheduler = scheduler
+        self.eta_min = eta_min
         self.early_stopping = early_stopping
         self.patience = patience
         self.val_fraction = val_fraction
@@ -437,7 +454,7 @@ class MLPSurvivalEstimator(BaseTorchSurvivalEstimator):
             n_epochs=epochs, batch_size=int(self.batch_size), learning_rate=float(self.learning_rate_init),
             weight_decay=float(self.alpha), scheduler=str(self.scheduler), early_stopping=bool(self.early_stopping),
             patience=int(self.patience), val_fraction=float(self.val_fraction), noise_std=float(self.noise_std),
-            use_swa=bool(self.use_swa), swa_start_frac=float(self.swa_start_frac),
+            use_swa=bool(self.use_swa), swa_start_frac=float(self.swa_start_frac), eta_min=float(self.eta_min),
         )
         loss_fn = nn.BCEWithLogitsLoss() if self.target_mode == "early_event_prob" else nn.MSELoss()
         self.net_ = self.fit_torch_network(network, train_x, norm_y, schedule, loss_fn, self.device_used_, int(self.random_state))
@@ -459,13 +476,16 @@ class RealMLPSurvivalEstimator(BasePyTabKitEstimator):
 
     def __init__(
         self, n_epochs: int = 100, lr: float = 0.04, batch_size: int = 256, scheduler: str = "cosine",
-        censor_bonus_days: float = 180.0, device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE,
+        censor_bonus_days: float = 180.0, augment_copies: int = 0, augment_noise_std: float = 0.05,
+        device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
         self.n_epochs = n_epochs
         self.lr = lr
         self.batch_size = batch_size
         self.scheduler = scheduler
         self.censor_bonus_days = censor_bonus_days
+        self.augment_copies = augment_copies
+        self.augment_noise_std = augment_noise_std
         self.device = device
         self.random_state = random_state
 
@@ -486,8 +506,9 @@ class TabMSurvivalEstimator(BasePyTabKitEstimator):
     def __init__(
         self, n_blocks: int = 2, k: int = 32, d_block: int = 512, dropout: float = 0.1,
         n_epochs: int = 100, lr: float = 0.001, weight_decay: float = 0.001, batch_size: int = 256,
-        scheduler: str = "cosine", censor_bonus_days: float = 180.0, device: str = "cuda",
-        random_state: int = DEFAULT_RANDOM_STATE,
+        scheduler: str = "cosine", censor_bonus_days: float = 180.0,
+        augment_copies: int = 0, augment_noise_std: float = 0.05,
+        device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
         self.n_blocks = n_blocks
         self.k = k
@@ -499,6 +520,8 @@ class TabMSurvivalEstimator(BasePyTabKitEstimator):
         self.batch_size = batch_size
         self.scheduler = scheduler
         self.censor_bonus_days = censor_bonus_days
+        self.augment_copies = augment_copies
+        self.augment_noise_std = augment_noise_std
         self.device = device
         self.random_state = random_state
 
@@ -591,10 +614,11 @@ class BaseVAESurvivalEstimator(BaseTorchSurvivalEstimator):
 
     def __init__(
         self, latent_dim: int = 16, hidden_dims: Any = (128, 64), dropout: float = 0.1,
-        n_epochs: int = 80, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
-        beta: float = 1.0, noise_std: float = 0.02, val_fraction: float = 0.15, patience: int = 10,
-        eta_min: float = 1e-5, target_mode: str = "censor_adjusted_log_time",
-        censor_bonus_days: float = 180.0, device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE,
+        n_epochs: int = 50, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
+        beta: float = 0.05, noise_std: float = 0.02, val_fraction: float = 0.15,
+        early_stopping: bool = False, patience: int = 30, eta_min: float = 1e-6,
+        target_mode: str = "censor_adjusted_log_time", censor_bonus_days: float = 180.0,
+        device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
         self.latent_dim = latent_dim
         self.hidden_dims = hidden_dims
@@ -606,6 +630,7 @@ class BaseVAESurvivalEstimator(BaseTorchSurvivalEstimator):
         self.beta = beta
         self.noise_std = noise_std
         self.val_fraction = val_fraction
+        self.early_stopping = early_stopping
         self.patience = patience
         self.eta_min = eta_min
         self.target_mode = target_mode
@@ -634,14 +659,15 @@ class BaseVAESurvivalEstimator(BaseTorchSurvivalEstimator):
             for key, val in zip(history.keys(), (tr_tot, tr_rec, tr_kl, va_tot, va_rec, va_kl)):
                 history[key].append(val)
             scheduler.step()
-            if va_tot < best_val - 1e-6:
-                best_val, stale = va_tot, 0
-                best_state = {k: v.detach().cpu().clone() for k, v in vae.state_dict().items()}
-            else:
-                stale += 1
-                if stale >= int(self.patience):
-                    break
-        if best_state is not None:
+            if bool(self.early_stopping):
+                if va_tot < best_val - 1e-6:
+                    best_val, stale = va_tot, 0
+                    best_state = {k: v.detach().cpu().clone() for k, v in vae.state_dict().items()}
+                else:
+                    stale += 1
+                    if stale >= int(self.patience):
+                        break
+        if bool(self.early_stopping) and best_state is not None:
             vae.load_state_dict({k: v.to(device_name) for k, v in best_state.items()})
         vae.eval()
         return vae, history, train_idx, val_idx
@@ -701,12 +727,13 @@ class VAELinearEstimator(BaseVAESurvivalEstimator):
 
     def __init__(
         self, latent_dim: int = 16, hidden_dims: Any = (128, 64), dropout: float = 0.1,
-        n_epochs: int = 80, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
-        beta: float = 1.0, noise_std: float = 0.02, val_fraction: float = 0.15, patience: int = 10,
-        eta_min: float = 1e-5, alpha: float = 1.0, target_mode: str = "censor_adjusted_log_time",
+        n_epochs: int = 50, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
+        beta: float = 0.05, noise_std: float = 0.02, val_fraction: float = 0.15,
+        early_stopping: bool = False, patience: int = 30, eta_min: float = 1e-6,
+        alpha: float = 1.0, target_mode: str = "censor_adjusted_log_time",
         censor_bonus_days: float = 180.0, device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
-        super().__init__(latent_dim, hidden_dims, dropout, n_epochs, lr, weight_decay, batch_size, beta, noise_std, val_fraction, patience, eta_min, target_mode, censor_bonus_days, device, random_state)
+        super().__init__(latent_dim, hidden_dims, dropout, n_epochs, lr, weight_decay, batch_size, beta, noise_std, val_fraction, early_stopping, patience, eta_min, target_mode, censor_bonus_days, device, random_state)
         self.alpha = alpha
 
     def fit_latent_head(self, latents: np.ndarray, norm_y: np.ndarray, survival_frame: pd.DataFrame, train_idx: np.ndarray, val_idx: np.ndarray) -> None:
@@ -723,14 +750,15 @@ class VAEGbmEstimator(BaseVAESurvivalEstimator):
 
     def __init__(
         self, latent_dim: int = 16, hidden_dims: Any = (128, 64), dropout: float = 0.1,
-        n_epochs: int = 80, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
-        beta: float = 1.0, noise_std: float = 0.02, val_fraction: float = 0.15, patience: int = 10,
-        eta_min: float = 1e-5, n_estimators: int = 200, learning_rate: float = 0.05, num_leaves: int = 31,
+        n_epochs: int = 50, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
+        beta: float = 0.05, noise_std: float = 0.02, val_fraction: float = 0.15,
+        early_stopping: bool = False, patience: int = 30, eta_min: float = 1e-6,
+        n_estimators: int = 200, learning_rate: float = 0.05, num_leaves: int = 31,
         max_depth: int = 6, subsample: float = 0.8, colsample_bytree: float = 0.8, reg_lambda: float = 1.0,
         target_mode: str = "censor_adjusted_log_time", censor_bonus_days: float = 180.0,
         device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
-        super().__init__(latent_dim, hidden_dims, dropout, n_epochs, lr, weight_decay, batch_size, beta, noise_std, val_fraction, patience, eta_min, target_mode, censor_bonus_days, device, random_state)
+        super().__init__(latent_dim, hidden_dims, dropout, n_epochs, lr, weight_decay, batch_size, beta, noise_std, val_fraction, early_stopping, patience, eta_min, target_mode, censor_bonus_days, device, random_state)
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
         self.num_leaves = num_leaves
@@ -744,11 +772,11 @@ class VAEGbmEstimator(BaseVAESurvivalEstimator):
             raise RuntimeError("LightGBM is required for VAE + LightGBM.")
         kwargs = self.filter_adapter_kwargs(LGBMRegressor, {
             "n_estimators": int(self.n_estimators), "learning_rate": float(self.learning_rate),
-            "num_leaves": int(self.num_leaves), "max_depth": int(self.max_depth),
+            "num_leaves": int(self.num_leaves), "max_depth": int(self.max_depth), "min_child_samples": 15,
             "subsample": float(self.subsample), "colsample_bytree": float(self.colsample_bytree),
             "reg_lambda": float(self.reg_lambda), "random_state": int(self.random_state), "verbose": -1, "n_jobs": -1,
         })
-        callbacks = [cb for cb in (lgb_early_stopping(25, verbose=False) if lgb_early_stopping else None, lgb_log_evaluation(0) if lgb_log_evaluation else None) if cb is not None]
+        callbacks = [cb for cb in (lgb_early_stopping(40, verbose=False) if lgb_early_stopping else None, lgb_log_evaluation(0) if lgb_log_evaluation else None) if cb is not None]
         self.head_ = LGBMRegressor(**kwargs)
         self.head_.fit(latents[train_idx], norm_y[train_idx], eval_set=[(latents[val_idx], norm_y[val_idx])], callbacks=callbacks)
 
@@ -763,30 +791,38 @@ class VAENNEstimator(BaseVAESurvivalEstimator):
 
     def __init__(
         self, latent_dim: int = 16, hidden_dims: Any = (128, 64), dropout: float = 0.1,
-        n_epochs: int = 80, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
-        beta: float = 1.0, noise_std: float = 0.02, val_fraction: float = 0.15, patience: int = 10,
-        eta_min: float = 1e-5, head_hidden: Any = (64, 32), head_dropout: float = 0.1,
-        head_lr: float = 1e-3, head_weight_decay: float = 1e-4, head_epochs: int = 60, head_patience: int = 10,
+        n_epochs: int = 50, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
+        beta: float = 0.05, noise_std: float = 0.02, val_fraction: float = 0.15,
+        early_stopping: bool = False, patience: int = 30, eta_min: float = 1e-6,
+        head_hidden: Any = (64, 32), head_dropout: float = 0.1, head_lr: float = 1e-3,
+        head_weight_decay: float = 1e-4, head_epochs: int = 50, head_early_stopping: bool = False,
+        head_patience: int = 30, head_eta_min: float = 1e-6,
         target_mode: str = "censor_adjusted_log_time", censor_bonus_days: float = 180.0,
         device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
-        super().__init__(latent_dim, hidden_dims, dropout, n_epochs, lr, weight_decay, batch_size, beta, noise_std, val_fraction, patience, eta_min, target_mode, censor_bonus_days, device, random_state)
+        super().__init__(latent_dim, hidden_dims, dropout, n_epochs, lr, weight_decay, batch_size, beta, noise_std, val_fraction, early_stopping, patience, eta_min, target_mode, censor_bonus_days, device, random_state)
         self.head_hidden = head_hidden
         self.head_dropout = head_dropout
         self.head_lr = head_lr
         self.head_weight_decay = head_weight_decay
         self.head_epochs = head_epochs
+        self.head_early_stopping = head_early_stopping
         self.head_patience = head_patience
+        self.head_eta_min = head_eta_min
 
     def fit_latent_head(self, latents: np.ndarray, norm_y: np.ndarray, survival_frame: pd.DataFrame, train_idx: np.ndarray, val_idx: np.ndarray) -> None:
         network = self.build_mlp_network(latents.shape[1], self.head_hidden, float(self.head_dropout)).to(self.device_used_)
+        use_head_es = bool(self.head_early_stopping)
         schedule = TrainingSchedule(
             n_epochs=int(self.head_epochs), batch_size=max(16, min(256, len(train_idx) // 4)),
             learning_rate=float(self.head_lr), weight_decay=float(self.head_weight_decay),
-            scheduler="cosine", early_stopping=True, patience=int(self.head_patience),
-            noise_std=0.0, use_swa=False,
+            scheduler="cosine", early_stopping=use_head_es, patience=int(self.head_patience),
+            noise_std=0.0, use_swa=False, eta_min=float(self.head_eta_min),
         )
-        self.head_net_ = self.fit_torch_network(network, latents, norm_y, schedule, nn.MSELoss(), self.device_used_, int(self.random_state), train_idx, val_idx)
+        self.head_net_ = self.fit_torch_network(
+            network, latents, norm_y, schedule, nn.MSELoss(), self.device_used_, int(self.random_state),
+            train_idx if use_head_es else np.arange(len(latents)), val_idx if use_head_es else None,
+        )
 
     def predict_latent_head(self, latents: np.ndarray) -> np.ndarray:
         self.head_net_.eval()
@@ -801,18 +837,21 @@ class VAETransformerEstimator(VAENNEstimator):
 
     def __init__(
         self, latent_dim: int = 16, hidden_dims: Any = (128, 64), dropout: float = 0.1,
-        n_epochs: int = 100, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
-        beta: float = 1.0, noise_std: float = 0.02, val_fraction: float = 0.15, patience: int = 12,
-        eta_min: float = 1e-5, n_heads: int = 4, n_layers: int = 2,
+        n_epochs: int = 50, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
+        beta: float = 0.05, noise_std: float = 0.02, val_fraction: float = 0.15,
+        early_stopping: bool = False, patience: int = 30, eta_min: float = 1e-6,
+        n_heads: int = 4, n_layers: int = 2,
         head_hidden: Any = (64, 32), head_dropout: float = 0.1, head_lr: float = 1e-3,
-        head_weight_decay: float = 1e-4, head_epochs: int = 60, head_patience: int = 10,
+        head_weight_decay: float = 1e-4, head_epochs: int = 50, head_early_stopping: bool = False,
+        head_patience: int = 30, head_eta_min: float = 1e-6,
         target_mode: str = "censor_adjusted_log_time", censor_bonus_days: float = 180.0,
         device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
         super().__init__(
             latent_dim, hidden_dims, dropout, n_epochs, lr, weight_decay, batch_size, beta, noise_std,
-            val_fraction, patience, eta_min, head_hidden, head_dropout, head_lr, head_weight_decay,
-            head_epochs, head_patience, target_mode, censor_bonus_days, device, random_state,
+            val_fraction, early_stopping, patience, eta_min, head_hidden, head_dropout, head_lr,
+            head_weight_decay, head_epochs, head_early_stopping, head_patience, head_eta_min,
+            target_mode, censor_bonus_days, device, random_state,
         )
         self.n_heads = n_heads
         self.n_layers = n_layers
@@ -831,12 +870,13 @@ class VAESurvivalEstimator(BaseVAESurvivalEstimator):
 
     def __init__(
         self, latent_dim: int = 16, hidden_dims: Any = (128, 64), dropout: float = 0.1,
-        n_epochs: int = 80, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
-        beta: float = 1.0, noise_std: float = 0.02, val_fraction: float = 0.15, patience: int = 10,
-        eta_min: float = 1e-5, penalizer: float = 0.1, l1_ratio: float = 0.0,
+        n_epochs: int = 50, lr: float = 1e-3, weight_decay: float = 1e-4, batch_size: int = 128,
+        beta: float = 0.05, noise_std: float = 0.02, val_fraction: float = 0.15,
+        early_stopping: bool = False, patience: int = 30, eta_min: float = 1e-6,
+        penalizer: float = 0.1, l1_ratio: float = 0.0,
         device: str = "cuda", random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
-        super().__init__(latent_dim, hidden_dims, dropout, n_epochs, lr, weight_decay, batch_size, beta, noise_std, val_fraction, patience, eta_min, "censor_adjusted_log_time", 180.0, device, random_state)
+        super().__init__(latent_dim, hidden_dims, dropout, n_epochs, lr, weight_decay, batch_size, beta, noise_std, val_fraction, early_stopping, patience, eta_min, "censor_adjusted_log_time", 180.0, device, random_state)
         self.penalizer = penalizer
         self.l1_ratio = l1_ratio
 
@@ -860,6 +900,68 @@ class VAESurvivalEstimator(BaseVAESurvivalEstimator):
 # 5. Composition Root (Pipeline Factories & Diagnostics)
 # ============================================================================
 
+class TabPFNSurvivalEstimator(BaseSurvivalEstimator):
+    """TabPFN v2 regressor adapter trained on martingale residuals or censor-adjusted log-time."""
+
+    model_display_name = tabpfn_name
+
+    def __init__(
+        self,
+        target_mode: str = "martingale",
+        censor_bonus_days: float = 180.0,
+        n_estimators: int = 8,
+        device: str = "cuda",
+        random_state: int = DEFAULT_RANDOM_STATE,
+    ) -> None:
+        self.target_mode = target_mode
+        self.censor_bonus_days = censor_bonus_days
+        self.n_estimators = n_estimators
+        self.device = device
+        self.random_state = random_state
+
+    @staticmethod
+    def compute_martingale_target(y: pd.DataFrame) -> np.ndarray:
+        times = np.clip(pd.to_numeric(y[TIME_COL], errors="coerce").to_numpy(dtype=float), 1e-3, None)
+        events = pd.to_numeric(y[EVENT_COL], errors="coerce").fillna(0).to_numpy(dtype=float)
+        _, inverse, counts = np.unique(times, return_inverse=True, return_counts=True)
+        deaths = np.bincount(inverse, weights=events)
+        at_risk = np.cumsum(counts[::-1])[::-1]
+        cum_hazard = np.cumsum(deaths / np.maximum(at_risk, 1.0))
+        return events - cum_hazard[inverse]
+
+    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "TabPFNSurvivalEstimator":
+        if not TABPFN_AVAILABLE:
+            raise ImportError("tabpfn is required for TabPFNSurvivalEstimator.")
+        matrix = self.prepare_feature_matrix(X, fit_columns=True)
+        if self.target_mode == "martingale":
+            target = self.compute_martingale_target(y).astype(np.float32)
+            valid_mask = np.ones(len(target), dtype=bool)
+            self.risk_sign_ = 1.0
+        else:
+            target_spec = SurvivalTargetSpec("censor_adjusted_log_time", float(self.censor_bonus_days))
+            target, valid_mask = target_spec.transform(y)
+            target = target.astype(np.float32)
+            self.risk_sign_ = -1.0
+        resolved_device = "cuda" if (self.device == "cuda" and TORCH_AVAILABLE and torch.cuda.is_available()) else "cpu"
+        safe_kwargs = self.filter_adapter_kwargs(
+            TabPFNRegressor,
+            {
+                "n_estimators": int(self.n_estimators),
+                "device": resolved_device,
+                "random_state": int(self.random_state),
+                "ignore_pretraining_limits": True,
+            },
+        )
+        self.model_ = TabPFNRegressor(**safe_kwargs)
+        self.model_.fit(matrix[valid_mask], target[valid_mask])
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        matrix = self.prepare_feature_matrix(X, fit_columns=False)
+        preds = np.asarray(self.model_.predict(matrix), dtype=float).reshape(len(matrix))
+        return pd.Series(self.risk_sign_ * preds, index=X.index, name=self.model_display_name)
+
+
 def build_nn_pipelines(random_state: int = DEFAULT_RANDOM_STATE, device: str = "cpu") -> Dict[str, Pipeline]:
     """Composition root wiring SurvivalPreprocessor + neural survival adapters."""
     pipelines: Dict[str, Pipeline] = {
@@ -870,6 +972,8 @@ def build_nn_pipelines(random_state: int = DEFAULT_RANDOM_STATE, device: str = "
         pipelines[realmlp_name] = Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", RealMLPSurvivalEstimator(device=device, random_state=random_state))])
     if TABM_AVAILABLE:
         pipelines[tabm_name] = Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", TabMSurvivalEstimator(device=device, random_state=random_state))])
+    if TABPFN_AVAILABLE:
+        pipelines[tabpfn_name] = Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", TabPFNSurvivalEstimator(device=device, random_state=random_state))])
     return pipelines
 
 

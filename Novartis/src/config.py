@@ -519,3 +519,103 @@ vae_nn_name: str = "VAE + MLP"
 vae_surv_name: str = "VAE + CoxPH"
 vae_transformer_name: str = "VAE-Transformer"
 blend_vae_all_name: str = "Blend (All VAE)"
+
+# Additional survival model identifiers (CoxRidge, Martingale Forest, AFT, IPCW, PairLogit, TabPFN)
+cox_ridge_name: str = "Cox Ridge"
+martingale_et_name: str = "Martingale ExtraTrees"
+xgboost_aft_name: str = "XGBoost AFT"
+lightgbm_ipcw_name: str = "LightGBM IPCW"
+pairwise_logit_name: str = "Pairwise Logit Ranker"
+tabpfn_name: str = "TabPFN v2"
+
+# Multi-horizon IPCW defaults
+DEFAULT_IPCW_HORIZONS_DAYS: Tuple[float, ...] = (180.0, 250.0, 350.0, 450.0, 600.0, 800.0, 1100.0)
+
+# Configurable vibration-style longitudinal signal stats
+DEFAULT_LONGITUDINAL_STATS: str = "mean|std|min|max|skew|kurt|iqr|rms|range"
+SUPPORTED_LONGITUDINAL_STATS: Tuple[str, ...] = (
+    "mean", "std", "min", "max", "skew", "kurt", "iqr", "rms", "range",
+)
+LONGITUDINAL_SIGNAL_SPECS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("VS", "VSTESTDAY", ("HRTRATE", "SYSBP", "DIABP", "WEIGHT")),
+    ("ECOG", "ECOGDAY", ("ECOG",)),
+    ("ECG", "ECGDAY", ("QTCFTIME", "RRINTERV", "EGHEARTRAT")),
+    ("QS1", "QSDAY", ("SCORE1", "SCORE2", "SCORE3")),
+    ("QS2", "QSDAY", ("SCORE4", "SCORE5")),
+)
+
+# Exponential recency decay & endocrine-resistance feature defaults
+RECENCY_DECAY_SCALES_YEARS: Tuple[float, ...] = (1.0, 3.0)
+recency_decay_feature_columns: Tuple[str, ...] = (
+    "recency_med_end_1y", "recency_med_end_3y",
+    "recency_med_start_1y", "recency_med_start_3y",
+    "recency_rad_end_1y", "recency_rad_end_3y",
+    "recency_sur_1y", "recency_sur_3y",
+    "recency_dx_recur_1y", "recency_dx_recur_3y",
+    "recency_any_prior_1y", "recency_any_prior_3y",
+    "is_denovo_stage4", "log_dx_days", "recur_log_dx_days",
+    "flag_prior_recent_or_ongoing", "flag_prior_recent_6m",
+    "flag_prior_prog_1y", "flag_prior_adv_or_prog",
+)
+
+# Domain-shift feature profiles for STUDYTYPE == 1 (trial) vs STUDYTYPE == 2 (registry)
+VALID_FEATURE_PROFILES: Tuple[str, ...] = ("full", "nosched", "clinical_compact")
+CLINICAL_COMPACT_CORE_COLUMNS: Tuple[str, ...] = (
+    "block_physical", "block_disease", "block_prior", "block_weight_qol", "block_adverse_events",
+    "n_meta_sites", "stage_jump", "days_since_initial_dx", "n_rec_pos", "is_chemo",
+    "has_rib_dose_action", "AGEGROUP", "MENOSTAT", "META", "STAGEBSL", "HISTGRAD",
+    *METALOC_COLUMNS, *RECSTATUS_COLUMNS, "THERAPY1", "THERAPY3",
+    "ecog_delta", "ecog_worsened", "weight_pct_change", "bmi", "latest_hr", "pulse_pressure",
+    "n_prior_meds", "n_prior_rad", "n_prior_sur",
+    *recency_decay_feature_columns,
+)
+
+# Additional survival model identifiers (CoxRidge, Martingale Forest, AFT, IPCW, PairLogit, TabPFN)
+cox_ridge_name: str = "Cox Ridge"
+martingale_et_name: str = "Martingale ExtraTrees"
+xgboost_aft_name: str = "XGBoost AFT"
+lightgbm_ipcw_name: str = "LightGBM IPCW"
+pairwise_logit_name: str = "Pairwise Logit Ranker"
+tabpfn_name: str = "TabPFN v2"
+
+# Multi-horizon IPCW defaults
+DEFAULT_IPCW_HORIZONS_DAYS: Tuple[float, ...] = (180.0, 250.0, 350.0, 450.0, 600.0, 800.0, 1100.0)
+
+# Configurable vibration-style longitudinal signal stats
+DEFAULT_LONGITUDINAL_STATS: str = "mean|std|min|max|skew|kurt|iqr|rms|range"
+SUPPORTED_LONGITUDINAL_STATS: Tuple[str, ...] = (
+    "mean", "std", "min", "max", "skew", "kurt", "iqr", "rms", "range",
+)
+LONGITUDINAL_SIGNAL_SPECS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("VS", "VSTESTDAY", ("HRTRATE", "SYSBP", "DIABP", "WEIGHT")),
+    ("ECOG", "ECOGDAY", ("ECOG",)),
+    ("ECG", "ECGDAY", ("QTCFTIME", "RRINTERV", "EGHEARTRAT")),
+    ("QS1", "QSDAY", ("SCORE1", "SCORE2", "SCORE3")),
+    ("QS2", "QSDAY", ("SCORE4", "SCORE5")),
+)
+
+# Exponential recency decay & endocrine-resistance feature defaults
+RECENCY_DECAY_SCALES_YEARS: Tuple[float, ...] = (1.0, 3.0)
+recency_decay_feature_columns: Tuple[str, ...] = (
+    "recency_med_end_1y", "recency_med_end_3y",
+    "recency_med_start_1y", "recency_med_start_3y",
+    "recency_rad_end_1y", "recency_rad_end_3y",
+    "recency_sur_1y", "recency_sur_3y",
+    "recency_dx_recur_1y", "recency_dx_recur_3y",
+    "recency_any_prior_1y", "recency_any_prior_3y",
+    "is_denovo_stage4", "log_dx_days", "recur_log_dx_days",
+    "flag_prior_recent_or_ongoing", "flag_prior_recent_6m",
+    "flag_prior_prog_1y", "flag_prior_adv_or_prog",
+)
+
+# Domain-shift feature profiles for STUDYTYPE == 1 (trial) vs STUDYTYPE == 2 (registry)
+VALID_FEATURE_PROFILES: Tuple[str, ...] = ("full", "nosched", "clinical_compact")
+CLINICAL_COMPACT_CORE_COLUMNS: Tuple[str, ...] = (
+    "block_physical", "block_disease", "block_prior", "block_weight_qol", "block_adverse_events",
+    "n_meta_sites", "stage_jump", "days_since_initial_dx", "n_rec_pos", "is_chemo",
+    "has_rib_dose_action", "AGEGROUP", "MENOSTAT", "META", "STAGEBSL", "HISTGRAD",
+    *METALOC_COLUMNS, *RECSTATUS_COLUMNS, "THERAPY1", "THERAPY3",
+    "ecog_delta", "ecog_worsened", "weight_pct_change", "bmi", "latest_hr", "pulse_pressure",
+    "n_prior_meds", "n_prior_rad", "n_prior_sur",
+    *recency_decay_feature_columns,
+)

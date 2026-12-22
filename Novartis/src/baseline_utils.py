@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 from lifelines import CoxPHFitter, WeibullAFTFitter
+from scipy.optimize import minimize
 from sklearn.base import BaseEstimator
 from sklearn.pipeline import Pipeline
 
@@ -20,6 +21,7 @@ try:
         block_physical_column,
         block_prior_column,
         block_weight_qol_column,
+        cox_ridge_name,
         dayzero_static_name,
         default_dayzero_weight,
         default_five_block_scaled_columns,
@@ -47,6 +49,7 @@ except ModuleNotFoundError:
         block_physical_column,
         block_prior_column,
         block_weight_qol_column,
+        cox_ridge_name,
         dayzero_static_name,
         default_dayzero_weight,
         default_five_block_scaled_columns,
@@ -260,6 +263,72 @@ class WeibullAFTSurvivalEstimator(BaseLifelinesEstimator):
         return (-filled_median).rename(self.model_display_name)
 
 
+class CoxRidgeEstimator(BaseEstimator):
+    """Direct L2-penalised Breslow Cox partial-likelihood estimator solved via L-BFGS-B."""
+
+    model_display_name = cox_ridge_name
+
+    def __init__(
+        self,
+        l2_penalty: float = 0.5,
+        max_iter: int = 500,
+        feature_prefix: str = scaled_feature_prefix,
+        duration_col: str = TIME_COL,
+        event_col: str = EVENT_COL,
+    ) -> None:
+        self.l2_penalty = l2_penalty
+        self.max_iter = max_iter
+        self.feature_prefix = feature_prefix
+        self.duration_col = duration_col
+        self.event_col = event_col
+
+    @staticmethod
+    def breslow_ridge_objective(
+        beta: np.ndarray,
+        matrix: np.ndarray,
+        times: np.ndarray,
+        events: np.ndarray,
+        l2_penalty: float,
+    ) -> tuple[float, np.ndarray]:
+        """Compute Breslow negative log partial likelihood + L2 penalty and its gradient."""
+        eta = matrix @ beta
+        shift = float(np.max(eta))
+        weights = np.exp(eta - shift)
+        risk_set = np.cumsum(weights)
+        weighted_x = np.cumsum(weights[:, None] * matrix, axis=0)
+        last_idx = np.searchsorted(-times, -times, side="right") - 1
+        s0 = np.maximum(risk_set[last_idx], 1e-12)
+        s1 = weighted_x[last_idx]
+        ev_mask = events == 1
+        n_events = max(int(ev_mask.sum()), 1)
+        log_lik = float(np.sum(eta[ev_mask] - np.log(s0[ev_mask]) - shift))
+        grad = matrix[ev_mask].sum(axis=0) - (s1[ev_mask] / s0[ev_mask, None]).sum(axis=0)
+        loss = -log_lik / n_events + 0.5 * float(l2_penalty) * float(beta @ beta)
+        grad_out = -grad / n_events + float(l2_penalty) * beta
+        return loss, grad_out
+
+    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "CoxRidgeEstimator":
+        self.feature_cols_: List[str] = [col for col in X.columns if col.startswith(self.feature_prefix)]
+        matrix = X.loc[:, self.feature_cols_].to_numpy(dtype=float)
+        times = np.clip(pd.to_numeric(y[self.duration_col], errors="coerce").to_numpy(dtype=float), 1e-3, None)
+        events = pd.to_numeric(y[self.event_col], errors="coerce").fillna(0).to_numpy(dtype=int)
+        order = np.argsort(-times, kind="mergesort")
+        res = minimize(
+            self.breslow_ridge_objective,
+            np.zeros(matrix.shape[1], dtype=float),
+            args=(matrix[order], times[order], events[order], float(self.l2_penalty)),
+            jac=True,
+            method="L-BFGS-B",
+            options={"maxiter": int(self.max_iter)},
+        )
+        self.coef_ = res.x
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        risk = X.loc[:, self.feature_cols_].to_numpy(dtype=float) @ self.coef_
+        return pd.Series(risk, index=X.index, name=self.model_display_name)
+
+
 def build_baseline_pipelines(
     random_state: int = DEFAULT_RANDOM_STATE,
     five_block_columns: Sequence[str] = default_five_block_scaled_columns,
@@ -272,4 +341,5 @@ def build_baseline_pipelines(
         five_block_clinical_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", FiveBlockClinicalBaseline())]),
         penalised_coxph_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", CoxPHSurvivalEstimator(feature_columns=five_block_columns))]),
         weibull_aft_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", WeibullAFTSurvivalEstimator(feature_columns=five_block_columns))]),
+        cox_ridge_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", CoxRidgeEstimator())]),
     }

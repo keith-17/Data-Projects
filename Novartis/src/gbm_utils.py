@@ -19,11 +19,13 @@ try:
         componentwise_gbm_name,
         deep_lightgbm_name,
         lightgbm_cox_name,
+        lightgbm_ipcw_name,
         random_shuffle_name,
         scaled_feature_prefix,
+        xgboost_aft_name,
         xgboost_cox_name,
     )
-    from src.utils import SurvivalPreprocessor, compute_lifelines_c_index
+    from src.utils import SurvivalPreprocessor, augment_survival_training_data, compute_lifelines_c_index
     from src.baseline_utils import RandomShuffleBaseline
 except ModuleNotFoundError:
     from config import (
@@ -36,11 +38,13 @@ except ModuleNotFoundError:
         componentwise_gbm_name,
         deep_lightgbm_name,
         lightgbm_cox_name,
+        lightgbm_ipcw_name,
         random_shuffle_name,
         scaled_feature_prefix,
+        xgboost_aft_name,
         xgboost_cox_name,
     )
-    from utils import SurvivalPreprocessor, compute_lifelines_c_index
+    from utils import SurvivalPreprocessor, augment_survival_training_data, compute_lifelines_c_index
     from baseline_utils import RandomShuffleBaseline
 
 try:
@@ -131,6 +135,25 @@ class BaseGBMSurvivalEstimator(BaseEstimator):
         hess_sorted = np.maximum(weights * sum_1 - weights * weights * sum_2, 1e-6)
         return grad_sorted[inverse], hess_sorted[inverse]
 
+    @staticmethod
+    def compute_nelson_aalen_hazard(times: np.ndarray, events: np.ndarray) -> np.ndarray:
+        """Compute per-patient Nelson-Aalen cumulative hazard H0(T)."""
+        _, inverse, counts = np.unique(times, return_inverse=True, return_counts=True)
+        deaths = np.bincount(inverse, weights=events.astype(float))
+        at_risk = np.cumsum(counts[::-1])[::-1]
+        return np.cumsum(deaths / np.maximum(at_risk, 1.0))[inverse]
+
+    @staticmethod
+    def compute_ipcw_censor_weights(times: np.ndarray, events: np.ndarray, clip_max: float = 10.0) -> np.ndarray:
+        """Compute normalized Inverse Probability of Censoring Weights via Kaplan-Meier."""
+        _, inverse, counts = np.unique(times, return_inverse=True, return_counts=True)
+        censored = np.bincount(inverse, weights=(1 - events).astype(float))
+        at_risk = np.cumsum(counts[::-1])[::-1]
+        surv_c = np.cumprod(1.0 - censored / np.maximum(at_risk, 1.0))
+        g_t = np.clip(surv_c[inverse], 1.0 / float(clip_max), 1.0)
+        weights = np.where(events == 1, 1.0 / g_t, 0.25)
+        return weights / max(float(np.mean(weights)), 1e-6)
+
     def to_risk_series(self, raw_scores: np.ndarray, index: pd.Index, sign: float = 1.0) -> pd.Series:
         return pd.Series(float(sign) * np.asarray(raw_scores, dtype=float), index=index, name=self.model_display_name)
 
@@ -147,7 +170,9 @@ class XGBoostCoxEstimator(BaseGBMSurvivalEstimator):
         self, objective_mode: str = "cox", n_estimators: int = 100, max_depth: int = 4,
         learning_rate: float = 0.05, subsample: float = 0.8, colsample_bytree: float = 0.8,
         min_child_weight: int = 5, reg_lambda: float = 1.0, reg_alpha: float = 0.0,
-        aft_sigma: float = 1.0, random_state: int = DEFAULT_RANDOM_STATE,
+        aft_sigma: float = 1.0, aft_loss_distribution: str = "normal",
+        augment_copies: int = 0, augment_noise_std: float = 0.05,
+        random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
         self.objective_mode = objective_mode
         self.n_estimators = n_estimators
@@ -159,11 +184,17 @@ class XGBoostCoxEstimator(BaseGBMSurvivalEstimator):
         self.reg_lambda = reg_lambda
         self.reg_alpha = reg_alpha
         self.aft_sigma = aft_sigma
+        self.aft_loss_distribution = aft_loss_distribution
+        self.augment_copies = augment_copies
+        self.augment_noise_std = augment_noise_std
         self.random_state = random_state
 
     def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "XGBoostCoxEstimator":
         matrix = self.prepare_matrix(X, fit_columns=True)
         times, events = self.unpack_survival(y)
+        matrix, times, events = augment_survival_training_data(
+            matrix, times, events, n_copies=self.augment_copies, noise_std=self.augment_noise_std, random_state=self.random_state
+        )
         params = {
             "max_depth": int(self.max_depth), "eta": float(self.learning_rate),
             "subsample": float(self.subsample), "colsample_bytree": float(self.colsample_bytree),
@@ -175,7 +206,13 @@ class XGBoostCoxEstimator(BaseGBMSurvivalEstimator):
             dtrain = xgb.DMatrix(matrix)
             dtrain.set_float_info("label_lower_bound", times)
             dtrain.set_float_info("label_upper_bound", np.where(events == 1, times, np.inf))
-            params.update({"objective": "survival:aft", "eval_metric": "aft-nloglik", "aft_loss_distribution": "normal", "aft_loss_distribution_scale": float(self.aft_sigma)})
+            params.update({
+                "objective": "survival:aft",
+                "eval_metric": "aft-nloglik",
+                "aft_loss_distribution": str(self.aft_loss_distribution),
+                "aft_loss_distribution_scale": float(self.aft_sigma),
+                "base_score": float(np.median(times)),
+            })
         else:
             dtrain = xgb.DMatrix(matrix, label=np.where(events == 1, times, -times))
             params.update({"objective": "survival:cox", "eval_metric": "cox-nloglik"})
@@ -191,6 +228,68 @@ class XGBoostCoxEstimator(BaseGBMSurvivalEstimator):
         return self.to_risk_series(raw, X.index, sign=-1.0 if self.objective_mode == "aft" else 1.0)
 
 
+class XGBoostAFTEstimator(XGBoostCoxEstimator):
+    """Child of XGBoostCoxEstimator using Accelerated Failure Time (Normal or Logistic)."""
+
+    model_display_name = xgboost_aft_name
+
+    def __init__(
+        self, n_estimators: int = 150, max_depth: int = 3, learning_rate: float = 0.03,
+        subsample: float = 0.8, colsample_bytree: float = 0.7, min_child_weight: int = 3,
+        reg_lambda: float = 5.0, reg_alpha: float = 0.5, aft_sigma: float = 1.2,
+        aft_loss_distribution: str = "normal", random_state: int = DEFAULT_RANDOM_STATE,
+    ) -> None:
+        super().__init__(
+            objective_mode="aft", n_estimators=n_estimators, max_depth=max_depth,
+            learning_rate=learning_rate, subsample=subsample, colsample_bytree=colsample_bytree,
+            min_child_weight=min_child_weight, reg_lambda=reg_lambda, reg_alpha=reg_alpha,
+            aft_sigma=aft_sigma, aft_loss_distribution=aft_loss_distribution, random_state=random_state,
+        )
+
+
+class LightGBMIPCWEstimator(BaseGBMSurvivalEstimator):
+    """LightGBM regressor on Nelson-Aalen cumulative hazard with IPCW weights & Tikhonov L2."""
+
+    model_display_name = lightgbm_ipcw_name
+
+    def __init__(
+        self, n_estimators: int = 120, learning_rate: float = 0.03, num_leaves: int = 15,
+        max_depth: int = 4, min_child_samples: int = 25, subsample: float = 0.8,
+        colsample_bytree: float = 0.7, reg_lambda: float = 10.0, reg_alpha: float = 0.5,
+        ipcw_clip_max: float = 10.0, random_state: int = DEFAULT_RANDOM_STATE,
+    ) -> None:
+        self.n_estimators = n_estimators
+        self.learning_rate = learning_rate
+        self.num_leaves = num_leaves
+        self.max_depth = max_depth
+        self.min_child_samples = min_child_samples
+        self.subsample = subsample
+        self.colsample_bytree = colsample_bytree
+        self.reg_lambda = reg_lambda
+        self.reg_alpha = reg_alpha
+        self.ipcw_clip_max = ipcw_clip_max
+        self.random_state = random_state
+
+    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "LightGBMIPCWEstimator":
+        matrix = self.prepare_matrix(X, fit_columns=True)
+        times, events = self.unpack_survival(y)
+        target_hazard = self.compute_nelson_aalen_hazard(times, events)
+        sample_weights = self.compute_ipcw_censor_weights(times, events, float(self.ipcw_clip_max))
+        self.model_ = lgb.LGBMRegressor(
+            objective="regression", n_estimators=int(self.n_estimators),
+            learning_rate=float(self.learning_rate), num_leaves=int(self.num_leaves),
+            max_depth=int(self.max_depth), min_child_samples=int(self.min_child_samples),
+            subsample=float(self.subsample), subsample_freq=1,
+            colsample_bytree=float(self.colsample_bytree), reg_lambda=float(self.reg_lambda),
+            reg_alpha=float(self.reg_alpha), random_state=self.random_state, n_jobs=1, verbosity=-1,
+        ).fit(matrix, target_hazard, sample_weight=sample_weights)
+        self.sign_ = self.orient_risk_sign(y, self.model_.predict(matrix))
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        return self.to_risk_series(self.model_.predict(self.prepare_matrix(X, fit_columns=False)), X.index, sign=self.sign_)
+
+
 class LightGBMCoxEstimator(BaseGBMSurvivalEstimator):
     """LightGBM survival adapter with custom vectorized Breslow Cox partial-likelihood objective."""
 
@@ -201,6 +300,7 @@ class LightGBMCoxEstimator(BaseGBMSurvivalEstimator):
         max_depth: int = 6, min_child_samples: int = 20, subsample: float = 0.8,
         colsample_bytree: float = 0.8, reg_lambda: float = 1.0, reg_alpha: float = 0.0,
         boosting_type: str = "gbdt", drop_rate: float = 0.1, skip_drop: float = 0.5, max_drop: int = 50,
+        augment_copies: int = 0, augment_noise_std: float = 0.05,
         random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
         self.n_estimators = n_estimators
@@ -216,11 +316,16 @@ class LightGBMCoxEstimator(BaseGBMSurvivalEstimator):
         self.drop_rate = drop_rate
         self.skip_drop = skip_drop
         self.max_drop = max_drop
+        self.augment_copies = augment_copies
+        self.augment_noise_std = augment_noise_std
         self.random_state = random_state
 
     def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "LightGBMCoxEstimator":
         matrix = self.prepare_matrix(X, fit_columns=True)
         signed_time = self.to_signed_time(y)
+        matrix, signed_time = augment_survival_training_data(
+            matrix, signed_time, n_copies=self.augment_copies, noise_std=self.augment_noise_std, random_state=self.random_state
+        )
         common = dict(
             objective=self.cox_breslow_objective, n_estimators=int(self.n_estimators),
             learning_rate=float(self.learning_rate), num_leaves=int(self.num_leaves), max_depth=int(self.max_depth),
@@ -252,11 +357,13 @@ class DeepLightGBMCoxEstimator(LightGBMCoxEstimator):
         max_depth: int = 10, min_child_samples: int = 10, subsample: float = 0.8,
         colsample_bytree: float = 0.8, reg_lambda: float = 1.0, reg_alpha: float = 0.0,
         boosting_type: str = "dart", drop_rate: float = 0.1, skip_drop: float = 0.5, max_drop: int = 50,
+        augment_copies: int = 0, augment_noise_std: float = 0.05,
         random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
         super().__init__(
             n_estimators, learning_rate, num_leaves, max_depth, min_child_samples, subsample,
-            colsample_bytree, reg_lambda, reg_alpha, boosting_type, drop_rate, skip_drop, max_drop, random_state,
+            colsample_bytree, reg_lambda, reg_alpha, boosting_type, drop_rate, skip_drop, max_drop,
+            augment_copies, augment_noise_std, random_state,
         )
 
 
@@ -268,7 +375,8 @@ class CatBoostCoxEstimator(BaseGBMSurvivalEstimator):
     def __init__(
         self, loss_mode: str = "cox", iterations: int = 100, learning_rate: float = 0.05,
         depth: int = 5, l2_leaf_reg: float = 3.0, subsample: float = 0.8,
-        censor_bonus_days: float = 180.0, random_state: int = DEFAULT_RANDOM_STATE,
+        censor_bonus_days: float = 180.0, augment_copies: int = 0, augment_noise_std: float = 0.05,
+        random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
         self.loss_mode = loss_mode
         self.iterations = iterations
@@ -277,11 +385,16 @@ class CatBoostCoxEstimator(BaseGBMSurvivalEstimator):
         self.l2_leaf_reg = l2_leaf_reg
         self.subsample = subsample
         self.censor_bonus_days = censor_bonus_days
+        self.augment_copies = augment_copies
+        self.augment_noise_std = augment_noise_std
         self.random_state = random_state
 
     def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "CatBoostCoxEstimator":
         matrix = self.prepare_matrix(X, fit_columns=True)
         times, events = self.unpack_survival(y)
+        matrix, times, events = augment_survival_training_data(
+            matrix, times, events, n_copies=self.augment_copies, noise_std=self.augment_noise_std, random_state=self.random_state
+        )
         if self.loss_mode == "cox":
             label, loss_function = np.where(events == 1, times, -times), "Cox"
         else:
@@ -339,9 +452,11 @@ def build_gbm_pipelines(random_state: int = DEFAULT_RANDOM_STATE, include_sksurv
     }
     if XGBOOST_AVAILABLE:
         pipelines[xgboost_cox_name] = Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", XGBoostCoxEstimator(random_state=random_state))])
+        pipelines[xgboost_aft_name] = Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", XGBoostAFTEstimator(random_state=random_state))])
     if LIGHTGBM_AVAILABLE:
         pipelines[lightgbm_cox_name] = Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", LightGBMCoxEstimator(random_state=random_state))])
         pipelines[deep_lightgbm_name] = Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", DeepLightGBMCoxEstimator(random_state=random_state))])
+        pipelines[lightgbm_ipcw_name] = Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", LightGBMIPCWEstimator(random_state=random_state))])
     if CATBOOST_AVAILABLE:
         pipelines[catboost_cox_name] = Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", CatBoostCoxEstimator(random_state=random_state))])
     if include_sksurv and SKSURV_AVAILABLE:

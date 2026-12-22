@@ -5,11 +5,20 @@ from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
+from scipy.special import expit
 from sklearn.base import BaseEstimator
-from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.tree import DecisionTreeClassifier
+
+try:
+    from catboost import CatBoostClassifier
+    CATBOOST_AVAILABLE = True
+except ImportError:
+    CatBoostClassifier = None
+    CATBOOST_AVAILABLE = False
 
 try:
     from src.config import (
@@ -22,6 +31,7 @@ try:
         fast_survival_svm_name,
         multi_horizon_name,
         pairwise_diff_name,
+        pairwise_logit_name,
         penalised_coxph_name,
         pycox_discrete_name,
         random_shuffle_name,
@@ -41,6 +51,7 @@ except ModuleNotFoundError:
         fast_survival_svm_name,
         multi_horizon_name,
         pairwise_diff_name,
+        pairwise_logit_name,
         penalised_coxph_name,
         pycox_discrete_name,
         random_shuffle_name,
@@ -198,8 +209,21 @@ class PairwiseDifferenceClassifier(BaseRankingSurvivalEstimator):
         return self.to_risk_series(risk, X.index)
 
 
+def compute_km_censor_survival(
+    times: np.ndarray,
+    events: np.ndarray,
+    query_times: np.ndarray,
+) -> np.ndarray:
+    """Evaluate Kaplan-Meier censoring survival probability G(t) at query_times."""
+    unique_t, inverse, counts = np.unique(times, return_inverse=True, return_counts=True)
+    at_risk = np.cumsum(counts[::-1])[::-1]
+    censored = np.bincount(inverse, weights=(1 - events).astype(float))
+    surv_after = np.r_[1.0, np.cumprod(1.0 - censored / np.maximum(at_risk, 1.0))]
+    return surv_after[np.searchsorted(unique_t, query_times, side="left")]
+
+
 class MultiHorizonClassifier(BaseRankingSurvivalEstimator):
-    """Multi-horizon binary classifier adapter averaging progression probabilities across horizons."""
+    """Multi-horizon binary classifier adapter with optional IPCW weights & CatBoost/ET backends."""
 
     model_display_name = multi_horizon_name
 
@@ -207,6 +231,9 @@ class MultiHorizonClassifier(BaseRankingSurvivalEstimator):
         self, base_model: str = "logistic", C: float = 1.0, hgb_max_iter: int = 200,
         hgb_learning_rate: float = 0.05, hgb_max_depth: int = 3,
         horizons: Sequence[float] = (180.0, 365.0, 540.0, 730.0),
+        use_ipcw_weights: bool = False, ipcw_clip_max: float = 5.0,
+        catboost_iterations: int = 200, catboost_depth: int = 4,
+        catboost_lr: float = 0.035, catboost_l2: float = 12.0,
         random_state: int = DEFAULT_RANDOM_STATE,
     ) -> None:
         self.base_model = base_model
@@ -215,9 +242,26 @@ class MultiHorizonClassifier(BaseRankingSurvivalEstimator):
         self.hgb_learning_rate = hgb_learning_rate
         self.hgb_max_depth = hgb_max_depth
         self.horizons = horizons
+        self.use_ipcw_weights = use_ipcw_weights
+        self.ipcw_clip_max = ipcw_clip_max
+        self.catboost_iterations = catboost_iterations
+        self.catboost_depth = catboost_depth
+        self.catboost_lr = catboost_lr
+        self.catboost_l2 = catboost_l2
         self.random_state = random_state
 
     def build_base_classifier(self):
+        if self.base_model == "catboost" and CATBOOST_AVAILABLE:
+            return CatBoostClassifier(
+                iterations=int(self.catboost_iterations), depth=int(self.catboost_depth),
+                learning_rate=float(self.catboost_lr), l2_leaf_reg=float(self.catboost_l2),
+                random_seed=int(self.random_state), verbose=False, allow_writing_files=False,
+            )
+        if self.base_model == "extra_trees":
+            return ExtraTreesClassifier(
+                n_estimators=250, max_depth=int(self.hgb_max_depth) + 3, min_samples_leaf=10,
+                max_features=0.5, random_state=self.random_state, n_jobs=1,
+            )
         if self.base_model == "hgb":
             return HistGradientBoostingClassifier(
                 max_iter=int(self.hgb_max_iter), learning_rate=float(self.hgb_learning_rate),
@@ -234,7 +278,14 @@ class MultiHorizonClassifier(BaseRankingSurvivalEstimator):
             label = ((times <= float(horizon)) & (events == 1)).astype(int)
             if known.sum() < 20 or label[known].sum() < 5 or (1 - label[known]).sum() < 5:
                 continue
-            self.models_.append((float(horizon), self.build_base_classifier().fit(matrix[known], label[known])))
+            clf = self.build_base_classifier()
+            if self.use_ipcw_weights:
+                censor_surv = compute_km_censor_survival(times, events, np.minimum(times[known], float(horizon)))
+                weights = 1.0 / np.clip(censor_surv, 1.0 / float(self.ipcw_clip_max), 1.0)
+                clf.fit(matrix[known], label[known], sample_weight=weights)
+            else:
+                clf.fit(matrix[known], label[known])
+            self.models_.append((float(horizon), clf))
         return self
 
     def predict(self, X: pd.DataFrame) -> pd.Series:
@@ -243,6 +294,66 @@ class MultiHorizonClassifier(BaseRankingSurvivalEstimator):
             return self.to_risk_series(np.zeros(len(matrix)), X.index)
         risk = np.mean([model.predict_proba(matrix)[:, 1] for _, model in self.models_], axis=0)
         return self.to_risk_series(risk, X.index)
+
+
+class PairwiseLogitRanker(BaseRankingSurvivalEstimator):
+    """Direct L2 comparable-pairs logistic ranker solved via L-BFGS-B (smooth C-index surrogate)."""
+
+    model_display_name = pairwise_logit_name
+
+    def __init__(
+        self, l2_penalty: float = 1.0, max_pairs: int = 200000,
+        max_iter: int = 400, random_state: int = DEFAULT_RANDOM_STATE,
+    ) -> None:
+        self.l2_penalty = l2_penalty
+        self.max_pairs = max_pairs
+        self.max_iter = max_iter
+        self.random_state = random_state
+
+    @staticmethod
+    def pairwise_logit_objective(
+        weights: np.ndarray,
+        matrix: np.ndarray,
+        i_idx: np.ndarray,
+        j_idx: np.ndarray,
+        l2_penalty: float,
+    ) -> Tuple[float, np.ndarray]:
+        """Compute comparable-pairs logistic loss + L2 penalty and gradient."""
+        scores = matrix @ weights
+        delta = scores[j_idx] - scores[i_idx]
+        probs = expit(delta) / max(len(i_idx), 1)
+        n_rows = matrix.shape[0]
+        row_grad = np.bincount(j_idx, weights=probs, minlength=n_rows) - np.bincount(i_idx, weights=probs, minlength=n_rows)
+        loss = float(np.logaddexp(0.0, delta).mean()) + 0.5 * float(l2_penalty) * float(weights @ weights)
+        grad = matrix.T @ row_grad + float(l2_penalty) * weights
+        return loss, grad
+
+    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "PairwiseLogitRanker":
+        matrix = self.prepare_matrix(X, fit_columns=True)
+        times, events = self.unpack_survival(y)
+        comparable = ((times[:, None] < times[None, :]) | ((times[:, None] == times[None, :]) & (events[None, :] == 0))) & (events[:, None] == 1)
+        i_idx, j_idx = np.nonzero(comparable)
+        if len(i_idx) == 0:
+            self.coef_ = np.zeros(matrix.shape[1], dtype=float)
+            return self
+        if len(i_idx) > int(self.max_pairs):
+            rng = np.random.default_rng(self.random_state)
+            chosen = rng.choice(len(i_idx), size=int(self.max_pairs), replace=False)
+            i_idx, j_idx = i_idx[chosen], j_idx[chosen]
+        res = minimize(
+            self.pairwise_logit_objective,
+            np.zeros(matrix.shape[1], dtype=float),
+            args=(matrix, i_idx, j_idx, float(self.l2_penalty)),
+            jac=True,
+            method="L-BFGS-B",
+            options={"maxiter": int(self.max_iter)},
+        )
+        self.coef_ = res.x
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        matrix = self.prepare_matrix(X, fit_columns=False)
+        return self.to_risk_series(matrix @ self.coef_, X.index)
 
 
 class PycoxDiscreteHazardEstimator(BaseRankingSurvivalEstimator):
@@ -302,6 +413,7 @@ def build_survival_pipelines(random_state: int = DEFAULT_RANDOM_STATE) -> Dict[s
     pipelines: Dict[str, Pipeline] = {
         random_shuffle_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", RandomShuffleBaseline(random_state=random_state))]),
         pairwise_diff_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", PairwiseDifferenceClassifier(random_state=random_state))]),
+        pairwise_logit_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", PairwiseLogitRanker(random_state=random_state))]),
         multi_horizon_name: Pipeline([("preprocessor", SurvivalPreprocessor()), ("model", MultiHorizonClassifier(random_state=random_state))]),
     }
     if SKSURV_AVAILABLE:

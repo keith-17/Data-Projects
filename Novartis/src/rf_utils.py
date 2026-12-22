@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from sklearn.base import BaseEstimator
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.ensemble import ExtraTreesRegressor, RandomForestClassifier, RandomForestRegressor
 from sklearn.inspection import permutation_importance
 from sklearn.pipeline import Pipeline
 
@@ -33,12 +33,13 @@ try:
         EVENT_COL,
         TIME_COL,
         extra_survival_trees_name,
+        martingale_et_name,
         random_forest_name,
         random_shuffle_name,
         random_survival_forest_name,
         scaled_feature_prefix,
     )
-    from src.utils import SurvivalPreprocessor, compute_lifelines_c_index
+    from src.utils import SurvivalPreprocessor, augment_survival_training_data, compute_lifelines_c_index
 except ModuleNotFoundError:
     from baseline_utils import RandomShuffleBaseline
     from config import (
@@ -50,12 +51,13 @@ except ModuleNotFoundError:
         EVENT_COL,
         TIME_COL,
         extra_survival_trees_name,
+        martingale_et_name,
         random_forest_name,
         random_shuffle_name,
         random_survival_forest_name,
         scaled_feature_prefix,
     )
-    from utils import SurvivalPreprocessor, compute_lifelines_c_index
+    from utils import SurvivalPreprocessor, augment_survival_training_data, compute_lifelines_c_index
 
 
 def resolve_scaled_feature_columns(
@@ -170,6 +172,8 @@ class RandomForestSurvivalEstimator(BaseForestSurvivalEstimator):
         min_samples_leaf: int = 5,
         max_features: str | float = "sqrt",
         bootstrap: bool = True,
+        augment_copies: int = 0,
+        augment_noise_std: float = 0.05,
         random_state: int = DEFAULT_RANDOM_STATE,
         feature_prefix: str = scaled_feature_prefix,
         duration_col: str = TIME_COL,
@@ -184,6 +188,8 @@ class RandomForestSurvivalEstimator(BaseForestSurvivalEstimator):
         self.min_samples_leaf = min_samples_leaf
         self.max_features = max_features
         self.bootstrap = bootstrap
+        self.augment_copies = augment_copies
+        self.augment_noise_std = augment_noise_std
         self.random_state = random_state
         self.feature_prefix = feature_prefix
         self.duration_col = duration_col
@@ -201,6 +207,9 @@ class RandomForestSurvivalEstimator(BaseForestSurvivalEstimator):
             event_col=self.event_col,
         )
         design_matrix = X.loc[train_mask, self.feature_cols_].to_numpy(dtype=float)
+        design_matrix, target_values = augment_survival_training_data(
+            design_matrix, target_values, n_copies=self.augment_copies, noise_std=self.augment_noise_std, random_state=self.random_state
+        )
         forest_cls = RandomForestClassifier if self.target_mode == "early_event_prob" else RandomForestRegressor
         self.model_ = forest_cls(**self.common_forest_kwargs()).fit(design_matrix, target_values)
         return self
@@ -290,17 +299,85 @@ class ExtraSurvivalTreesEstimator(BaseSksurvForestEstimator):
         )
 
 
+def compute_martingale_residuals(times: np.ndarray, events: np.ndarray) -> np.ndarray:
+    """Compute Nelson-Aalen null martingale residuals E - H0(T) (higher = earlier progression)."""
+    time_arr = np.asarray(times, dtype=float)
+    event_arr = np.asarray(events, dtype=float)
+    _, inverse, counts = np.unique(time_arr, return_inverse=True, return_counts=True)
+    deaths = np.bincount(inverse, weights=event_arr)
+    at_risk = np.cumsum(counts[::-1])[::-1]
+    cum_hazard = np.cumsum(deaths / np.maximum(at_risk, 1.0))
+    return event_arr - cum_hazard[inverse]
+
+
+class MartingaleForestEstimator(BaseForestSurvivalEstimator):
+    """ExtraTrees or RandomForest regressor trained on Nelson-Aalen martingale residuals."""
+
+    model_display_name = martingale_et_name
+
+    def __init__(
+        self,
+        forest_kind: str = "extra_trees",
+        n_estimators: int = DEFAULT_RF_N_ESTIMATORS,
+        max_depth: Optional[int] = 8,
+        min_samples_split: int = 10,
+        min_samples_leaf: int = 15,
+        max_features: str | float = 0.3,
+        bootstrap: bool = False,
+        augment_copies: int = 0,
+        augment_noise_std: float = 0.05,
+        random_state: int = DEFAULT_RANDOM_STATE,
+        feature_prefix: str = scaled_feature_prefix,
+        duration_col: str = TIME_COL,
+        event_col: str = EVENT_COL,
+    ) -> None:
+        self.forest_kind = forest_kind
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.min_samples_split = min_samples_split
+        self.min_samples_leaf = min_samples_leaf
+        self.max_features = max_features
+        self.bootstrap = bootstrap
+        self.augment_copies = augment_copies
+        self.augment_noise_std = augment_noise_std
+        self.random_state = random_state
+        self.feature_prefix = feature_prefix
+        self.duration_col = duration_col
+        self.event_col = event_col
+
+    def fit(self, X: pd.DataFrame, y: pd.DataFrame) -> "MartingaleForestEstimator":
+        design_matrix = self.prepare_feature_matrix(X, fit_columns=True)
+        target_frame = normalize_survival_target_frame(X, y, self.duration_col, self.event_col)
+        residuals = compute_martingale_residuals(
+            target_frame[self.duration_col].to_numpy(dtype=float),
+            target_frame[self.event_col].to_numpy(dtype=float),
+        )
+        design_matrix, residuals = augment_survival_training_data(
+            design_matrix, residuals, n_copies=self.augment_copies, noise_std=self.augment_noise_std, random_state=self.random_state
+        )
+        forest_cls = ExtraTreesRegressor if self.forest_kind == "extra_trees" else RandomForestRegressor
+        self.model_ = forest_cls(**self.common_forest_kwargs()).fit(design_matrix, residuals)
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        risk_values = self.model_.predict(self.prepare_feature_matrix(X, fit_columns=False))
+        return pd.Series(risk_values, index=X.index, name=self.model_display_name)
+
+
 def build_rf_pipelines(
     random_state: int = DEFAULT_RANDOM_STATE,
     include_sksurv_models: bool = True,
 ) -> Dict[str, Pipeline]:
-    """Build ordered pipelines for RandomShuffle, RandomForest, RSF, and ExtraSurvivalTrees."""
+    """Build ordered pipelines for RandomShuffle, RandomForest, Martingale ExtraTrees, RSF, and EST."""
     pipelines: Dict[str, Pipeline] = {
         random_shuffle_name: Pipeline(
             [("preprocessor", SurvivalPreprocessor()), ("model", RandomShuffleBaseline(random_state=random_state))]
         ),
         random_forest_name: Pipeline(
             [("preprocessor", SurvivalPreprocessor()), ("model", RandomForestSurvivalEstimator(random_state=random_state))]
+        ),
+        martingale_et_name: Pipeline(
+            [("preprocessor", SurvivalPreprocessor()), ("model", MartingaleForestEstimator(random_state=random_state))]
         ),
     }
     if include_sksurv_models and SKSURV_AVAILABLE:

@@ -12,6 +12,9 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from IPython.display import display
+from scipy import stats
+from sklearn.base import clone
+from sklearn.model_selection import learning_curve
 
 try:
     import torch
@@ -1240,3 +1243,174 @@ def run_rf_training_validation_curves(master_train: pd.DataFrame, y_survival: pd
 
 def run_mlp_training_validation_curves(master_train: pd.DataFrame, y_survival: pd.DataFrame, cv_splits: Sequence[Tuple[np.ndarray, np.ndarray]], experiment_results: Dict[str, dict], n_epochs: int = 50, random_state: int = DEFAULT_RANDOM_STATE) -> None:
     MLPDiagnosticCurveRunner(random_state=random_state).run(master_train, y_survival, cv_splits, experiment_results, n_epochs=n_epochs)
+
+
+def compute_survival_failure_table(
+    y_survival: pd.DataFrame,
+    risk_scores: np.ndarray,
+    n_bins: int = 12,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Compute per-patient rank residuals and binned over/under-risk share bands for failure analysis."""
+    times = pd.to_numeric(y_survival[TIME_COL], errors="coerce").to_numpy(dtype=float)
+    events = pd.to_numeric(y_survival[EVENT_COL], errors="coerce").fillna(0).to_numpy(dtype=int)
+    n_rows = len(times)
+    actual_risk_rank = stats.rankdata(-times, method="average") / max(n_rows, 1)
+    pred_risk_rank = stats.rankdata(np.asarray(risk_scores, dtype=float), method="average") / max(n_rows, 1)
+    residual = pred_risk_rank - actual_risk_rank
+    patterns = np.where(
+        (events == 0) & (residual > 0.25),
+        "Censored Discordant",
+        np.where(
+            np.abs(residual) <= 0.15,
+            "Accurate",
+            np.where(
+                np.abs(residual) >= 0.45,
+                "Extreme Misrank",
+                np.where(residual > 0.0, "Over-risk (Pred Early)", "Under-risk (Pred Late)"),
+            ),
+        ),
+    )
+    patient_df = pd.DataFrame(
+        {
+            "actual_risk_rank": actual_risk_rank,
+            "pred_risk_rank": pred_risk_rank,
+            "residual": residual,
+            "event": events,
+            "pattern": patterns,
+        }
+    )
+    patient_df["bin"] = pd.qcut(patient_df["actual_risk_rank"], q=min(n_bins, max(3, n_rows // 10)), duplicates="drop")
+    grouped = patient_df.groupby("bin", observed=False)
+    band_df = pd.DataFrame(
+        {
+            "actual_mid": grouped["actual_risk_rank"].mean(),
+            "over_share": grouped["residual"].apply(lambda_free_over_share),
+            "under_share": grouped["residual"].apply(lambda_free_under_share),
+        }
+    ).reset_index(drop=True)
+    return patient_df, band_df
+
+
+def lambda_free_over_share(series: pd.Series) -> float:
+    """Mean positive residual fraction inside a slice."""
+    return float(np.mean(series.to_numpy(dtype=float) > 0.05))
+
+
+def lambda_free_under_share(series: pd.Series) -> float:
+    """Mean negative residual fraction inside a slice."""
+    return float(np.mean(series.to_numpy(dtype=float) < -0.05))
+
+
+def plot_failure_analysis_dashboard(
+    oof_predictions_map: Mapping[str, np.ndarray],
+    y_survival: pd.DataFrame,
+    scorecard_frame: pd.DataFrame,
+    show: bool = True,
+) -> Optional[plt.Figure]:
+    """Render over/under-risk share bands, top-2 residual scatter plots, and failure pattern breakdown."""
+    ranked = scorecard_frame.loc[
+        (~scorecard_frame["Model"].str.contains("Shuffle|Blend|Comp", case=False, na=False))
+        & (scorecard_frame["Model"].isin(oof_predictions_map))
+    ].sort_values("Val_C", ascending=False)
+    top_models = list(ranked["Model"].head(2))
+    if not top_models:
+        return None
+
+    primary_df, band_df = compute_survival_failure_table(y_survival, oof_predictions_map[top_models[0]])
+    fig = plt.figure(figsize=(15, 8.5))
+    grid = fig.add_gridspec(2, 2, height_ratios=[1.05, 1.0], hspace=0.35, wspace=0.22)
+
+    ax_band = fig.add_subplot(grid[0, :])
+    x_bins = band_df["actual_mid"].to_numpy()
+    ax_band.fill_between(x_bins, 0.5, 0.5 + band_df["over_share"].to_numpy() * 0.5, color="#8DBAE2", alpha=0.65, label="Over-risk share (pred earlier)")
+    ax_band.fill_between(x_bins, 0.5 - band_df["under_share"].to_numpy() * 0.5, 0.5, color="#F3B778", alpha=0.65, label="Under-risk share (pred later)")
+    ax_band.plot(x_bins, np.full_like(x_bins, 0.5), color="#6E3B9B", linestyle=":", linewidth=2.0, marker="o", markersize=4, label="Calibration baseline (0.5)")
+    ax_band.set(
+        title=f"{top_models[0]} — Over-risk / Under-risk Share Across Survival Risk Quantiles",
+        xlabel="Actual Progression Risk Quantile (0 = Longest PFS, 1 = Earliest Progression)",
+        ylabel="Share Band",
+        ylim=(0.0, 1.0),
+    )
+    ax_band.legend(loc="upper right", frameon=False, ncol=3)
+    ax_band.grid(alpha=0.25, axis="y")
+
+    colors = ("#2E8B57", "#E68A2E")
+    for idx, model_name in enumerate(top_models):
+        ax_res = fig.add_subplot(grid[1, idx])
+        p_df, _ = compute_survival_failure_table(y_survival, oof_predictions_map[model_name])
+        ax_res.scatter(p_df["actual_risk_rank"], p_df["residual"], s=14, alpha=0.55, color=colors[idx])
+        ax_res.axhline(0.0, color="#222222", linestyle="--", linewidth=1.1)
+        ax_res.set(
+            title=f"{model_name}: Rank Residuals vs Actual (below 0 = under-risk)",
+            xlabel="Actual Progression Risk Rank",
+            ylabel="Residual (Pred Rank - Actual Rank)",
+            ylim=(-1.05, 1.05),
+        )
+        ax_res.grid(alpha=0.25)
+
+    pattern_counts = primary_df["pattern"].value_counts()
+    summary_text = " | ".join(f"{name}: {cnt} ({cnt / max(len(primary_df), 1):.0%})" for name, cnt in pattern_counts.items())
+    fig.suptitle(f"Failure Analysis — {summary_text}", fontsize=11.5, fontweight="bold", y=0.995)
+    if show:
+        plt.show()
+    return fig
+
+
+def score_estimator_c_index(estimator: Any, X: pd.DataFrame, y: pd.DataFrame) -> float:
+    """Scorer callback for sklearn.model_selection.learning_curve."""
+    risk = np.asarray(estimator.predict(X), dtype=float)
+    return float(compute_lifelines_c_index(y, risk))
+
+
+def plot_sklearn_learning_curves(
+    experiment_results: Mapping[str, Mapping[str, Any]],
+    master_train: pd.DataFrame,
+    y_survival: pd.DataFrame,
+    cv_splits: Sequence[Tuple[np.ndarray, np.ndarray]],
+    top_k: int = 3,
+    show: bool = True,
+) -> Optional[plt.Figure]:
+    """Plot sklearn learning_curve (train vs validation C-index across sample sizes) for top tuned models."""
+    candidates = [
+        (float(res.get("Val_C", 0.0)), name, res["best_estimator"])
+        for name, res in experiment_results.items()
+        if "Shuffle" not in name and res.get("best_estimator") is not None
+    ]
+    candidates.sort(reverse=True)
+    selected = [(name, est) for _, name, est in candidates[: int(top_k)]]
+    if not selected:
+        return None
+
+    fig, axes = plt.subplots(1, len(selected), figsize=(5.2 * len(selected), 4.0), squeeze=False)
+    train_sizes = np.linspace(0.25, 1.0, 5)
+    for idx, (model_name, best_est) in enumerate(selected):
+        ax = axes[0, idx]
+        try:
+            sizes, tr_scores, va_scores = learning_curve(
+                clone(best_est),
+                master_train,
+                y_survival,
+                cv=list(cv_splits),
+                train_sizes=train_sizes,
+                scoring=score_estimator_c_index,
+                n_jobs=1,
+                error_score=np.nan,
+            )
+            tr_mean, tr_std = np.nanmean(tr_scores, axis=1), np.nanstd(tr_scores, axis=1)
+            va_mean, va_std = np.nanmean(va_scores, axis=1), np.nanstd(va_scores, axis=1)
+            ax.plot(sizes, tr_mean, "o-", color="#1F5A96", label="Train C-index")
+            ax.fill_between(sizes, tr_mean - tr_std, tr_mean + tr_std, color="#1F5A96", alpha=0.15)
+            ax.plot(sizes, va_mean, "o-", color="#C44E52", label="Val C-index")
+            ax.fill_between(sizes, va_mean - va_std, va_mean + va_std, color="#C44E52", alpha=0.15)
+        except Exception as exc:
+            ax.text(0.5, 0.5, f"Learning curve skipped:\n{exc}", ha="center", va="center", transform=ax.transAxes, fontsize=8)
+        ax.axhline(0.5, color="grey", linestyle="--", linewidth=0.9)
+        ax.set(title=f"{model_name} Learning Curve", xlabel="Training Samples", ylabel="Harrell's C-index", ylim=(0.45, 1.0))
+        ax.legend(loc="lower right", frameon=False, fontsize=8)
+        ax.grid(alpha=0.25)
+
+    plt.suptitle("Scikit-Learn Learning Curves (Sample Size vs Train/Validation C-index)", fontweight="bold")
+    plt.tight_layout()
+    if show:
+        plt.show()
+    return fig

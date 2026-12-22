@@ -39,6 +39,7 @@ except ImportError:
 try:
     from src.config import (
         AEACNRIB_CATEGORIES,
+        CLINICAL_COMPACT_CORE_COLUMNS,
         DEFAULT_BASELINE_END_DAY,
         DEFAULT_CLIP_SD,
         DEFAULT_COLLINEARITY_THRESHOLD,
@@ -47,6 +48,7 @@ try:
         DEFAULT_EARLY_END_DAY,
         DEFAULT_HIGH_COMPLETENESS_QUANTILE,
         DEFAULT_HOLDOUT_SIZE,
+        DEFAULT_LONGITUDINAL_STATS,
         DEFAULT_MIN_MOMENT_OBS,
         DEFAULT_MIN_NONZERO_PATIENTS,
         DEFAULT_MISSING_RANK_FILL,
@@ -56,6 +58,11 @@ try:
         DEFAULT_SPIKE_PROMINENCE_STD_MULT,
         DEFAULT_TARGET_ENC_SMOOTHING,
         DEFAULT_WINDOW_AGG_METHOD,
+        LONGITUDINAL_SIGNAL_SPECS,
+        RECENCY_DECAY_SCALES_YEARS,
+        SUPPORTED_LONGITUDINAL_STATS,
+        VALID_FEATURE_PROFILES,
+        recency_decay_feature_columns,
         autocorr_cadence_feature_columns,
         cross_modal_coupling_feature_columns,
         dist_moment_feature_columns,
@@ -161,6 +168,7 @@ try:
 except ModuleNotFoundError:
     from config import (
         AEACNRIB_CATEGORIES,
+        CLINICAL_COMPACT_CORE_COLUMNS,
         DEFAULT_BASELINE_END_DAY,
         DEFAULT_CLIP_SD,
         DEFAULT_COLLINEARITY_THRESHOLD,
@@ -169,6 +177,7 @@ except ModuleNotFoundError:
         DEFAULT_EARLY_END_DAY,
         DEFAULT_HIGH_COMPLETENESS_QUANTILE,
         DEFAULT_HOLDOUT_SIZE,
+        DEFAULT_LONGITUDINAL_STATS,
         DEFAULT_MIN_MOMENT_OBS,
         DEFAULT_MIN_NONZERO_PATIENTS,
         DEFAULT_MISSING_RANK_FILL,
@@ -178,6 +187,11 @@ except ModuleNotFoundError:
         DEFAULT_SPIKE_PROMINENCE_STD_MULT,
         DEFAULT_TARGET_ENC_SMOOTHING,
         DEFAULT_WINDOW_AGG_METHOD,
+        LONGITUDINAL_SIGNAL_SPECS,
+        RECENCY_DECAY_SCALES_YEARS,
+        SUPPORTED_LONGITUDINAL_STATS,
+        VALID_FEATURE_PROFILES,
+        recency_decay_feature_columns,
         autocorr_cadence_feature_columns,
         cross_modal_coupling_feature_columns,
         dist_moment_feature_columns,
@@ -1122,6 +1136,193 @@ def compute_completeness_score(
     return (0.5 * core_coverage + 0.5 * supp_coverage).rename("completeness_score")
 
 
+def parse_longitudinal_stat_spec(stat_spec: str | Sequence[str]) -> List[str]:
+    """Parse pipe-delimited or sequence stat spec (e.g. 'skew|mean|max') into validated stat names."""
+    raw_tokens = stat_spec.split("|") if isinstance(stat_spec, str) else list(stat_spec)
+    parsed: List[str] = []
+    for token in raw_tokens:
+        cleaned = str(token).strip().lower()
+        if cleaned and cleaned in SUPPORTED_LONGITUDINAL_STATS and cleaned not in parsed:
+            parsed.append(cleaned)
+    return parsed
+
+
+def compute_group_rms(clean_frame: pd.DataFrame, id_col: str, val_col: str) -> pd.Series:
+    """Compute root-mean-square per patient group without deprecated GroupBy.grouper."""
+    squared = pd.DataFrame({id_col: clean_frame[id_col], val_col: clean_frame[val_col].pow(2)})
+    return np.sqrt(squared.groupby(id_col)[val_col].mean())
+
+
+def compute_group_iqr(grouped_values: pd.core.groupby.SeriesGroupBy) -> pd.Series:
+    """Compute interquartile range (Q75 - Q25) per patient group."""
+    return grouped_values.quantile(0.75) - grouped_values.quantile(0.25)
+
+
+def compute_group_range(grouped_values: pd.core.groupby.SeriesGroupBy) -> pd.Series:
+    """Compute peak-to-peak range (max - min) per patient group."""
+    return grouped_values.max() - grouped_values.min()
+
+
+def compute_group_skew(grouped_values: pd.core.groupby.SeriesGroupBy) -> pd.Series:
+    """Compute sample skewness per patient group (requires >= 3 observations)."""
+    return grouped_values.skew()
+
+
+def compute_group_kurtosis(grouped_values: pd.core.groupby.SeriesGroupBy) -> pd.Series:
+    """Compute Fisher excess kurtosis per patient group (requires >= 4 observations)."""
+    return grouped_values.apply(pd.Series.kurt)
+
+
+def compute_single_signal_stat(
+    clean_frame: pd.DataFrame,
+    grouped_values: pd.core.groupby.SeriesGroupBy,
+    id_col: str,
+    val_col: str,
+    stat_name: str,
+) -> pd.Series:
+    """Dispatch a single named statistical summary over a patient-grouped longitudinal Series."""
+    if stat_name == "mean":
+        return grouped_values.mean()
+    if stat_name == "std":
+        return grouped_values.std()
+    if stat_name == "min":
+        return grouped_values.min()
+    if stat_name == "max":
+        return grouped_values.max()
+    if stat_name == "skew":
+        return compute_group_skew(grouped_values)
+    if stat_name == "kurt":
+        return compute_group_kurtosis(grouped_values)
+    if stat_name == "iqr":
+        return compute_group_iqr(grouped_values)
+    if stat_name == "rms":
+        return compute_group_rms(clean_frame, id_col, val_col)
+    if stat_name == "range":
+        return compute_group_range(grouped_values)
+    raise ValueError(f"Unsupported longitudinal stat '{stat_name}'.")
+
+
+def compute_longitudinal_signal_stats(
+    supplementary_tables: Mapping[str, pd.DataFrame],
+    patient_ids: pd.Series,
+    stat_spec: str | Sequence[str] = DEFAULT_LONGITUDINAL_STATS,
+    id_col: str = ID_COL,
+    landmark_day: int = LANDMARK_DAY,
+) -> pd.DataFrame:
+    """Compute vibration-style configurable stats (e.g. 'skew|mean|max') across longitudinal tables."""
+    stats_to_compute = parse_longitudinal_stat_spec(stat_spec)
+    out = pd.DataFrame({id_col: patient_ids.to_numpy()}).set_index(id_col)
+    if not stats_to_compute:
+        return out.reset_index()
+    stat_frames: List[pd.DataFrame] = []
+    for table_name, day_col, value_cols in LONGITUDINAL_SIGNAL_SPECS:
+        table = supplementary_tables.get(table_name)
+        if table is None or table.empty or day_col not in table.columns:
+            continue
+        day_vals = pd.to_numeric(table[day_col], errors="coerce")
+        valid_table = table.loc[day_vals.le(landmark_day) & day_vals.ge(-365)].copy()
+        if valid_table.empty:
+            continue
+        for val_col in value_cols:
+            if val_col not in valid_table.columns:
+                continue
+            numeric_series = pd.to_numeric(valid_table[val_col], errors="coerce")
+            clean_frame = pd.DataFrame({id_col: valid_table[id_col], val_col: numeric_series}).dropna()
+            if clean_frame.empty:
+                continue
+            grouped = clean_frame.groupby(id_col)[val_col]
+            col_dict = {
+                f"sig_{table_name.lower()}_{val_col.lower()}_{stat_name}": compute_single_signal_stat(
+                    clean_frame, grouped, id_col, val_col, stat_name
+                )
+                for stat_name in stats_to_compute
+            }
+            stat_frames.append(pd.DataFrame(col_dict))
+    if stat_frames:
+        out = out.join(pd.concat(stat_frames, axis=1), how="left")
+    return out.reset_index()
+
+
+def compute_exponential_decay_score(
+    day_series: pd.Series,
+    patient_index: pd.Index,
+    scale_years: float,
+) -> pd.Series:
+    """Map negative history days to exponential recency score exp(-years / scale_years) in [0, 1]."""
+    years_ago = (-pd.to_numeric(day_series, errors="coerce")).clip(lower=0.0) / 365.25
+    decayed = np.exp(-years_ago / float(scale_years))
+    return decayed.reindex(patient_index).fillna(0.0)
+
+
+def compute_exponential_recency_features(
+    spine_frame: pd.DataFrame,
+    supplementary_tables: Mapping[str, pd.DataFrame],
+    id_col: str = ID_COL,
+) -> pd.DataFrame:
+    """Compute exponential recency decay (1y, 3y) and endocrine-resistance flags from prior history."""
+    indexed = spine_frame.set_index(id_col)
+    patient_index = indexed.index
+    out = pd.DataFrame(index=patient_index)
+
+    stage_init = pd.to_numeric(indexed.get(stage_init_column, pd.Series(np.nan, index=patient_index)), errors="coerce")
+    dx_days = (-pd.to_numeric(indexed.get(stage_init_day_column, pd.Series(np.nan, index=patient_index)), errors="coerce")).clip(lower=0.0)
+    out["is_denovo_stage4"] = (stage_init == 8).astype(float)
+    out["log_dx_days"] = np.log1p(dx_days)
+    out["recur_log_dx_days"] = np.where(stage_init == 8, 0.0, np.log1p(dx_days))
+
+    prior_med = supplementary_tables.get("PriorMED", pd.DataFrame())
+    prior_rad = supplementary_tables.get("PriorRAD", pd.DataFrame())
+    prior_sur = supplementary_tables.get("PriorSUR", pd.DataFrame())
+
+    med_end = pd.Series(dtype=float)
+    med_start = pd.Series(dtype=float)
+    if not prior_med.empty and id_col in prior_med.columns:
+        med_end_col = pd.to_numeric(prior_med.get(ptmedendday_column), errors="coerce")
+        med_start_col = pd.to_numeric(prior_med.get(ptmedstartday_column), errors="coerce")
+        med_end = med_end_col.groupby(prior_med[id_col]).max().fillna(med_start_col.groupby(prior_med[id_col]).max())
+        med_start = med_start_col.groupby(prior_med[id_col]).max()
+        med_reas = pd.to_numeric(prior_med.get(ptmedreas_column), errors="coerce")
+        med_set = pd.to_numeric(prior_med.get(ptmedset_column), errors="coerce")
+        out["flag_prior_recent_or_ongoing"] = patient_index.isin(
+            prior_med.loc[med_end_col.gt(-365.0) | med_end_col.isna(), id_col]
+        ).astype(float)
+        out["flag_prior_recent_6m"] = patient_index.isin(
+            prior_med.loc[med_end_col.gt(-183.0) | med_end_col.isna(), id_col]
+        ).astype(float)
+        out["flag_prior_prog_1y"] = patient_index.isin(
+            prior_med.loc[med_reas.eq(1) & med_end_col.gt(-365.0), id_col]
+        ).astype(float)
+        adv_flag = patient_index.isin(prior_med.loc[med_set.eq(3), id_col]).astype(float)
+        out["flag_prior_adv_or_prog"] = np.maximum(adv_flag, out["flag_prior_prog_1y"].to_numpy(dtype=float))
+    else:
+        for flag_col in ("flag_prior_recent_or_ongoing", "flag_prior_recent_6m", "flag_prior_prog_1y", "flag_prior_adv_or_prog"):
+            out[flag_col] = 0.0
+
+    rad_end = (
+        pd.to_numeric(prior_rad[radioendday_column], errors="coerce").groupby(prior_rad[id_col]).max()
+        if (not prior_rad.empty and id_col in prior_rad.columns and radioendday_column in prior_rad.columns)
+        else pd.Series(dtype=float)
+    )
+    sur_day = (
+        pd.to_numeric(prior_sur[surgeryday_column], errors="coerce").groupby(prior_sur[id_col]).max()
+        if (not prior_sur.empty and id_col in prior_sur.columns and surgeryday_column in prior_sur.columns)
+        else pd.Series(dtype=float)
+    )
+    recur_dx_day = pd.to_numeric(indexed.get(stage_init_day_column, pd.Series(np.nan, index=patient_index)), errors="coerce").where(stage_init != 8)
+    any_prior_day = pd.concat([med_end, rad_end, sur_day], axis=1).max(axis=1)
+
+    for scale in RECENCY_DECAY_SCALES_YEARS:
+        tag = f"{int(scale)}y"
+        out[f"recency_med_end_{tag}"] = compute_exponential_decay_score(med_end, patient_index, scale)
+        out[f"recency_med_start_{tag}"] = compute_exponential_decay_score(med_start, patient_index, scale)
+        out[f"recency_rad_end_{tag}"] = compute_exponential_decay_score(rad_end, patient_index, scale)
+        out[f"recency_sur_{tag}"] = compute_exponential_decay_score(sur_day, patient_index, scale)
+        out[f"recency_dx_recur_{tag}"] = compute_exponential_decay_score(recur_dx_day, patient_index, scale)
+        out[f"recency_any_prior_{tag}"] = compute_exponential_decay_score(any_prior_day, patient_index, scale)
+
+    return out.reset_index()
+
+
 class PatientFeatureBuilder(BaseEstimator, TransformerMixin):
     """Stateless transformer: cleans raw spine, aggregates 8 tables (day <= 99), and merges 1:1."""
 
@@ -1131,11 +1332,13 @@ class PatientFeatureBuilder(BaseEstimator, TransformerMixin):
         id_col: str = ID_COL,
         landmark_day: int = LANDMARK_DAY,
         clip_implausible: bool = True,
+        longitudinal_stats: str = DEFAULT_LONGITUDINAL_STATS,
     ) -> None:
         self.supplementary_tables = supplementary_tables
         self.id_col = id_col
         self.landmark_day = landmark_day
         self.clip_implausible = clip_implausible
+        self.longitudinal_stats = longitudinal_stats
 
     def fit(self, X: pd.DataFrame, y: Optional[pd.DataFrame] = None) -> "PatientFeatureBuilder":
         return self
@@ -1157,6 +1360,10 @@ class PatientFeatureBuilder(BaseEstimator, TransformerMixin):
             compute_prior_timing_features(self.supplementary_tables, X[self.id_col], self.id_col, self.landmark_day),
             compute_recency_staleness_features(self.supplementary_tables, X[self.id_col], self.id_col, self.landmark_day),
             compute_cross_modal_coupling_features(self.supplementary_tables, X[self.id_col], self.id_col, self.landmark_day),
+            compute_exponential_recency_features(cleaned, self.supplementary_tables, self.id_col),
+            compute_longitudinal_signal_stats(
+                self.supplementary_tables, X[self.id_col], self.longitudinal_stats, self.id_col, self.landmark_day
+            ),
         ]
         expected_rows = len(master)
         for agg_frame in aggregates:
@@ -1288,6 +1495,10 @@ class SurvivalPreprocessor(BaseEstimator, TransformerMixin):
         include_cross_modal_coupling: bool = False,
         include_recovery_features: bool = False,
         include_autocorr_cadence: bool = False,
+        include_recency_decay: bool = False,
+        include_longitudinal_signal_stats: bool = False,
+        longitudinal_stat_subset: str = DEFAULT_LONGITUDINAL_STATS,
+        feature_profile: str = "full",
     ) -> None:
         self.ecog_agg = ecog_agg
         self.missing_rank_fill = missing_rank_fill
@@ -1327,6 +1538,10 @@ class SurvivalPreprocessor(BaseEstimator, TransformerMixin):
         self.include_cross_modal_coupling = include_cross_modal_coupling
         self.include_recovery_features = include_recovery_features
         self.include_autocorr_cadence = include_autocorr_cadence
+        self.include_recency_decay = include_recency_decay
+        self.include_longitudinal_signal_stats = include_longitudinal_signal_stats
+        self.longitudinal_stat_subset = longitudinal_stat_subset
+        self.feature_profile = feature_profile
 
     def _get_study_groups(self, dataframe: pd.DataFrame) -> Optional[pd.Series]:
         if self.rank_norm_counts_by_studytype and self.studytype_col in dataframe.columns:
@@ -1422,10 +1637,17 @@ class SurvivalPreprocessor(BaseEstimator, TransformerMixin):
             (self.include_cross_modal_coupling, cross_modal_coupling_feature_columns),
             (self.include_recovery_features, recovery_feature_columns),
             (self.include_autocorr_cadence, autocorr_cadence_feature_columns),
+            (self.include_recency_decay, recency_decay_feature_columns),
         ]
         for enabled, group_cols in optional_groups:
             if enabled:
                 direct_cols.extend(col for col in group_cols if col in dataframe.columns)
+        if self.include_longitudinal_signal_stats:
+            allowed_stats = tuple(f"_{s}" for s in parse_longitudinal_stat_spec(self.longitudinal_stat_subset))
+            direct_cols.extend(
+                col for col in dataframe.columns
+                if col.startswith("sig_") and col.endswith(allowed_stats)
+            )
         if self.include_sparse_flags:
             breadth_set = frozenset(organ_breadth_feature_columns)
             direct_cols.extend(
@@ -1450,7 +1672,23 @@ class SurvivalPreprocessor(BaseEstimator, TransformerMixin):
             },
             index=dataframe.index,
         )
-        return pd.concat([blocks.loc[:, block_cols], direct_frame, protocol_frame], axis=1)
+        assembled = pd.concat([blocks.loc[:, block_cols], direct_frame, protocol_frame], axis=1)
+        return self.apply_feature_profile(assembled)
+
+    def apply_feature_profile(self, assembled: pd.DataFrame) -> pd.DataFrame:
+        """Filter assembled features by domain-shift profile ('full', 'nosched', 'clinical_compact')."""
+        profile = str(self.feature_profile).lower()
+        if profile not in VALID_FEATURE_PROFILES:
+            raise ValueError(f"Unsupported feature_profile='{self.feature_profile}'; expected one of {VALID_FEATURE_PROFILES}.")
+        if profile == "full":
+            return assembled
+        if profile == "nosched":
+            drop_cols = set(visit_count_columns) | set(ecg_interval_feature_columns)
+            keep_cols = [col for col in assembled.columns if col not in drop_cols and not col.startswith("prot_")]
+            return assembled.loc[:, keep_cols]
+        compact_set = frozenset(CLINICAL_COMPACT_CORE_COLUMNS)
+        keep_cols = [col for col in assembled.columns if col in compact_set]
+        return assembled.loc[:, keep_cols] if keep_cols else assembled
 
     def _fit_sparse_svd(self, dataframe: pd.DataFrame) -> None:
         self.svd_source_columns_: List[str] = []
@@ -1848,6 +2086,106 @@ def run_model_experiment(
         "cv_results_top": cv_table,
         "cv_results_full": cv_full,
     }
+
+
+def compute_within_study_ranks(
+    predictions: np.ndarray,
+    study_types: Optional[Sequence[Any]] = None,
+) -> np.ndarray:
+    """Rank-normalize risk predictions to (0, 1) globally or within each STUDYTYPE cohort."""
+    values = np.asarray(predictions, dtype=float)
+    if study_types is None:
+        return stats.rankdata(values, method="average") / (len(values) + 1.0)
+    study_arr = np.asarray(study_types)
+    ranked = np.empty(len(values), dtype=float)
+    for group_val in np.unique(study_arr):
+        mask = study_arr == group_val
+        ranked[mask] = stats.rankdata(values[mask], method="average") / (int(mask.sum()) + 1.0)
+    return ranked
+
+
+def compute_probit_scores(ranks: np.ndarray, eps: float = 1e-4) -> np.ndarray:
+    """Transform uniform (0, 1) ranks to Gaussian probit z-scores via inverse normal CDF."""
+    clipped = np.clip(np.asarray(ranks, dtype=float), float(eps), 1.0 - float(eps))
+    return stats.norm.ppf(clipped)
+
+
+def augment_survival_training_data(
+    matrix: np.ndarray,
+    *target_arrays: np.ndarray,
+    n_copies: int = 0,
+    noise_std: float = 0.05,
+    random_state: int = DEFAULT_RANDOM_STATE,
+) -> Tuple[np.ndarray, ...]:
+    """Fold-safe training augmentation: append n_copies Gaussian-jittered feature copies with identical targets."""
+    copies = int(n_copies)
+    if copies <= 0 or float(noise_std) <= 0.0 or len(matrix) == 0:
+        return (matrix, *target_arrays)
+    rng = np.random.default_rng(int(random_state))
+    col_scale = np.nanstd(matrix, axis=0, keepdims=True)
+    col_scale = np.where(np.isfinite(col_scale) & (col_scale > 1e-8), col_scale, 1.0)
+    aug_matrices = [matrix]
+    for _ in range(copies):
+        jitter = rng.normal(0.0, float(noise_std), size=matrix.shape) * col_scale
+        aug_matrices.append(matrix + jitter)
+    aug_x = np.vstack(aug_matrices)
+    aug_targets = tuple(np.tile(np.asarray(arr), copies + 1) for arr in target_arrays)
+    return (aug_x, *aug_targets)
+
+
+def combine_weighted_predictions(
+    transformed: Mapping[str, np.ndarray],
+    model_names: Sequence[str],
+    weight_map: Mapping[str, float],
+    mask: np.ndarray,
+) -> np.ndarray:
+    """Compute normalized weighted sum of transformed risk arrays over a boolean row mask."""
+    total_w = sum(float(weight_map.get(name, 0.0)) for name in model_names)
+    effective_weights = weight_map if total_w > 0.0 else {name: 1.0 for name in model_names}
+    norm_denom = total_w if total_w > 0.0 else float(len(model_names))
+    acc = np.zeros(int(mask.sum()), dtype=float)
+    for name in model_names:
+        acc += (float(effective_weights.get(name, 0.0)) / norm_denom) * transformed[name][mask]
+    return acc
+
+
+def blend_studytype_predictions(
+    predictions_by_model: Mapping[str, np.ndarray],
+    study_types: Optional[Sequence[Any]] = None,
+    weights_trial: Optional[Mapping[str, float]] = None,
+    weights_registry: Optional[Mapping[str, float]] = None,
+    use_studytype_blend: bool = True,
+    method: str = "probit",
+) -> np.ndarray:
+    """Optional two-study rank/probit blender: routes STUDYTYPE==1 and STUDYTYPE==2 to separate weights."""
+    model_names = list(predictions_by_model.keys())
+    if not model_names:
+        raise ValueError("predictions_by_model must contain at least one model.")
+    n_rows = len(predictions_by_model[model_names[0]])
+    default_w = {name: 1.0 / len(model_names) for name in model_names}
+    reg_w = dict(weights_registry) if weights_registry is not None else default_w
+    trial_w = dict(weights_trial) if weights_trial is not None else reg_w
+
+    transformed = {}
+    for name in model_names:
+        ranks = compute_within_study_ranks(
+            predictions_by_model[name],
+            study_types=study_types if use_studytype_blend else None,
+        )
+        transformed[name] = compute_probit_scores(ranks) if method == "probit" else ranks
+
+    if not use_studytype_blend or study_types is None:
+        return combine_weighted_predictions(transformed, model_names, reg_w, np.ones(n_rows, dtype=bool))
+
+    study_arr = np.asarray(study_types)
+    blended = np.zeros(n_rows, dtype=float)
+    trial_mask = study_arr == 1
+    reg_mask = ~trial_mask
+    if trial_mask.any():
+        blended[trial_mask] = combine_weighted_predictions(transformed, model_names, trial_w, trial_mask)
+    if reg_mask.any():
+        blended[reg_mask] = combine_weighted_predictions(transformed, model_names, reg_w, reg_mask)
+    return blended
 
 
 def evaluate_rank_blend(
